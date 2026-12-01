@@ -182,4 +182,29 @@ GeneralMemoryForm ClassifyGeneralMemory(Op op) {
     }
 }
 
+OrderedMemoryForm ClassifyOrderedMemory(Op op) {
+    switch (op) {
+        case Op::CLREX:
+            return OrderedMemoryForm::kClearExclusive;
+        case Op::LDAR:
+            return OrderedMemoryForm::kLoadAcquire;
+        case Op::STLR:
+            return OrderedMemoryForm::kStoreRelease;
+        case Op::LDXR:
+        case Op::LDAXR:
+            return OrderedMemoryForm::kLoadExclusive;
+        case Op::STXR:
+        case Op::STLXR:
+            return OrderedMemoryForm::kStoreExclusive;
+        case Op::LDXP:
+        case Op::LDAXP:
+            return OrderedMemoryForm::kLoadExclusivePair;
+        case Op::STXP:
+        case Op::STLXP:
+            return OrderedMemoryForm::kStoreExclusivePair;
+        default:
+            return OrderedMemoryForm::kOther;
+    }
+}
+
 }  // namespace biwa::a64

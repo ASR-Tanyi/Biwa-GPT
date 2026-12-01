@@ -40,6 +40,12 @@ struct BiwaNsoContext {
     size_t thunk_count;
     /* Probe a whole readable or writable guest range without copying it. */
     bool (*probe)(void* state, uint64_t address, size_t size, bool writable);
+    /* Single-thread reservation callbacks. Read sets a reservation on success. An exclusive
+       write consumes a matching reservation. Return false for a memory fault, or true with
+       stored=false if the reservation was invalidated. Ordinary writes must invalidate
+       overlapping reservations, including when the replacement bytes match. */
+    bool (*read_exclusive)(void* state, uint64_t address, void* out, size_t size);
+    bool (*write_exclusive)(void* state, uint64_t address, const void* data, size_t size, bool* stored);
 };
 
 typedef struct BiwaNsoBlock {
@@ -64,9 +70,9 @@ BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, Biwa
 /* Standalone zero-based execution for existing module fixtures. */
 BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t return_pc, uint64_t max_blocks);
 
-/* Scalar general-register loads, stores and prefetch hints. For a literal load, cpu->pc is its
-   guest instruction address. This helper leaves the PC unchanged. Memory callbacks validate
-   the complete span and leave it unchanged on failure. */
+/* Scalar general-register memory operations, including ordered and exclusive forms. For a
+   literal load, cpu->pc is its guest instruction address. This helper leaves the PC unchanged.
+   Memory callbacks validate the complete span and leave guest memory unchanged on failure. */
 bool biwa_nso_is_load_store(uint32_t word);
 BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, uint32_t word);
 BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);

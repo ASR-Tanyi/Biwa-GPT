@@ -163,7 +163,7 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                                   kIndent, GuestPc(pc), kIndent, a64::Field(*op, word, 'i'));
             return source;
         }
-        if (op && a64::ClassifyGeneralMemory(*op) != a64::GeneralMemoryForm::kOther) {
+        if (op && a64::IsCheckedMemory(*op)) {
             source += std::format(
                 "{}c->pc = {};\n"
                 "{}const BiwaNsoResult access_{:x} = biwa_nso_load_store(c, ctx, UINT32_C({:#x}));\n"

@@ -42,6 +42,15 @@ bool ProbeGuest(void* state, std::uint64_t address, std::size_t size, bool writa
     return static_cast<Execution*>(state)->memory.CanAccess(address, size, access);
 }
 
+bool ReadExclusive(void* state, std::uint64_t address, void* out, std::size_t size) {
+    return static_cast<Execution*>(state)->memory.ReadExclusive(address, {static_cast<std::byte*>(out), size});
+}
+
+bool WriteExclusive(void* state, std::uint64_t address, const void* data, std::size_t size, bool* stored) {
+    return static_cast<Execution*>(state)->memory.WriteExclusive(
+        address, {static_cast<const std::byte*>(data), size}, *stored);
+}
+
 bool IsControlStep(Op op) {
     switch (op) {
         case Op::B_uncond:
@@ -72,7 +81,7 @@ BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t w
     if (op == Op::SVC) {
         return biwa_nso_svc(&cpu, &context, static_cast<std::uint16_t>(a64::Field(*op, word, 'i')));
     }
-    if (a64::ClassifyGeneralMemory(*op) != a64::GeneralMemoryForm::kOther) {
+    if (a64::IsCheckedMemory(*op)) {
         const auto result = biwa_nso_load_store(&cpu, &context, word);
         if (result == BIWA_NSO_OK) {
             cpu.pc += 4;
@@ -270,7 +279,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
         .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
-        .probe = ProbeGuest,
+        .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
     };
     report.result = biwa_nso_execute(&program, &report.cpu, &context, UINT64_MAX - 3, options.max_blocks);
     report.fault_address = context.fault_address;

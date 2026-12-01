@@ -44,6 +44,17 @@ const OpInfo& Info(Op op);
 enum class GeneralMemoryForm { kOther, kHint, kLiteral, kImmediate, kRegisterOffset, kPair };
 GeneralMemoryForm ClassifyGeneralMemory(Op op);
 
+enum class OrderedMemoryForm {
+    kOther, kClearExclusive, kLoadAcquire, kStoreRelease,
+    kLoadExclusive, kStoreExclusive, kLoadExclusivePair, kStoreExclusivePair,
+};
+
+OrderedMemoryForm ClassifyOrderedMemory(Op op);
+inline bool IsCheckedMemory(Op op) {
+    return ClassifyGeneralMemory(op) != GeneralMemoryForm::kOther ||
+           ClassifyOrderedMemory(op) != OrderedMemoryForm::kOther;
+}
+
 // The instruction form `word` encodes; nullopt if it is unallocated or not an instruction Biwa
 // handles (extensions after ARMv8.0). More specific patterns win over general ones.
 std::optional<Op> Decode(std::uint32_t word);

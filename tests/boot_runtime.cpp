@@ -30,6 +30,15 @@ bool WriteGuest(void* state, std::uint64_t address, const void* data, std::size_
     return static_cast<GuestMemory*>(state)->Write(address, {static_cast<const std::byte*>(data), size});
 }
 
+bool ReadExclusive(void* state, std::uint64_t address, void* dest, std::size_t size) {
+    return static_cast<GuestMemory*>(state)->ReadExclusive(address, {static_cast<std::byte*>(dest), size});
+}
+
+bool WriteExclusive(void* state, std::uint64_t address, const void* data, std::size_t size, bool* stored) {
+    return static_cast<GuestMemory*>(state)->WriteExclusive(
+        address, {static_cast<const std::byte*>(data), size}, *stored);
+}
+
 bool TestPermissions() {
     GuestMemory guest;
     const std::array data{std::byte{3}, std::byte{4}};
@@ -69,6 +78,90 @@ bool TestPairFaults() {
     if (biwa_nso_load_store(&cpu, &context, load) != BIWA_NSO_MEMORY_FAULT || cpu.sp != base + 8 ||
         context.fault_address != base + 8 || cpu.x[0] != 11 || cpu.x[7] != 33) {
         std::cerr << "A pair load that crosses a mapping must leave both destinations and SP intact\n";
+        return false;
+    }
+    return true;
+}
+
+bool TestExclusives() {
+    constexpr std::uint64_t base = 0x6000;
+    constexpr auto read_only = base + 0x100;
+    constexpr std::array<std::uint64_t, 2> initial{0xa1, 0x2222};
+    GuestMemory guest;
+    if (!guest.Map(base, sizeof(initial), kReadWrite, std::as_bytes(std::span(initial))) ||
+        !guest.Map(read_only, sizeof(initial), GuestAccess::kRead, std::as_bytes(std::span(initial)))) {
+        return false;
+    }
+    BiwaNsoContext context{
+        .state = &guest, .read = ReadGuest, .write = WriteGuest,
+        .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
+    };
+    BiwaCpu cpu{};
+    cpu.x[1] = base;
+    cpu.x[3] = 0x55;
+    const auto execute = [&](std::uint32_t word) { return biwa_nso_load_store(&cpu, &context, word); };
+    constexpr std::uint32_t ldxr = 0xc85f7c20;  // ldxr x0, [x1]
+    constexpr std::uint32_t stxr = 0xc8027c23;  // stxr w2, x3, [x1]
+    constexpr std::uint32_t clrex = 0xd5033f5f;
+    constexpr std::array same_byte{std::byte{0}};
+    std::array<std::uint64_t, 2> observed{};
+    const auto read = [&] { return guest.Read(base, std::as_writable_bytes(std::span(observed))); };
+    if (execute(ldxr) != BIWA_NSO_OK || cpu.x[0] != initial[0] || !cpu.excl.valid ||
+        !guest.Write(base + 3, same_byte) || execute(stxr) != BIWA_NSO_OK || cpu.x[2] != 1 ||
+        cpu.excl.valid || !read() || observed != initial) {
+        std::cerr << "The exclusive store must fail after an overlapping same-value write\n";
+        return false;
+    }
+    if (execute(ldxr) != BIWA_NSO_OK || !guest.Write(base + 8, same_byte) ||
+        execute(stxr) != BIWA_NSO_OK || cpu.x[2] != 0 || !read() ||
+        observed != std::array<std::uint64_t, 2>{0x55, 0x2200} ||
+        execute(ldxr) != BIWA_NSO_OK || execute(clrex) != BIWA_NSO_OK ||
+        execute(stxr) != BIWA_NSO_OK || cpu.x[2] != 1 || cpu.excl.valid) {
+        std::cerr << "Retry must succeed after reacquiring, and CLREX must discard the new reservation\n";
+        return false;
+    }
+
+    constexpr std::uint32_t ldaxp = 0xc87f9424;  // ldaxp x4, x5, [x1]
+    constexpr std::uint32_t stlxp = 0xc8229424;  // stlxp w2, x4, x5, [x1]
+    if (execute(ldaxp) != BIWA_NSO_OK || cpu.x[4] != 0x55 || cpu.x[5] != 0x2200 || cpu.excl.size != 16) {
+        std::cerr << "The load-acquire pair must read both 64-bit elements into one reservation\n";
+        return false;
+    }
+    cpu.x[4] = 0x1234;
+    cpu.x[5] = 0x5678;
+    if (execute(stlxp) != BIWA_NSO_OK || cpu.x[2] != 0 || cpu.excl.valid || !read() ||
+        observed != std::array<std::uint64_t, 2>{0x1234, 0x5678}) {
+        std::cerr << "The store-release pair must write both elements and consume the reservation\n";
+        return false;
+    }
+
+    constexpr std::uint32_t ldarh = 0x48dffc24;   // ldarh w4, [x1]
+    constexpr std::uint32_t stlrb = 0x089ffc23;   // stlrb w3, [x1]
+    constexpr std::uint32_t ldaxrb = 0x085ffc24;  // ldaxrb w4, [x1]
+    constexpr std::uint32_t stlxrb = 0x0802fc23;  // stlxrb w2, w3, [x1]
+    if (execute(stlrb) != BIWA_NSO_OK || execute(ldarh) != BIWA_NSO_OK || cpu.x[4] != 0x1255 ||
+        execute(ldaxrb) != BIWA_NSO_OK || cpu.x[4] != 0x55 || cpu.excl.size != 1) {
+        std::cerr << "Ordered subword accesses must use their encoded sizes\n";
+        return false;
+    }
+    cpu.x[3] = 0x1aa;
+    if (execute(stlxrb) != BIWA_NSO_OK || cpu.x[2] != 0 || !read() || observed[0] != 0x12aa) {
+        std::cerr << "The byte-exclusive store must truncate its source\n";
+        return false;
+    }
+
+    cpu.x[1] = base + 1;
+    cpu.x[0] = 123;
+    if (execute(ldxr) != BIWA_NSO_MEMORY_FAULT || context.fault_address != base + 1 || cpu.x[0] != 123) {
+        std::cerr << "Misaligned exclusive loads must fault before changing a register\n";
+        return false;
+    }
+
+    cpu.x[1] = read_only;
+    cpu.x[2] = 123;
+    if (execute(ldxr) != BIWA_NSO_OK || execute(stxr) != BIWA_NSO_MEMORY_FAULT ||
+        context.fault_address != read_only || cpu.x[2] != 123 || cpu.excl.valid) {
+        std::cerr << "A matching exclusive store must honor write permissions and leave its status on fault\n";
         return false;
     }
     return true;
@@ -126,7 +219,8 @@ bool TestBoot(const std::filesystem::path& path) {
         normal->cpu.pc != kBase + 0x88 || normal->cpu.x[0] != 42 || normal->cpu.x[1] != 0 ||
         normal->cpu.x[2] != kBase + 0x1000 || normal->cpu.x[9] != 0 ||
         normal->cpu.x[4] != 40 || normal->cpu.x[5] != UINT64_MAX || normal->cpu.x[7] != kBase + 0x808 ||
-        normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 3 ||
+        normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 9 ||
+        normal->cpu.x[10] != 1 || normal->cpu.x[12] != 0 ||
         normal->coverage != std::vector<std::uint64_t>{0xa0}) {
         std::cerr << "The relocated fixture should preserve pair writeback, signed loads, shifts, coverage, and the SVC\n";
         return false;
@@ -189,7 +283,7 @@ bool TestImports(const std::filesystem::path& path, const std::filesystem::path&
     auto image = biwa::ReadFileBytes(path);
     // The uncompressed fixture lays out its header, text, rodata, then data. Change the first
     // import's st_info to STB_GLOBAL | STT_FUNC so boot requires a binding.
-    constexpr std::size_t symbol_info = 0x100 + 0xb0 + 0x14 + 0x13c;
+    constexpr std::size_t symbol_info = 0x100 + 0xc4 + 0x14 + 0x13c;
     if (!image || image->size() <= symbol_info) {
         return false;
     }
@@ -260,7 +354,7 @@ int main(int argc, char** argv) {
     if (argc != 3) {
         return 1;
     }
-    return TestPermissions() && TestPairFaults() && TestImage(argv[1]) && TestBoot(argv[1]) &&
+    return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
            TestInvalidBss(argv[1], argv[2]) && TestImports(argv[1], argv[2]) &&
            TestFailedFallback(argv[1], argv[2]) ? 0 : 1;
 }

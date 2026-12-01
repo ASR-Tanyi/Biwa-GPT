@@ -62,8 +62,31 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
     if (!data.empty()) {
         auto& bytes = regions_.find(region->first)->second.bytes;
         std::memcpy(bytes.data() + (address - region->first), data.data(), data.size());
+        if (reservation_ && address < reservation_->address + reservation_->size &&
+            reservation_->address < address + data.size()) {
+            reservation_.reset();
+        }
     }
     return true;
+}
+
+bool GuestMemory::ReadExclusive(std::uint64_t address, std::span<std::byte> out) {
+    reservation_.reset();
+    if (out.empty() || !Read(address, out)) {
+        return false;
+    }
+    reservation_.emplace(address, out.size());
+    return true;
+}
+
+bool GuestMemory::WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored) {
+    const auto reservation = std::exchange(reservation_, std::nullopt);
+    stored = false;
+    if (!reservation || reservation->address != address || reservation->size != data.size()) {
+        return true;
+    }
+    stored = Write(address, data);
+    return stored;
 }
 
 bool GuestMemory::CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const {

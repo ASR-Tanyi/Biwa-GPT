@@ -11,14 +11,14 @@ Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN com
 | Executable | Configured behavior | Output |
 | --- | --- | --- |
 | `biwa-demo-frame` | Initialize guest NVN objects, submit two command handles with clears and a draw, present, and finalize | Win32 presentation or offscreen readback of the triangle and background |
-| `biwa-demo-boot` | Boot the relocated NSO, call a host import, and report one missed guest function | `ExitProcess x0=42 interpreted=3` |
+| `biwa-demo-boot` | Boot the relocated NSO, call a host import, and report one missed guest function | `ExitProcess x0=42 interpreted=9` |
 | `biwa-demo-boot-covered` | Boot with the missed function lifted | `ExitProcess x0=42 interpreted=0` |
 | `biwa-demo-nso` | Execute direct and indirect guest calls with a JSON-selected hook | `x0=23` |
 | `biwa-demo-plain` | Run the original flat fixture | `x0=42` |
 | `biwa-demo-hook` | Change an input to the flat fixture's addition | `x0=122` |
 | `biwa-demo-takeover` | Replace the flat fixture's guest function | `x0=7` |
 
-The boot fixture exercises checked AArch64 stack pairs, signed literal loads, register-indexed loads, and a named import bound to a host callback. The tests replay boot coverage through the lifter, verify that the rebuilt fixture executes without fallback, and check that faulting memory instructions stop at the guest PC without committing writeback. The graphics fixture initializes one device, queue, cached memory pool, vertex buffer, RGBA8 texture, window, and command buffer. Retail bring-up needs the full loader, broader AArch64 lowering, Horizon services, and support for guest shaders and more NVN state.
+The boot fixture exercises checked AArch64 stack pairs, signed literal loads, register-indexed loads, an exclusive counter increment, and a named import bound to a host callback. The tests replay boot coverage through the lifter, verify that the rebuilt fixture executes without fallback, and check that faulting memory instructions stop at the guest PC without committing writeback. The graphics fixture initializes one device, queue, cached memory pool, vertex buffer, RGBA8 texture, window, and command buffer. Retail bring-up needs the full loader, broader AArch64 lowering, Horizon services, and support for guest shaders and more NVN state.
 
 ## Build and test
 
@@ -76,7 +76,7 @@ Pass an output path to the launcher to save a coverage snapshot from that run. F
 
 ```sh
 ./build/linux/biwa-demo-boot build/linux/boot-main.nso build/linux/captured-coverage.json
-./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-2 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
+./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-3 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso
 ```
 

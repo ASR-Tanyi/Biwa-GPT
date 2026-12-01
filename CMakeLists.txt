@@ -126,7 +126,7 @@ function(biwa_add_boot suffix)
         set(coverage_args --coverage "${ARGV1}")
     endif()
     add_custom_command(OUTPUT "${generated}"
-        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-2 "${biwa_boot_fixture}"
+        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-3 "${biwa_boot_fixture}"
             "${generated}" ${coverage_args}
         DEPENDS "${biwa_boot_profile}" "${biwa_boot_fixture}" ${biwa_lifter_dependency} ${ARGN}
         VERBATIM)

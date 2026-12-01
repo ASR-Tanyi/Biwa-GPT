@@ -57,6 +57,10 @@ int main(int argc, char** argv) {
                     std::cerr << "The guest did not call its imported function\n";
                     return 1;
                 }
+                if (report->cpu.x[10] != 1 || report->cpu.x[12] != 0) {
+                    std::cerr << "The exclusive increment did not update its guest counter\n";
+                    return 1;
+                }
                 std::cout << std::format("ExitProcess x0={} interpreted={}\n", report->cpu.x[0],
                                          report->interpreted_instructions);
                 return 0;
