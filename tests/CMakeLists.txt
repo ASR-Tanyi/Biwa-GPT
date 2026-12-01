@@ -3,6 +3,9 @@
 add_executable(biwa_runtime_test flat_runtime.c)
 target_link_libraries(biwa_runtime_test PRIVATE biwa_synthetic biwa_runtime)
 
+add_executable(biwa_nso_runtime_test nso_runtime.cpp)
+target_link_libraries(biwa_nso_runtime_test PRIVATE biwa_synthetic_nso biwa_runtime biwa_nx biwa_a64)
+
 if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     return()
 endif()
@@ -19,6 +22,16 @@ endfunction()
 biwa_check_port(plain 42)
 biwa_check_port(hook 122)
 biwa_check_port(takeover 7)
+biwa_check_port(nso 23)
+
+add_test(NAME nso_interpreter_comparison COMMAND biwa_nso_runtime_test "${biwa_nso_fixture}")
+add_test(NAME lift_nso_validation COMMAND "${CMAKE_COMMAND}"
+    "-DLIFTER=$<TARGET_FILE:biwa>"
+    "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+    "-DPORT=${biwa_nso_profile}"
+    "-DNSO=${biwa_nso_fixture}"
+    "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/lift_nso"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/lift_nso.cmake")
 
 add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
     "-DLIFTER=$<TARGET_FILE:biwa>"

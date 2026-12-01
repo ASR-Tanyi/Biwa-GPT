@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+
+#include "biwa/a64/interpreter.h"
+#include "biwa/nx/nso.h"
+#include "biwa/runtime/module.h"
+
+extern "C" const BiwaNsoProgram biwa_nso_program;
+
+namespace {
+
+constexpr std::uint64_t kReturnPc = 0x100000;
+constexpr std::uint64_t kLimit = 32;
+
+bool RunReference(const biwa::nx::Nso& nso, BiwaCpu& cpu) {
+    cpu.x[30] = kReturnPc;
+    const auto text_size = nso.segment(biwa::nx::NsoSegmentKind::kText).size;
+    for (std::uint64_t steps = 0; steps < kLimit && cpu.pc != kReturnPc; ++steps) {
+        if (cpu.pc % 4 != 0 || !biwa::nx::RangeFits(cpu.pc, 4, text_size)) {
+            return false;
+        }
+        if (cpu.pc == 0xa0) {
+            cpu.x[0] = 7;
+            cpu.pc = cpu.x[30];
+            continue;
+        }
+        if (cpu.pc == 0x80) {
+            cpu.x[0] += 4;
+        }
+        std::uint32_t word = 0;
+        std::memcpy(&word, nso.image.data() + cpu.pc, sizeof(word));
+        if (biwa::a64::Step(cpu, word) != biwa::a64::StepResult::kOk) {
+            return false;
+        }
+    }
+    return cpu.pc == kReturnPc;
+}
+
+bool Agrees(const biwa::nx::Nso& nso, std::uint64_t x0, std::uint64_t target) {
+    BiwaCpu compiled{};
+    compiled.x[0] = x0;
+    compiled.x[1] = target;
+    compiled.sp = 0x8000;
+    compiled.nzcv = 0xf0000000;
+    BiwaCpu interpreted = compiled;
+    if (!RunReference(nso, interpreted)) {
+        std::cerr << "The reference interpreter failed at PC " << interpreted.pc << '\n';
+        return false;
+    }
+    const auto result = biwa_nso_run(&biwa_nso_program, &compiled, kReturnPc, kLimit);
+    if (result != BIWA_NSO_OK || compiled.pc != interpreted.pc || compiled.nzcv != interpreted.nzcv ||
+        compiled.sp != interpreted.sp || !std::ranges::equal(compiled.x, interpreted.x)) {
+        std::cerr << "Compiled state differs for x0 " << x0 << " and indirect target " << target << '\n';
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        return 1;
+    }
+    const auto file = biwa::nx::OpenFileStorage(std::filesystem::path(argv[1]));
+    if (!file) {
+        std::cerr << file.error() << '\n';
+        return 1;
+    }
+    const auto nso = biwa::nx::ReadNso(**file);
+    if (!nso) {
+        std::cerr << nso.error() << '\n';
+        return 1;
+    }
+
+    constexpr std::array<std::uint64_t, 4> values{0, 20, UINT64_MAX - 4, UINT64_MAX - 7};
+    constexpr std::array<std::uint64_t, 3> targets{0, 0x90, 0xa0};
+    for (const auto target : targets) {
+        for (const auto x0 : values) {
+            if (!Agrees(*nso, x0, target)) {
+                return 1;
+            }
+        }
+    }
+    for (const auto target : {UINT64_C(0x91), UINT64_C(0x98), UINT64_C(0xf000)}) {
+        BiwaCpu cpu{};
+        cpu.x[1] = target;
+        if (biwa_nso_run(&biwa_nso_program, &cpu, kReturnPc, kLimit) != BIWA_NSO_MISSING_BLOCK ||
+            cpu.pc != target || cpu.x[30] != 0x54) {
+            std::cerr << "A missing indirect target should report its PC and preserve the guest link\n";
+            return 1;
+        }
+    }
+    BiwaCpu cpu{};
+    if (biwa_nso_run(&biwa_nso_program, &cpu, kReturnPc, 1) != BIWA_NSO_BLOCK_LIMIT || cpu.pc != 0x40) {
+        std::cerr << "The transfer limit should stop at the next block\n";
+        return 1;
+    }
+    if (biwa_nso_run(&biwa_nso_program, &cpu, 4, 1) != BIWA_NSO_INVALID_PROGRAM || cpu.pc != 0x40) {
+        std::cerr << "An in-module host return address should be rejected before entry\n";
+        return 1;
+    }
+    return 0;
+}

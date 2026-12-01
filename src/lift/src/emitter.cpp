@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "biwa/lift/emitter.h"
+
+#include <algorithm>
+#include <cstring>
+#include <format>
+#include <map>
+#include <optional>
+#include <set>
+#include <stdexcept>
+
+#include "biwa/lift/integer.h"
+
+namespace biwa::lift {
+namespace {
+
+using a64::Op;
+
+constexpr std::string_view kIndent = "            ";
+
+struct Plan {
+    std::map<std::uint64_t, std::uint32_t> words;
+    std::map<std::uint64_t, std::uint64_t> owners;  // block offset to one of its guest functions
+};
+
+std::string Address(std::uint64_t address) {
+    return std::format("UINT64_C({:#x})", address);
+}
+
+Plan MakePlan(const Module& module, const Analysis& analysis) {
+    Plan plan;
+    for (const auto& function : analysis.functions) {
+        for (const auto& block : function.blocks) {
+            plan.owners.try_emplace(block.begin, function.entry);
+            for (auto pc = block.begin; pc < block.end; pc += 4) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, module.image.data() + pc, sizeof(word));
+                plan.words.try_emplace(pc, word);
+                const auto op = a64::Decode(word);
+                if ((op == Op::BL || op == Op::BLR) && pc + 4 < block.end) {
+                    plan.owners.try_emplace(pc + 4, function.entry);
+                }
+            }
+        }
+        if (!function.blocks.empty()) {
+            plan.owners.insert_or_assign(function.entry, function.entry);
+        }
+    }
+    return plan;
+}
+
+void CheckTarget(const Plan& plan, std::uint64_t pc, std::uint64_t target) {
+    if (!plan.owners.contains(target)) {
+        throw std::runtime_error(std::format("no compiled block for main+{:#x} from main+{:#x}", target, pc));
+    }
+}
+
+std::uint64_t BranchTarget(Op op, std::uint32_t word, std::uint64_t pc, unsigned bits) {
+    const auto imm = std::uint64_t{a64::Field(op, word, 'i')};
+    const auto sign = UINT64_C(1) << (bits - 1);
+    return pc + ((imm ^ sign) - sign) * 4;
+}
+
+std::string EmitConditional(Op op, std::uint32_t word, std::uint64_t pc, const Plan& plan) {
+    const auto field = [=](char c) { return a64::Field(op, word, c); };
+    const bool bit_test = op == Op::TBZ || op == Op::TBNZ;
+    const auto target = BranchTarget(op, word, pc, bit_test ? 14 : 19);
+    const auto next = pc + 4;
+    CheckTarget(plan, pc, target);
+    CheckTarget(plan, pc, next);
+    std::string condition;
+    if (op == Op::B_cond) {
+        condition = std::format("sem_condition_holds(c->nzcv, {})", field('c'));
+    } else if (bit_test) {
+        condition = std::format("{}sem_bit_is_zero(c, {}, {})", op == Op::TBNZ ? "!" : "", field('t'), field('b'));
+    } else {
+        condition = std::format("{}sem_is_zero(c, {}, {})", op == Op::CBNZ ? "!" : "",
+                                field('z') ? "true" : "false", field('t'));
+    }
+    return std::format("{}c->pc = {} ? {} : {};\n", kIndent, condition, Address(target), Address(next));
+}
+
+std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t pc, const Plan& plan) {
+    switch (op) {
+        case Op::BL:
+        case Op::B_uncond: {
+            const auto target = BranchTarget(op, word, pc, 26);
+            CheckTarget(plan, pc, target);
+            std::string code;
+            if (op == Op::BL) {
+                CheckTarget(plan, pc, pc + 4);
+                code = std::format("{}c->x[30] = {};\n", kIndent, Address(pc + 4));
+            }
+            return code + std::format("{}c->pc = {};\n", kIndent, Address(target));
+        }
+        case Op::B_cond:
+        case Op::CBZ:
+        case Op::CBNZ:
+        case Op::TBZ:
+        case Op::TBNZ:
+            return EmitConditional(op, word, pc, plan);
+        case Op::BR:
+        case Op::BLR:
+        case Op::RET: {
+            // BLR X30 must read its target before updating X30 with the return address.
+            auto code = std::format("{}c->pc = sem_x(c, {});\n", kIndent, a64::Field(op, word, 'n'));
+            if (op == Op::BLR) {
+                CheckTarget(plan, pc, pc + 4);
+                code += std::format("{}c->x[30] = {};\n", kIndent, Address(pc + 4));
+            }
+            return code;
+        }
+        default:
+            return std::nullopt;
+    }
+}
+
+std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision& port) {
+    auto source = std::format("        case {}: {{\n", Address(start));
+    if (const auto takeover = port.takeovers.find(start); takeover != port.takeovers.end()) {
+        return source + std::format("{}{}(c);\n{}c->pc = c->x[30];\n{}return;\n        }}\n",
+                                    kIndent, takeover->second, kIndent, kIndent);
+    }
+    for (auto pc = start;; pc += 4) {
+        const auto word = plan.words.at(pc);
+        if (const auto hook = port.hooks.find(pc); hook != port.hooks.end()) {
+            source += std::format("{}c->pc = {};\n{}{}(c);\n", kIndent, Address(pc), kIndent, hook->second);
+        }
+        const auto op = a64::Decode(word);
+        if (op) {
+            if (const auto transfer = EmitTransfer(*op, word, pc, plan)) {
+                source += *transfer;
+                break;
+            }
+        }
+        if (word != 0xd503201f) {  // NOP
+            if (!op || (!IsIntegerOp(*op) && *op != Op::ADR && *op != Op::ADRP)) {
+                throw std::runtime_error(std::format("unsupported instruction {:#010x} at main+{:#x}", word, pc));
+            }
+            const auto code = EmitInteger(*op, word, pc, kIndent);
+            if (!code) {
+                throw std::runtime_error(std::format("invalid instruction encoding {:#010x} at main+{:#x}", word, pc));
+            }
+            source += *code;
+        }
+        if (plan.owners.contains(pc + 4) || !plan.words.contains(pc + 4)) {
+            CheckTarget(plan, pc, pc + 4);
+            source += std::format("{}c->pc = {};\n", kIndent, Address(pc + 4));
+            break;
+        }
+    }
+    return source + std::format("{}return;\n        }}\n", kIndent);
+}
+
+}  // namespace
+
+std::string EmitModule(const Module& module, const Analysis& analysis, const PortRevision& port) {
+    const Plan plan = MakePlan(module, analysis);
+    if (!plan.owners.contains(module.text.begin)) {
+        throw std::runtime_error("no compiled entry for main");
+    }
+
+    std::set<std::string> callbacks;
+    for (const auto& [offset, callback] : port.hooks) {
+        if (!plan.words.contains(offset)) {
+            throw std::runtime_error(std::format("hook at main+{:#x} is outside discovered code", offset));
+        }
+        callbacks.insert(callback);
+    }
+    for (const auto& [offset, callback] : port.takeovers) {
+        if (!plan.owners.contains(offset) ||
+            std::ranges::none_of(analysis.functions, [=](const Function& fn) { return fn.entry == offset; })) {
+            throw std::runtime_error(std::format("takeover at main+{:#x} is not a discovered function entry", offset));
+        }
+        callbacks.insert(callback);
+    }
+    std::string source =
+        "/* Generated by Biwa. */\n"
+        "#include \"biwa/a64/a64_sem.h\"\n"
+        "#include \"biwa/runtime/module.h\"\n\n";
+    for (const auto& callback : callbacks) {
+        source += std::format("extern void {}(BiwaCpu*);\n", callback);
+    }
+    source += '\n';
+
+    std::map<std::uint64_t, std::string> functions;
+    for (const auto& [offset, owner] : plan.owners) {
+        functions[owner] += EmitBlock(offset, plan, port);
+    }
+    for (const auto& [offset, blocks] : functions) {
+        source += std::format("static void fn_{:x}(BiwaCpu* c) {{\n    switch (c->pc) {{\n{}    }}\n}}\n\n",
+                              offset, blocks);
+    }
+    source += "static const BiwaNsoBlock blocks[] = {\n";
+    for (const auto& [offset, owner] : plan.owners) {
+        source += std::format("    {{{}, fn_{:x}}},\n", Address(offset), owner);
+    }
+    source += std::format(
+        "}};\n\n"
+        "const BiwaNsoProgram biwa_nso_program = {{\n"
+        "    .entry = {},\n"
+        "    .text_size = {},\n"
+        "    .blocks = blocks,\n"
+        "    .block_count = sizeof(blocks) / sizeof(blocks[0]),\n"
+        "}};\n", Address(module.text.begin), Address(module.text.end));
+    return source;
+}
+
+}  // namespace biwa::lift

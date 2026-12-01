@@ -3,6 +3,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -11,14 +12,17 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "biwa/a64/decoder.h"
-#include "biwa/a64/lowering.h"
+#include "biwa/core/file.h"
+#include "biwa/core/hex.h"
+#include "biwa/lift/emitter.h"
+#include "biwa/lift/integer.h"
+#include "biwa/nx/nso.h"
 
 namespace {
-
-using biwa::a64::Op;
 
 constexpr std::size_t kMaxWords = 4096;
 
@@ -59,21 +63,6 @@ std::uint64_t ImageId(const std::vector<std::uint32_t>& words) {
     return hash;
 }
 
-bool Supports(Op op) {
-    switch (op) {
-        case Op::ADD_imm:
-        case Op::ADDS_imm:
-        case Op::SUB_imm:
-        case Op::SUBS_imm:
-        case Op::MOVN:
-        case Op::MOVZ:
-        case Op::MOVK:
-            return true;
-        default:
-            return false;
-    }
-}
-
 std::string Emit(const std::vector<std::uint32_t>& words, std::uint64_t image_id) {
     constexpr std::uint32_t kRetX30 = 0xd65f03c0;
     if (words.empty() || words.back() != kRetX30) {
@@ -89,20 +78,15 @@ std::string Emit(const std::vector<std::uint32_t>& words, std::uint64_t image_id
     for (std::size_t i = 0; i + 1 < words.size(); ++i) {
         const std::size_t offset = 4 * i;
         const auto op = biwa::a64::Decode(words[i]);
-        if (!op || !Supports(*op)) {
+        if (!op || !biwa::lift::IsIntegerOp(*op)) {
             throw std::runtime_error(std::format("unsupported instruction {:#010x} at offset {:#x}", words[i], offset));
         }
-        biwa::a64::CallWriter writer;
-        if (biwa::a64::Lower(writer, *op, words[i], offset) != biwa::a64::Lowered::kDone) {
+        const auto statements = biwa::lift::EmitInteger(*op, words[i], offset, "    ");
+        if (!statements) {
             throw std::runtime_error(std::format("invalid instruction encoding {:#010x} at offset {:#x}", words[i], offset));
         }
         source += std::format("    biwa_flat_before_instruction(c, port, {:#x});\n", offset);
-        std::string_view statements = writer.text;
-        while (!statements.empty()) {
-            const auto end = statements.find('\n');
-            source += std::format("    {}\n", statements.substr(0, end));
-            statements.remove_prefix(end == std::string_view::npos ? statements.size() : end + 1);
-        }
+        source += *statements;
     }
 
     source += std::format(
@@ -144,27 +128,89 @@ void WriteSource(const std::filesystem::path& path, const std::string& source) {
     std::filesystem::remove(staging, error);
 }
 
+template <typename T>
+T Checked(biwa::Result<T> result) {
+    if (!result) {
+        throw std::runtime_error(result.error().message());
+    }
+    return std::move(*result);
+}
+
+void CheckDestination(const std::filesystem::path& input, const std::filesystem::path& output) {
+    if (std::filesystem::exists(output) && std::filesystem::equivalent(input, output)) {
+        throw std::runtime_error("input and output refer to the same file");
+    }
+}
+
+void LiftWords(const std::filesystem::path& input, const std::filesystem::path& output) {
+    CheckDestination(input, output);
+    const auto words = ReadWords(input);
+    const auto image_id = ImageId(words);
+    WriteSource(output, Emit(words, image_id));
+    std::cout << std::format("image id {:#018x}\n", image_id);
+}
+
+void LiftNso(const std::filesystem::path& profile, std::string_view version, const std::filesystem::path& input,
+             const std::filesystem::path& output) {
+    CheckDestination(profile, output);
+    CheckDestination(input, output);
+    const auto port = biwa::lift::ReadPortRevision(profile, version);
+
+    // Hash exactly the bytes the parser consumes, including the NSO header.
+    const auto file = Checked(biwa::InputFile::Open(input));
+    if (file.Size() > 2 * biwa::nx::kMaxNsoImageSize) {
+        throw std::runtime_error("main NSO exceeds the supported file size");
+    }
+    std::vector<std::byte> bytes(static_cast<std::size_t>(file.Size()));
+    if (const auto read = file.ReadAt(0, bytes); !read) {
+        throw std::runtime_error(read.error().message());
+    }
+    const auto digest = biwa::Sha256Of(bytes);
+    if (digest != port.sha256) {
+        throw std::runtime_error(std::format("main NSO SHA-256 mismatch (got {})", biwa::ToHex(digest)));
+    }
+    auto nso = Checked(biwa::nx::ReadNso(*biwa::nx::MakeMemoryStorage(std::move(bytes))));
+    if (nso.build_id != port.build_id) {
+        throw std::runtime_error(std::format("main NSO build ID mismatch (got {})", biwa::ToHex(nso.build_id)));
+    }
+    const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
+    auto seeds = biwa::lift::SeedEntries(module);
+    for (const auto offset : port.entries) {
+        if (!module.text.Contains(offset) || module.text.end - offset < 4) {
+            throw std::runtime_error(std::format("profile entry main+{:#x} is outside .text", offset));
+        }
+        std::uint32_t word = 0;
+        std::memcpy(&word, module.image.data() + offset, sizeof(word));
+        if (!biwa::a64::Decode(word)) {
+            throw std::runtime_error(std::format("profile entry main+{:#x} does not decode", offset));
+        }
+        seeds.push_back({.address = offset, .source = biwa::lift::EntrySource::kProfile, .from = 0});
+    }
+    const auto analysis = biwa::lift::Analyze(module, seeds);
+    WriteSource(output, biwa::lift::EmitModule(module, analysis, port));
+    std::cout << std::format("main: {} functions, {} rejected entries\n", analysis.functions.size(),
+                             analysis.rejected.size());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4 || std::string_view(argv[1]) != "lift-words") {
-        std::cerr << "Usage: biwa lift-words <input.hex> <output.c>\n";
-        return 2;
-    }
-
+    const std::string_view command = argc > 1 ? argv[1] : "";
     try {
-        const std::filesystem::path input = argv[2];
-        const std::filesystem::path output = argv[3];
-        if (std::filesystem::exists(output) && std::filesystem::equivalent(input, output)) {
-            throw std::runtime_error("input and output refer to the same file");
+        if (command == "lift-words" && argc == 4) {
+            LiftWords(argv[2], argv[3]);
+            return 0;
         }
-        const auto words = ReadWords(input);
-        const auto image_id = ImageId(words);
-        WriteSource(output, Emit(words, image_id));
-        std::cout << std::format("image id {:#018x}\n", image_id);
+        if (command == "lift-nso" && argc == 6) {
+            LiftNso(argv[2], argv[3], argv[4], argv[5]);
+            return 0;
+        }
     } catch (const std::exception& error) {
-        std::cerr << "biwa lift-words: " << error.what() << '\n';
+        std::cerr << "biwa " << command << ": " << error.what() << '\n';
         return 1;
     }
-    return 0;
+
+    std::cerr << "Usage: biwa lift-words <input.hex> <output.c>\n"
+                 "       biwa lift-nso <port.json> <revision> <main.nso> <output.c>\n";
+    return 2;
 }

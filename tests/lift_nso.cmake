@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+file(MAKE_DIRECTORY "${WORK}")
+set(output "${WORK}/main.c")
+set(profile "${WORK}/port.json")
+file(READ "${PORT}" original)
+
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" fixture-1 "${NSO}" "${output}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE info ERROR_VARIABLE err)
+if(NOT status STREQUAL "0" OR NOT info MATCHES "main: 4 functions")
+    message(FATAL_ERROR "Expected four discovered functions, got '${info}' (exit ${status}): ${err}")
+endif()
+file(READ "${output}" generated)
+
+function(check_rejection json revision image expected)
+    file(WRITE "${profile}" "${json}")
+    execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${profile}" "${revision}" "${image}" "${output}"
+        RESULT_VARIABLE status ERROR_VARIABLE err)
+    file(READ "${output}" preserved)
+    if(NOT status STREQUAL "1" OR NOT err MATCHES "${expected}" OR NOT preserved STREQUAL generated)
+        message(FATAL_ERROR "Expected '${expected}' with the previous output preserved, got exit ${status}: ${err}")
+    endif()
+endfunction()
+
+check_rejection("${original}" unknown "${NSO}" "unknown revision")
+string(JSON changed SET "${original}" schema_version 2)
+check_rejection("${changed}" fixture-1 "${NSO}" "schema_version must be 1")
+string(REGEX REPLACE "\"schema_version\":" "\"schema_version\": 1, \"schema_version\":" duplicate "${original}")
+check_rejection("${duplicate}" fixture-1 "${NSO}" "duplicate object key")
+string(JSON changed SET "${original}" revisions 0 modules main build_id
+    "\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "main NSO build ID mismatch")
+
+set(changed_image "${WORK}/changed.nso")
+configure_file("${NSO}" "${changed_image}" COPYONLY)
+file(APPEND "${changed_image}" "changed")
+check_rejection("${original}" fixture-1 "${changed_image}" "main NSO SHA-256 mismatch")
+
+string(JSON changed SET "${original}" revisions 0 entries 0 offset "\"0x92\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "aligned 64-bit hexadecimal")
+string(JSON changed SET "${original}" revisions 0 entries 0 offset "\"0x200\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "outside .text")
+string(JSON changed SET "${original}" revisions 0 hooks 0 offset "\"0x34\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "outside discovered code")
+string(JSON changed SET "${original}" revisions 0 takeovers 0 offset "\"0x84\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "not a discovered function entry")
+
+set(malformed_image "${WORK}/malformed.nso")
+file(WRITE "${malformed_image}" "NSO0")
+file(SHA256 "${malformed_image}" malformed_sha)
+string(JSON changed SET "${original}" revisions 0 modules main sha256 "\"${malformed_sha}\"")
+check_rejection("${changed}" fixture-1 "${malformed_image}" "not an NSO: too small")

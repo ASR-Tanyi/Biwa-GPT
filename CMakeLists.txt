@@ -22,14 +22,33 @@ if(WIN32)
     endif()
 endif()
 
+include(cmake/Dependencies.cmake)
+find_package(Threads REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_subdirectory(src/a64)
 
-add_library(biwa_runtime STATIC src/runtime/src/flat.c)
+add_library(biwa_core STATIC
+    src/core/src/error.cpp src/core/src/file.cpp src/core/src/hex.cpp
+    src/core/src/json.cpp src/core/src/sha256.cpp)
+target_include_directories(biwa_core PUBLIC src/core/include)
+target_link_libraries(biwa_core PUBLIC nlohmann_json::nlohmann_json PRIVATE MbedTLS::mbedcrypto)
+
+add_library(biwa_nx STATIC src/nx/src/nso.cpp src/nx/src/storage.cpp)
+target_include_directories(biwa_nx PUBLIC src/nx/include)
+target_link_libraries(biwa_nx PUBLIC biwa_core PRIVATE biwa_lz4 Threads::Threads)
+
+add_library(biwa_lift STATIC
+    src/lift/src/emitter.cpp src/lift/src/entries.cpp src/lift/src/functions.cpp
+    src/lift/src/integer.cpp src/lift/src/module.cpp src/lift/src/profile.cpp)
+target_include_directories(biwa_lift PUBLIC src/lift/include)
+target_link_libraries(biwa_lift PUBLIC biwa_nx biwa_a64)
+
+add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c)
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers)
 
 add_executable(biwa src/tools/main.cpp)
-target_link_libraries(biwa PRIVATE biwa_a64)
+target_link_libraries(biwa PRIVATE biwa_lift)
 
 set(BIWA_HOST_LIFTER "" CACHE FILEPATH "Path to a native biwa executable for cross builds")
 if(CMAKE_CROSSCOMPILING)
@@ -56,6 +75,25 @@ foreach(port IN ITEMS plain hook takeover)
     add_executable(biwa-demo-${port} ports/synthetic/launch.c ports/synthetic/${port}.c)
     target_link_libraries(biwa-demo-${port} PRIVATE biwa_synthetic biwa_runtime)
 endforeach()
+
+set(biwa_nso_port_dir "${CMAKE_CURRENT_SOURCE_DIR}/ports/synthetic/nso")
+set(biwa_nso_profile "${biwa_nso_port_dir}/port.json")
+set(biwa_nso_fixture "${CMAKE_CURRENT_BINARY_DIR}/synthetic-main.nso")
+set(biwa_nso_generated "${CMAKE_CURRENT_BINARY_DIR}/synthetic-module.c")
+
+add_custom_command(OUTPUT "${biwa_nso_fixture}"
+    COMMAND "${Python3_EXECUTABLE}" "${biwa_nso_port_dir}/make_nso.py" "${biwa_nso_fixture}"
+    DEPENDS "${biwa_nso_port_dir}/make_nso.py"
+    VERBATIM)
+add_custom_command(OUTPUT "${biwa_nso_generated}"
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_nso_profile}" fixture-1 "${biwa_nso_fixture}" "${biwa_nso_generated}"
+    DEPENDS "${biwa_nso_profile}" "${biwa_nso_fixture}" ${biwa_lifter_dependency}
+    VERBATIM)
+add_library(biwa_synthetic_nso OBJECT "${biwa_nso_generated}" "${biwa_nso_port_dir}/hooks.c")
+target_link_libraries(biwa_synthetic_nso PRIVATE biwa_runtime)
+
+add_executable(biwa-demo-nso "${biwa_nso_port_dir}/launch.c")
+target_link_libraries(biwa-demo-nso PRIVATE biwa_synthetic_nso biwa_runtime)
 
 include(CTest)
 if(BUILD_TESTING)

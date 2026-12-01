@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "title_id": "0000000000000000",
+  "revisions": [
+    {
+      "version": "fixture-1",
+      "modules": {
+        "main": {
+          "build_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sha256": "1c843dd2065d5521dfa6661f91c371c13d2d6655564f77e8fadc2cd240ec74ad"
+        }
+      },
+      "entries": [
+        {
+          "module": "main",
+          "offset": "0x90"
+        },
+        {
+          "module": "main",
+          "offset": "0xa0"
+        }
+      ],
+      "hooks": [
+        {
+          "module": "main",
+          "offset": "0x80",
+          "callback": "biwa_port_add_bonus"
+        }
+      ],
+      "takeovers": [
+        {
+          "module": "main",
+          "offset": "0xa0",
+          "callback": "biwa_port_replace_function"
+        }
+      ]
+    }
+  ]
+}
