@@ -4,6 +4,22 @@ Biwa is a Nintendo Switch static recompilation framework targeting Windows x64. 
 
 The [architecture](docs/architecture.md) describes the pipeline, port contract, reuse from the original Biwa, and bring-up milestones.
 
+## Development downloads
+
+The [dev prerelease](https://github.com/ASR-Tanyi/Biwa-GPT/releases/tag/dev) contains Windows x64 and Linux x64 `.tar.zst` archives for the latest published build from `main`. The archive names identify the source commit. Each branch push also keeps its packages in the corresponding [Actions run](https://github.com/ASR-Tanyi/Biwa-GPT/actions/workflows/dev.yml).
+
+Extract the archive for your platform and run the linked boot demo from the extracted directory. The archive includes the CLI, demo executables, and synthetic NSO fixtures.
+
+```powershell
+.\biwa-demo-boot-covered.exe boot-main.nso --peer boot-peer.nso
+```
+
+```sh
+./biwa-demo-boot-covered boot-main.nso --peer boot-peer.nso
+```
+
+Both commands should print `ExitProcess x0=42 interpreted=0`.
+
 ## Current milestone
 
 Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN command sequence through the shared Vulkan backend. The frame port pins its NSO revision and binds the NVN bootstrap to a host takeover. Guest code resolves the remaining procedures by name, calls them through guest addresses, and owns object initialization and teardown. [Frame port profile](ports/synthetic/frame/port.json)

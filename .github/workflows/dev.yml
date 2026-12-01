@@ -1,0 +1,180 @@
+name: Development builds
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }} x64)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-2025
+            cc: x86_64-w64-mingw32-clang
+            cxx: x86_64-w64-mingw32-clang++
+            suffix: .exe
+          - platform: linux
+            runner: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            suffix: ''
+    env:
+      LLVM_MINGW_VERSION: '20261117'
+      PACKAGE_NAME: biwa-${{ matrix.platform }}-x64-${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Windows toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "llvm-mingw-${env:LLVM_MINGW_VERSION}-ucrt-x86_64"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" `
+            -OutFile $zip -MaximumRetryCount 3
+          $checksum = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($checksum -ne '4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412') {
+            throw "llvm-mingw SHA-256 mismatch"
+          }
+          tar -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract llvm-mingw" }
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if (!(Test-Path (Join-Path $root bin/x86_64-w64-mingw32-clang++.exe))) {
+            throw "Could not locate the Windows x64 compiler"
+          }
+          (Join-Path $root bin) >> $env:GITHUB_PATH
+          $license = (Join-Path $root LICENSE.TXT).Replace('\', '/')
+          "BIWA_TOOLCHAIN_LICENSE=$license" >> $env:GITHUB_ENV
+
+      - name: Install Linux toolchain and Vulkan test driver
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14 libvulkan1 mesa-vulkan-drivers
+          archive="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive.tar.xz" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$archive.tar.xz"
+          echo "e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701  $RUNNER_TEMP/$archive.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/$archive.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$archive/bin" >> "$GITHUB_PATH"
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            flags=(-DCMAKE_EXE_LINKER_FLAGS=-static "-DBIWA_TOOLCHAIN_LICENSE=$BIWA_TOOLCHAIN_LICENSE")
+          else
+            flags=(-DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14)
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${flags[@]}"
+          cmake --build build --parallel
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package and smoke-test the archive
+        env:
+          EXE_SUFFIX: ${{ matrix.suffix }}
+        run: |
+          cpack --config build/CPackConfig.cmake -B dist -D "CPACK_PACKAGE_FILE_NAME=$PACKAGE_NAME"
+          mkdir packaged
+          cd packaged
+          cmake -E tar xf "../dist/$PACKAGE_NAME.tar.zst"
+          "./biwa-demo-boot-covered$EXE_SUFFIX" boot-main.nso --peer boot-peer.nso
+
+      - name: Upload commit archive
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: dist/${{ env.PACKAGE_NAME }}.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish dev prerelease
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: biwa-dev-release
+      queue: max
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: biwa-*-x64-${{ github.sha }}
+          path: dist
+          merge-multiple: true
+
+      - name: Update dev release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          main_sha=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "A newer main commit supersedes this build."
+            exit 0
+          fi
+
+          windows="biwa-windows-x64-$GITHUB_SHA.tar.zst"
+          linux="biwa-linux-x64-$GITHUB_SHA.tar.zst"
+          test -s "dist/$windows"
+          test -s "dist/$linux"
+          url="$GITHUB_SERVER_URL/$GH_REPO"
+          {
+            printf 'Development build from [%s](%s/commit/%s).\n\n' "${GITHUB_SHA:0:12}" "$url" "$GITHUB_SHA"
+            printf -- '- [Windows x64](%s/releases/download/dev/%s)\n' "$url" "$windows"
+            printf -- '- [Linux x64](%s/releases/download/dev/%s)\n\n' "$url" "$linux"
+            printf '[Build and test results](%s/actions/runs/%s)\n' "$url" "$GITHUB_RUN_ID"
+          } > release-notes.md
+
+          if gh release view dev >/dev/null 2>&1; then
+            uploaded=$(gh release view dev --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+            for asset in "$windows" "$linux"; do
+              if ! grep -Fxq "$asset" <<< "$uploaded"; then
+                gh release upload dev "dist/$asset" --clobber
+              fi
+            done
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/dev" -f "sha=$GITHUB_SHA" -F force=true --silent
+            gh release edit dev --title dev --draft=false --prerelease --latest=false --notes-file release-notes.md
+          else
+            gh release create dev "dist/$windows" "dist/$linux" --target "$GITHUB_SHA" \
+              --title dev --prerelease --latest=false --notes-file release-notes.md
+          fi
+
+          # Retire prior workflow packages after the new pair is published.
+          uploaded=$(gh release view dev --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          grep -Fxq "$windows" <<< "$uploaded"
+          grep -Fxq "$linux" <<< "$uploaded"
+          while IFS= read -r asset; do
+            if [[ "$asset" =~ ^biwa-(windows|linux)-x64-[0-9a-f]{40}\.tar\.zst$ &&
+                  "$asset" != "$windows" && "$asset" != "$linux" ]]; then
+              gh release delete-asset dev "$asset" --yes
+            fi
+          done <<< "$uploaded"

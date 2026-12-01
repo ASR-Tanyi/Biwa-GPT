@@ -172,3 +172,25 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+install(TARGETS biwa biwa-demo-plain biwa-demo-hook biwa-demo-takeover
+    biwa-demo-nso biwa-demo-boot biwa-demo-boot-covered biwa-demo-frame
+    RUNTIME DESTINATION .)
+install(FILES "${biwa_nso_fixture}" "${biwa_boot_fixture}" "${biwa_peer_fixture}" "${biwa_frame_fixture}"
+    LICENSE README.md DESTINATION .)
+install(FILES docs/architecture.md DESTINATION docs)
+install(DIRECTORY ports/synthetic DESTINATION ports FILES_MATCHING PATTERN "*.json" PATTERN "*.hex")
+install(FILES third_party/dynarmic/LICENSE.txt DESTINATION licenses RENAME Dynarmic.txt)
+install(FILES "${lz4_SOURCE_DIR}/lib/LICENSE" DESTINATION licenses RENAME LZ4.txt)
+install(FILES "${mbedtls_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME Mbed-TLS.txt)
+install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME nlohmann-json.txt)
+install(FILES "${vulkan_headers_SOURCE_DIR}/LICENSES/Apache-2.0.txt" "${vulkan_headers_SOURCE_DIR}/LICENSES/MIT.txt"
+    DESTINATION licenses/Vulkan-Headers)
+set(BIWA_TOOLCHAIN_LICENSE "" CACHE FILEPATH "License for toolchain runtime libraries included in packaged executables")
+if(BIWA_TOOLCHAIN_LICENSE)
+    install(FILES "${BIWA_TOOLCHAIN_LICENSE}" DESTINATION licenses RENAME llvm-mingw.txt)
+endif()
+
+set(CPACK_GENERATOR TZST)
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
+include(CPack)
