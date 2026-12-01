@@ -39,6 +39,12 @@ if(NOT count EQUAL 0)
     message(FATAL_ERROR "The covered build should report no missed entries")
 endif()
 
+execute_process(COMMAND ${EMULATOR} "${COVERED_BOOT}" "${NSO}" --peer "${PEER}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT status STREQUAL "0" OR NOT out STREQUAL "ExitProcess x0=42 interpreted=0")
+    message(FATAL_ERROR "Expected two fully compiled NSOs to exit without fallback (exit ${status}): ${out} ${err}")
+endif()
+
 string(JSON stale SET "${snapshot}" sha256 "\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"")
 file(WRITE "${coverage}" "${stale}")
 execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-3 "${NSO}" "${regenerated}"

@@ -119,6 +119,19 @@ add_custom_command(OUTPUT "${biwa_boot_fixture}"
     VERBATIM)
 add_custom_target(biwa_boot_input DEPENDS "${biwa_boot_fixture}")
 
+set(biwa_peer_fixture "${CMAKE_CURRENT_BINARY_DIR}/boot-peer.nso")
+set(biwa_peer_source "${CMAKE_CURRENT_BINARY_DIR}/boot-peer.c")
+add_custom_command(OUTPUT "${biwa_peer_fixture}"
+    COMMAND "${Python3_EXECUTABLE}" "${biwa_nso_port_dir}/make_nso.py" --peer "${biwa_peer_fixture}"
+    DEPENDS "${biwa_nso_port_dir}/make_nso.py"
+    VERBATIM)
+add_custom_command(OUTPUT "${biwa_peer_source}"
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-3 "${biwa_peer_fixture}" "${biwa_peer_source}" --module peer
+    DEPENDS "${biwa_boot_profile}" "${biwa_peer_fixture}" ${biwa_lifter_dependency}
+    VERBATIM)
+add_library(biwa_peer_fixture OBJECT "${biwa_peer_source}")
+target_link_libraries(biwa_peer_fixture PRIVATE biwa_runtime)
+
 function(biwa_add_boot suffix)
     set(generated "${CMAKE_CURRENT_BINARY_DIR}/boot${suffix}.c")
     set(coverage_args)
@@ -134,7 +147,7 @@ function(biwa_add_boot suffix)
     add_dependencies(biwa_boot_fixture${suffix} biwa_boot_input)
     target_link_libraries(biwa_boot_fixture${suffix} PRIVATE biwa_runtime)
     add_executable(biwa-demo-boot${suffix} "${biwa_boot_port_dir}/launch.cpp")
-    target_link_libraries(biwa-demo-boot${suffix} PRIVATE biwa_boot_fixture${suffix} biwa_boot)
+    target_link_libraries(biwa-demo-boot${suffix} PRIVATE biwa_boot_fixture${suffix} biwa_peer_fixture biwa_boot)
 endfunction()
 
 biwa_add_boot("")

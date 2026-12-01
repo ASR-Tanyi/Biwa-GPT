@@ -64,6 +64,15 @@ if(NOT status STREQUAL "0" OR NOT info MATCHES "MOD0:" OR NOT info MATCHES "main
     message(FATAL_ERROR "Unexpected NSO analysis (exit ${status}): ${info} ${err}")
 endif()
 
+string(JSON changed SET "${original}" revisions 0 hooks 0 module [["peer"]])
+check_rejection("${changed}" fixture-1 "${NSO}" "binding names unknown module 'peer'")
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" fixture-1 "${NSO}" "${output}" --module peer
+    RESULT_VARIABLE status ERROR_VARIABLE err)
+file(READ "${output}" reused)
+if(NOT status STREQUAL "1" OR NOT err MATCHES "unknown module 'peer'" OR NOT reused STREQUAL generated)
+    message(FATAL_ERROR "Unknown module selection should preserve generated output (exit ${status}): ${err}")
+endif()
+
 string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x200\"")
 check_rejection("${changed}" fixture-1 "${NSO}" "outside .text")
 string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x4\"")

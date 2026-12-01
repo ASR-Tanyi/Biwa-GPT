@@ -8,6 +8,11 @@
         "main": {
           "build_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
           "sha256": "76d861c3277e3d1c79c546e6abd5b1a4ceb839d6ae219181ac331d76680f8c9b"
+        },
+        "peer": {
+          "build_id": "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+          "sha256": "e05e4c8138b1727cdb7df4a6b747ca23b92fdefdc11df9811f3a85619153ae1a",
+          "entry": "0x40"
         }
       }
     }

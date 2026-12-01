@@ -62,6 +62,16 @@ typedef struct BiwaNsoProgram {
     uint8_t sha256[32];
 } BiwaNsoProgram;
 
+typedef struct BiwaNsoLoadedModule {
+    const BiwaNsoProgram* program;
+    uint64_t base;
+} BiwaNsoLoadedModule;
+
+/* Enters modules[0]. During dispatch, context->base is the active code module's guest base.
+   A companion with no compiled blocks runs through the checked fallback. */
+BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                                       BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks);
+
 /* Executes with virtual guest PCs and an aligned return_pc outside the module's text.
    The caller owns the context and any checked memory supplied through it. */
 BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, BiwaNsoContext* context,

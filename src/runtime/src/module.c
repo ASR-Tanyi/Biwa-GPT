@@ -22,32 +22,63 @@ static bool in_range(uint64_t pc, uint64_t base, uint64_t size) {
     return pc >= base && pc - base < size;
 }
 
-static bool valid_thunks(const BiwaNsoContext* context, uint64_t text_size, uint64_t return_pc) {
+static bool valid_thunks(const BiwaNsoContext* context, uint64_t return_pc) {
     if (context->thunk_count == 0) {
         return true;
     }
     const uint64_t base = context->thunk_base;
-    if (!context->thunks || base == 0 || base % 4 != 0 || context->thunk_count > (UINT64_MAX - base) / 4) {
-        return false;
-    }
-    const uint64_t size = context->thunk_count * UINT64_C(4);
-    return !in_range(return_pc, base, size) && !in_range(base, context->base, text_size) &&
-           !in_range(context->base, base, size);
+    return context->thunks && base != 0 && base % 4 == 0 && context->thunk_count <= (UINT64_MAX - base) / 4 &&
+           !in_range(return_pc, base, context->thunk_count * UINT64_C(4));
 }
 
-BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, BiwaNsoContext* context,
-                               uint64_t return_pc, uint64_t max_blocks) {
-    if (!program || !cpu || !context || context->base % 4096 != 0 || !program->blocks || program->block_count == 0 ||
-        program->entry >= program->text_size || program->entry % 4 != 0 ||
-        program->text_size > UINT64_MAX - context->base || return_pc % 4 != 0 ||
-        (return_pc >= context->base && return_pc - context->base < program->text_size) ||
-        !find_block(program, program->entry) || !valid_thunks(context, program->text_size, return_pc)) {
+static bool valid_modules(const BiwaNsoLoadedModule* modules, size_t count, const BiwaNsoContext* context,
+                          uint64_t return_pc) {
+    const uint64_t thunk_size = context->thunk_count * UINT64_C(4);
+    for (size_t i = 0; i < count; ++i) {
+        const BiwaNsoProgram* program = modules[i].program;
+        const uint64_t base = modules[i].base;
+        if (!program || (program->block_count && !program->blocks) || base % 4096 != 0 || program->text_size == 0 ||
+            program->text_size > UINT64_MAX - base || in_range(return_pc, base, program->text_size) ||
+            (thunk_size && (in_range(context->thunk_base, base, program->text_size) ||
+                            in_range(base, context->thunk_base, thunk_size)))) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const uint64_t previous_base = modules[j].base;
+            if (in_range(base, previous_base, modules[j].program->text_size) ||
+                in_range(previous_base, base, program->text_size)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static const BiwaNsoLoadedModule* find_module(const BiwaNsoLoadedModule* modules, size_t count, uint64_t pc) {
+    for (size_t i = 0; i < count; ++i) {
+        if (in_range(pc, modules[i].base, modules[i].program->text_size)) {
+            return &modules[i];
+        }
+    }
+    return NULL;
+}
+
+BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                                       BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks) {
+    if (!modules || count == 0 || !cpu || !context || return_pc % 4 != 0 ||
+        !valid_thunks(context, return_pc) || !valid_modules(modules, count, context, return_pc)) {
+        return BIWA_NSO_INVALID_PROGRAM;
+    }
+    const BiwaNsoProgram* main = modules[0].program;
+    if (main->entry >= main->text_size || main->entry % 4 != 0 || !find_block(main, main->entry)) {
         return BIWA_NSO_INVALID_PROGRAM;
     }
 
     context->fault_address = 0;
     context->svc = 0;
-    cpu->pc = context->base + program->entry;
+    const BiwaNsoLoadedModule* active = modules;
+    context->base = active->base;
+    cpu->pc = active->base + main->entry;
     cpu->x[30] = return_pc;
     bool interpreted = false;
     uint64_t fallthrough = 0;
@@ -72,10 +103,15 @@ BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, Biwa
             interpreted = false;
             continue;
         }
-        if (!in_range(cpu->pc, context->base, program->text_size)) {
-            return BIWA_NSO_MISSING_BLOCK;
+        if (!in_range(cpu->pc, active->base, active->program->text_size)) {
+            active = find_module(modules, count, cpu->pc);
+            if (!active) {
+                return BIWA_NSO_MISSING_BLOCK;
+            }
+            interpreted = false;
         }
-        const BiwaNsoBlock* block = find_block(program, cpu->pc - context->base);
+        context->base = active->base;
+        const BiwaNsoBlock* block = find_block(active->program, cpu->pc - active->base);
         BiwaNsoResult result;
         if (block && block->run) {
             interpreted = false;
@@ -93,6 +129,15 @@ BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, Biwa
         }
     }
     return BIWA_NSO_OK;
+}
+
+BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, BiwaNsoContext* context,
+                               uint64_t return_pc, uint64_t max_blocks) {
+    if (!context) {
+        return BIWA_NSO_INVALID_PROGRAM;
+    }
+    const BiwaNsoLoadedModule module = {.program = program, .base = context->base};
+    return biwa_nso_execute_modules(&module, 1, cpu, context, return_pc, max_blocks);
 }
 
 BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t return_pc, uint64_t max_blocks) {

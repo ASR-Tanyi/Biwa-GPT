@@ -189,6 +189,7 @@ Result<std::vector<Symbol>> ReadSymbols(const Image& image, const Tags& tags) {
         const auto info = image.Load<std::uint8_t>(at + 4);
         symbol.type = info & 0xF;
         symbol.binding = info >> 4;
+        symbol.visibility = image.Load<std::uint8_t>(at + 5) & 3;
         symbol.section = image.Load<std::uint16_t>(at + 6);
         symbol.defined = symbol.section != 0;  // SHN_UNDEF
         symbol.value = image.Load<std::uint64_t>(at + 8);

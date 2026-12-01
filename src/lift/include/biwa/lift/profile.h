@@ -26,8 +26,11 @@ struct PortRevision {
     std::map<std::uint64_t, PortBinding> hooks;
     std::map<std::uint64_t, PortBinding> takeovers;
     std::optional<std::uint64_t> entry;
+    std::string module = "main";
 };
 
-PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version);
+bool IsPortModuleName(std::string_view name);
+PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version,
+                              std::string_view module = "main");
 
 }  // namespace biwa::lift

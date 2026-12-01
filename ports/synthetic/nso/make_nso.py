@@ -49,10 +49,10 @@ def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b"", rod
     return pack_nso(text, rodata, data, rodata_base if rodata else data_base, data_base, 0)
 
 
-def pack_nso(text, rodata, data, rodata_base, data_base, bss_size):
+def pack_nso(text, rodata, data, rodata_base, data_base, bss_size, build_id=bytes(range(32))):
     header = bytearray(0x100)
     header[:4] = b"NSO0"
-    header[0x40:0x60] = bytes(range(32))
+    header[0x40:0x60] = build_id
     text_end = len(header) + len(text)
     struct.pack_into("<3I", header, 0x10, len(header), 0, len(text))
     struct.pack_into("<3I", header, 0x20, text_end, rodata_base, len(rodata))
@@ -130,6 +130,42 @@ def build_boot_nso():
         struct.pack_into("<QQ", data, 0x20 + index * 16, tag, value)
     struct.pack_into("<2I", data, 0x1C0, 1, 4)  # DT_HASH supplies the dynamic symbol count.
     return pack_nso(text, struct.pack("<QQi", 40, 0, -32), data, 0x800, 0x1000, 0x40)
+
+def build_peer_nso():
+    text = bytearray(0x54)
+    instructions = {
+        0x00: 0x14000010,  # b 0x40
+        0x40: 0x10007E0D,  # adr x13, 0x1000
+        0x44: 0xF94001AE,  # ldr x14, [x13] (main's exported data)
+        0x48: 0xF94001C9,  # ldr x9, [x14]
+        0x4C: 0xD1009D29,  # sub x9, x9, #39
+        0x50: 0xD65F03C0,  # ret
+    }
+    for offset, word in instructions.items():
+        struct.pack_into("<I", text, offset, word)
+
+    base = 0x1000
+    data = bytearray(0x148)
+    mod0 = 8
+    end = base + len(data)
+    struct.pack_into("<I", text, 4, mod0)
+    struct.pack_into("<4s6i", text, mod0, b"MOD0", base + 0x10 - mod0, end - mod0,
+                     end - mod0, base - mod0, base - mod0, end - mod0)
+
+    names = b"\0biwa_fixture_tick\0fixture_data\0"
+    data[0xA0:0xA0 + len(names)] = names
+    struct.pack_into("<IBBHQQ", data, 0xE8, names.index(b"biwa_fixture_tick"), 0x12, 0, 1, 0x40, 0x14)
+    struct.pack_into("<IBBHQQ", data, 0x100, names.index(b"fixture_data"), 0x11, 0, 0, 0, 0)
+    struct.pack_into("<2I", data, 0x120, 1, 3)
+    struct.pack_into("<QQq", data, 0x130, base, (2 << 32) | 1025, 0)
+    dynamic = [
+        (4, base + 0x120), (5, base + 0xA0), (6, base + 0xD0), (10, len(names)), (11, 24),
+        (7, base + 0x130), (8, 24), (9, 24), (0, 0),
+    ]
+    for index, (tag, value) in enumerate(dynamic):
+        struct.pack_into("<QQ", data, 0x10 + index * 16, tag, value)
+    return pack_nso(text, b"", data, base, base, 0, bytes(reversed(range(32))))
+
 
 def build_frame_nso():
     rodata_base, data_base = 0x1000, 0x2000
@@ -342,6 +378,6 @@ def build_frame_nso():
 
 
 if __name__ == "__main__":
-    builders = {"--boot": build_boot_nso, "--frame": build_frame_nso}
+    builders = {"--boot": build_boot_nso, "--peer": build_peer_nso, "--frame": build_frame_nso}
     builder = builders[sys.argv[1]] if len(sys.argv) == 3 else build_nso
     Path(sys.argv[-1]).write_bytes(builder())

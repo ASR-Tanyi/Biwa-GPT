@@ -25,11 +25,15 @@ struct Range {
 
 // ELF symbol types and bindings the analysis looks at.
 inline constexpr std::uint8_t kSymbolNoType = 0;    // STT_NOTYPE
+inline constexpr std::uint8_t kSymbolObject = 1;    // STT_OBJECT
 inline constexpr std::uint8_t kSymbolFunction = 2;  // STT_FUNC
 inline constexpr std::uint8_t kSymbolTls = 6;       // STT_TLS
 inline constexpr std::uint8_t kSymbolIfunc = 10;    // STT_GNU_IFUNC
 inline constexpr std::uint8_t kBindingLocal = 0;    // STB_LOCAL
+inline constexpr std::uint8_t kBindingGlobal = 1;  // STB_GLOBAL
 inline constexpr std::uint8_t kBindingWeak = 2;     // STB_WEAK
+inline constexpr std::uint8_t kVisibilityDefault = 0;    // STV_DEFAULT
+inline constexpr std::uint8_t kVisibilityProtected = 3;  // STV_PROTECTED
 inline constexpr std::uint16_t kFirstSpecialSection = 0xff00;  // SHN_LORESERVE
 inline constexpr std::uint16_t kAbsoluteSection = 0xfff1;
 
@@ -42,6 +46,7 @@ struct Symbol {
     std::uint8_t binding = 0;  // STB_*
     bool defined = false;
     std::uint16_t section = 0;  // st_shndx
+    std::uint8_t visibility = kVisibilityDefault;  // ELF64_ST_VISIBILITY(st_other)
 };
 
 // AArch64 relocation types.

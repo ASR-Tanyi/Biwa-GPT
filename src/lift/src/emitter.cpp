@@ -20,6 +20,7 @@ using a64::Op;
 constexpr std::string_view kIndent = "            ";
 
 struct Plan {
+    std::string_view module;
     std::map<std::uint64_t, std::uint32_t> words;
     std::map<std::uint64_t, std::uint64_t> owners;  // block offset to one of its guest functions
 };
@@ -40,8 +41,8 @@ std::string Bytes(const Sha256Digest& bytes) {
     return result;
 }
 
-Plan MakePlan(const Module& module, const Analysis& analysis) {
-    Plan plan;
+Plan MakePlan(const Module& module, const Analysis& analysis, std::string_view name) {
+    Plan plan{.module = name};
     for (const auto& function : analysis.functions) {
         for (const auto& block : function.blocks) {
             plan.owners.try_emplace(block.begin, function.entry);
@@ -64,7 +65,7 @@ Plan MakePlan(const Module& module, const Analysis& analysis) {
 
 void CheckTarget(const Plan& plan, std::uint64_t pc, std::uint64_t target) {
     if (!plan.owners.contains(target)) {
-        throw std::runtime_error(std::format("no compiled block for main+{:#x} from main+{:#x}", target, pc));
+        throw std::runtime_error(std::format("no compiled block for {}+{:#x} from {}+{:#x}", plan.module, target, plan.module, pc));
     }
 }
 
@@ -176,7 +177,7 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                 const auto kind = code.error() == IntegerEmitError::kInvalidEncoding
                                       ? "invalid instruction encoding" : "unsupported instruction";
                 const auto name = op ? a64::Info(*op).name : "unknown encoding";
-                throw std::runtime_error(std::format("{} {:#010x} at main+{:#x} ({})", kind, word, pc, name));
+                throw std::runtime_error(std::format("{} {:#010x} at {}+{:#x} ({})", kind, word, plan.module, pc, name));
             }
             source += *code;
         }
@@ -192,17 +193,20 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
 }  // namespace
 
 std::string EmitModule(const Module& module, const Analysis& analysis, const PortRevision& port) {
+    if (!IsPortModuleName(port.module)) {
+        throw std::runtime_error("invalid generated module name");
+    }
     const auto entry = port.entry.value_or(module.text.begin);
     if (std::ranges::none_of(analysis.functions, [entry](const Function& function) {
             return function.entry == entry && !function.blocks.empty();
         })) {
-        auto message = std::format("no compiled entry at main+{:#x}", entry);
+        auto message = std::format("no compiled entry at {}+{:#x}", port.module, entry);
         if (!port.entry) {
-            message += "; set modules.main.entry if startup is at a different offset";
+            message += std::format("; set modules.{}.entry if startup is at a different offset", port.module);
         }
         throw std::runtime_error(message);
     }
-    const Plan plan = MakePlan(module, analysis);
+    const Plan plan = MakePlan(module, analysis, port.module);
 
     std::map<std::string, bool> callbacks;
     const auto register_callback = [&](const PortBinding& binding) {
@@ -213,14 +217,15 @@ std::string EmitModule(const Module& module, const Analysis& analysis, const Por
     };
     for (const auto& [offset, binding] : port.hooks) {
         if (!plan.words.contains(offset)) {
-            throw std::runtime_error(std::format("hook at main+{:#x} is outside discovered code", offset));
+            throw std::runtime_error(std::format("hook at {}+{:#x} is outside discovered code", port.module, offset));
         }
         register_callback(binding);
     }
     for (const auto& [offset, binding] : port.takeovers) {
         if (!plan.owners.contains(offset) ||
             std::ranges::none_of(analysis.functions, [=](const Function& fn) { return fn.entry == offset; })) {
-            throw std::runtime_error(std::format("takeover at main+{:#x} is not a discovered function entry", offset));
+            throw std::runtime_error(std::format("takeover at {}+{:#x} is not a discovered function entry",
+                                                 port.module, offset));
         }
         register_callback(binding);
     }
@@ -251,16 +256,17 @@ std::string EmitModule(const Module& module, const Analysis& analysis, const Por
     for (const auto& [offset, owner] : plan.owners) {
         source += std::format("    {{{}, fn_{:x}}},\n", Address(offset), owner);
     }
+    const auto suffix = port.module == "main" ? std::string{} : "_" + port.module;
     source += std::format(
         "}};\n\n"
-        "const BiwaNsoProgram biwa_nso_program = {{\n"
+        "const BiwaNsoProgram biwa_nso_program{} = {{\n"
         "    .entry = {},\n"
         "    .text_size = {},\n"
         "    .blocks = blocks,\n"
         "    .block_count = sizeof(blocks) / sizeof(blocks[0]),\n"
         "    .build_id = {{{}}},\n"
         "    .sha256 = {{{}}},\n"
-        "}};\n", Address(entry), Address(module.text.end), Bytes(port.build_id), Bytes(port.sha256));
+        "}};\n", suffix, Address(entry), Address(module.text.end), Bytes(port.build_id), Bytes(port.sha256));
     return source;
 }
 

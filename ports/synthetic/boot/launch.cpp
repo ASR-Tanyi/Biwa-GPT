@@ -4,11 +4,13 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <string_view>
 
 #include "biwa/core/coverage.h"
 #include "biwa/runtime/boot.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
+extern "C" const BiwaNsoProgram biwa_nso_program_peer;
 
 namespace {
 
@@ -23,8 +25,9 @@ constexpr std::array kImports{biwa::runtime::BootImport{"biwa_fixture_tick", 0}}
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2 && argc != 3) {
-        std::cerr << "Usage: biwa-demo-boot <main.nso> [coverage.json]\n";
+    const bool link_peer = argc == 4 && std::string_view(argv[2]) == "--peer";
+    if (argc != 2 && argc != 3 && !link_peer) {
+        std::cerr << "Usage: biwa-demo-boot <main.nso> [coverage.json | --peer <peer.nso>]\n";
         return 2;
     }
     try {
@@ -35,9 +38,17 @@ int main(int argc, char** argv) {
             std::cerr << "The coverage output must differ from the input NSO\n";
             return 2;
         }
-        const auto report = biwa::runtime::BootNso(input, biwa_nso_program, {
-            .thunk_base = UINT64_C(0x7fff100000), .thunks = kThunks, .imports = kImports,
-        });
+        biwa::runtime::BootOptions options;
+        std::array<biwa::runtime::BootModule, 1> companions{};
+        if (link_peer) {
+            companions[0] = {"peer", argv[3], UINT64_C(0x7200000000), &biwa_nso_program_peer};
+            options.companions = companions;
+        } else {
+            options.thunk_base = UINT64_C(0x7fff100000);
+            options.thunks = kThunks;
+            options.imports = kImports;
+        }
+        const auto report = biwa::runtime::BootNso(input, biwa_nso_program, options);
         if (!report) {
             std::cerr << report.error() << '\n';
             return 1;

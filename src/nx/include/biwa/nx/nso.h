@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "biwa/core/error.h"
@@ -62,6 +63,7 @@ struct Nso {
 Result<Nso> ReadNso(const Storage& file);
 
 // Verify the file digest and the NSO build ID against the same local input snapshot.
-Result<Nso> ReadPinnedNso(const std::filesystem::path& path, const Sha256Digest& build_id, const Sha256Digest& sha256);
+Result<Nso> ReadPinnedNso(const std::filesystem::path& path, const Sha256Digest& build_id, const Sha256Digest& sha256,
+                         std::string_view module = "main");
 
 }  // namespace biwa::nx

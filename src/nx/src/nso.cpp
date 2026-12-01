@@ -110,23 +110,24 @@ Result<Nso> ReadNso(const Storage& file) {
     return nso;
 }
 
-Result<Nso> ReadPinnedNso(const std::filesystem::path& path, const Sha256Digest& build_id, const Sha256Digest& sha256) {
+Result<Nso> ReadPinnedNso(const std::filesystem::path& path, const Sha256Digest& build_id, const Sha256Digest& sha256,
+                         std::string_view module) {
     const auto file = InputFile::Open(path);
     if (!file) {
         return std::unexpected(file.error());
     }
     if (file->Size() > 2 * kMaxNsoImageSize) {
-        return Fail(Errc::kUnsupported, "main NSO exceeds the supported file size");
+        return Failf(Errc::kUnsupported, "{} NSO exceeds the supported file size", module);
     }
     std::vector<std::byte> bytes(static_cast<std::size_t>(file->Size()));
     BIWA_RETURN_IF_ERROR(file->ReadAt(0, bytes));
     const auto digest = Sha256Of(bytes);
     if (digest != sha256) {
-        return Failf(Errc::kCorrupt, "main NSO SHA-256 mismatch (got {})", ToHex(digest));
+        return Failf(Errc::kCorrupt, "{} NSO SHA-256 mismatch (got {})", module, ToHex(digest));
     }
     auto nso = ReadNso(*MakeMemoryStorage(std::move(bytes)));
     if (nso && nso->build_id != build_id) {
-        return Failf(Errc::kCorrupt, "main NSO build ID mismatch (got {})", ToHex(nso->build_id));
+        return Failf(Errc::kCorrupt, "{} NSO build ID mismatch (got {})", module, ToHex(nso->build_id));
     }
     return nso;
 }

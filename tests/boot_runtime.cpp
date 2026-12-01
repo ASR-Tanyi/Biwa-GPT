@@ -13,6 +13,7 @@
 #include "biwa/runtime/boot.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
+extern "C" const BiwaNsoProgram biwa_nso_program_peer;
 
 namespace {
 
@@ -313,6 +314,91 @@ bool TestImports(const std::filesystem::path& path, const std::filesystem::path&
     return true;
 }
 
+bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem::path& peer,
+                       const std::filesystem::path& temporary) {
+    constexpr std::uint64_t peer_base = 0x380000;
+    std::array companions{biwa::runtime::BootModule{"peer", peer, peer_base, &biwa_nso_program_peer}};
+    const biwa::runtime::BootOptions options{.base = kBase, .companions = companions};
+    const auto boot = [&](biwa::runtime::BootOptions selected) {
+        return biwa::runtime::BootNso(main, biwa_nso_program, selected);
+    };
+    const auto linked = boot(options);
+    if (!linked || linked->result != BIWA_NSO_SUPERVISOR_CALL || linked->svc != biwa::runtime::kSvcExitProcess ||
+        linked->cpu.pc != kBase + 0x88 || linked->cpu.x[1] != peer_base + 0x40 || linked->cpu.x[9] != 1 ||
+        linked->cpu.x[13] != peer_base + 0x1000 || linked->cpu.x[14] != kBase + 0x800 ||
+        linked->interpreted_instructions != 9 || !linked->companion_coverage.empty()) {
+        std::cerr << "Both compiled NSOs should resolve imports and dispatch at their own guest bases\n";
+        return false;
+    }
+
+    auto fallback = biwa_nso_program_peer;
+    fallback.blocks = nullptr;
+    fallback.block_count = 0;
+    companions[0].program = &fallback;
+    const auto interpreted = boot(options);
+    if (!interpreted || interpreted->result != BIWA_NSO_SUPERVISOR_CALL ||
+        interpreted->svc != biwa::runtime::kSvcExitProcess || interpreted->cpu.x[9] != 1 ||
+        interpreted->interpreted_instructions != 14 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->companion_coverage != decltype(interpreted->companion_coverage){{"peer", {0x40}}}) {
+        std::cerr << "Fallback must execute the companion and record its offsets separately\n";
+        return false;
+    }
+
+    const std::array<BiwaGuestThunk, 1> thunks{Tick};
+    constexpr std::array imports{biwa::runtime::BootImport{"biwa_fixture_tick", 0}};
+    auto override = options;
+    override.thunk_base = 0x400000;
+    override.thunks = thunks;
+    override.imports = imports;
+    const auto replaced = boot(override);
+    if (!replaced || replaced->result != BIWA_NSO_SUPERVISOR_CALL || replaced->cpu.x[9] != 43 ||
+        replaced->cpu.x[1] != override.thunk_base || !replaced->companion_coverage.empty()) {
+        std::cerr << "An explicit host import must still override an undefined symbol\n";
+        return false;
+    }
+
+    companions[0].base = kBase + 0x1000;
+    const auto overlap = boot(options);
+    companions[0].base = peer_base;
+    companions[0].path = main;
+    const auto unpinned = boot(options);
+    if (overlap || overlap.error().code() != biwa::Errc::kInvalidArgument ||
+        unpinned || !unpinned.error().message().contains("peer NSO SHA-256 mismatch")) {
+        std::cerr << "The loader must reject overlapping or mismatched companion NSOs\n";
+        return false;
+    }
+
+    auto variant = biwa::ReadFileBytes(peer);
+    constexpr std::size_t visibility = 0x100 + 0x54 + 0xe8 + 5;  // peer export's st_other
+    if (!variant || variant->size() <= visibility) {
+        return false;
+    }
+    (*variant)[visibility] = std::byte{2};  // STV_HIDDEN
+    companions[0].path = temporary;
+    if (!WriteVariant(temporary, *variant, fallback)) {
+        return false;
+    }
+    const auto hidden = boot(options);
+    if (!hidden || hidden->result != BIWA_NSO_SUPERVISOR_CALL || hidden->cpu.x[1] != 0 || hidden->cpu.x[9] != 0) {
+        std::cerr << "A hidden symbol must not satisfy the main module's weak import\n";
+        return false;
+    }
+
+    (*variant)[visibility] = std::byte{0};
+    constexpr std::uint32_t store = 0xf90001c9;  // str x9, [x14] into main's read-only data
+    std::memcpy(variant->data() + 0x100 + 0x48, &store, sizeof(store));
+    if (!WriteVariant(temporary, *variant, fallback)) {
+        return false;
+    }
+    const auto fault = boot(options);
+    if (!fault || fault->result != BIWA_NSO_MEMORY_FAULT || fault->cpu.pc != peer_base + 0x48 ||
+        fault->fault_address != kBase + 0x800) {
+        std::cerr << "A cross-module write must respect the exporting mapping's permissions\n";
+        return false;
+    }
+    return true;
+}
+
 bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem::path& temporary) {
     auto image = biwa::ReadFileBytes(path);
     constexpr std::size_t kFileOffset = 0x100 + 0xa0;  // .text offset plus the missed entry
@@ -351,10 +437,10 @@ bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
+    if (argc != 4) {
         return 1;
     }
     return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
-           TestInvalidBss(argv[1], argv[2]) && TestImports(argv[1], argv[2]) &&
-           TestFailedFallback(argv[1], argv[2]) ? 0 : 1;
+           TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
+           TestLinkedModules(argv[1], argv[2], argv[3]) && TestFailedFallback(argv[1], argv[3]) ? 0 : 1;
 }

@@ -25,7 +25,7 @@ constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 
 struct Execution {
     GuestMemory& memory;
-    std::set<std::uint64_t> coverage;
+    std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
 };
 
@@ -112,12 +112,24 @@ BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
     if (result == BIWA_NSO_OK || result == BIWA_NSO_SUPERVISOR_CALL) {
         ++execution.interpreted;
         if (new_entry) {
-            execution.coverage.insert(pc - context->base);
+            execution.coverage[context->base].insert(pc - context->base);
         }
     }
     return result;
 }
 
+struct LoadedImage {
+    std::string_view name;
+    std::uint64_t base;
+    lift::Module module;
+};
+
+struct Export {
+    const LoadedImage* image;
+    const lift::Symbol* symbol;
+};
+
+using Exports = std::map<std::string_view, Export>;
 using ImportSlots = std::map<std::string_view, std::uint64_t>;
 
 Result<ImportSlots> ReserveThunks(GuestMemory& memory, const BootOptions& options) {
@@ -141,121 +153,194 @@ Result<ImportSlots> ReserveThunks(GuestMemory& memory, const BootOptions& option
     return slots;
 }
 
-Result<std::uint64_t> RelocationValue(const lift::Module& module, const lift::Relocation& relocation,
-                                      std::uint64_t base, const ImportSlots& imports) {
+bool IsExport(const lift::Symbol& symbol) {
+    return symbol.defined && !symbol.name.empty() &&
+           (symbol.binding == lift::kBindingGlobal || symbol.binding == lift::kBindingWeak) &&
+           (symbol.visibility == lift::kVisibilityDefault || symbol.visibility == lift::kVisibilityProtected) &&
+           (symbol.type == lift::kSymbolNoType || symbol.type == lift::kSymbolFunction || symbol.type == lift::kSymbolObject);
+}
+
+Result<std::uint64_t> DefinitionAddress(const LoadedImage& image, const lift::Symbol& symbol) {
+    if (symbol.section == lift::kAbsoluteSection) {
+        return symbol.value;
+    }
+    if (symbol.section >= lift::kFirstSpecialSection || symbol.value > image.module.zero_fill.end) {
+        return Failf(Errc::kUnsupported, "invalid definition for '{}' in {}", symbol.name, image.name);
+    }
+    return image.base + symbol.value;
+}
+
+Result<std::uint64_t> RelocationValue(const LoadedImage& image, const lift::Relocation& relocation,
+                                      const ImportSlots& imports, const Exports& exports) {
     const auto addend = static_cast<std::uint64_t>(relocation.addend);
     switch (relocation.type) {
         case lift::kRelocRelative:
             if (relocation.symbol != 0) {
                 return Fail(Errc::kCorrupt, "invalid relative relocation symbol");
             }
-            if ((relocation.addend < 0 && (UINT64_C(0) - addend) > base) ||
-                (relocation.addend >= 0 && addend > UINT64_MAX - base)) {
-                return Failf(Errc::kCorrupt, "relative relocation overflows at main+{:#x}", relocation.offset);
+            if ((relocation.addend < 0 && (UINT64_C(0) - addend) > image.base) ||
+                (relocation.addend >= 0 && addend > UINT64_MAX - image.base)) {
+                return Failf(Errc::kCorrupt, "relative relocation overflows at {}+{:#x}", image.name, relocation.offset);
             }
-            return base + addend;
+            return image.base + addend;
         case lift::kRelocAbs64:
         case lift::kRelocGlobDat:
         case lift::kRelocJumpSlot:
             break;
         default:
-            return Failf(Errc::kUnsupported, "relocation type {} at main+{:#x}", relocation.type, relocation.offset);
+            return Failf(Errc::kUnsupported, "relocation type {} at {}+{:#x}", relocation.type, image.name, relocation.offset);
     }
 
     if (relocation.symbol == 0) {
         return addend;
     }
-    const auto& symbol = module.symbols[relocation.symbol];
+    const auto& symbol = image.module.symbols[relocation.symbol];
     if (symbol.type == lift::kSymbolTls || symbol.type == lift::kSymbolIfunc) {
-        return Failf(Errc::kUnsupported, "symbol '{}' requires TLS or a resolver at main+{:#x}",
-                     symbol.name, relocation.offset);
+        return Failf(Errc::kUnsupported, "symbol '{}' requires TLS or a resolver at {}+{:#x}",
+                     symbol.name, image.name, relocation.offset);
     }
     if (symbol.defined) {
-        if (symbol.section == lift::kAbsoluteSection) {
-            return symbol.value + addend;
-        }
-        if (symbol.section >= lift::kFirstSpecialSection || symbol.value > module.zero_fill.end) {
-            return Failf(Errc::kUnsupported, "invalid definition for '{}' at main+{:#x}", symbol.name, relocation.offset);
-        }
-        return base + symbol.value + addend;
+        return DefinitionAddress(image, symbol).transform([addend](auto address) { return address + addend; });
+    }
+    if (symbol.visibility != lift::kVisibilityDefault) {
+        return Failf(Errc::kUnsupported, "undefined non-default symbol '{}' at {}+{:#x}",
+                     symbol.name, image.name, relocation.offset);
     }
     if (const auto slot = imports.find(symbol.name); slot != imports.end()) {
         if (relocation.addend != 0 || (symbol.type != lift::kSymbolFunction && symbol.type != lift::kSymbolNoType)) {
-            return Failf(Errc::kUnsupported, "import '{}' at main+{:#x} cannot address a function thunk",
-                         symbol.name, relocation.offset);
+            return Failf(Errc::kUnsupported, "import '{}' at {}+{:#x} cannot address a function thunk",
+                         symbol.name, image.name, relocation.offset);
         }
         return slot->second;
+    }
+    if (const auto binding = exports.find(symbol.name); binding != exports.end()) {
+        const auto& definition = *binding->second.symbol;
+        if ((symbol.type != lift::kSymbolNoType && definition.type != lift::kSymbolNoType &&
+             symbol.type != definition.type) ||
+            (relocation.type == lift::kRelocJumpSlot && definition.type == lift::kSymbolObject)) {
+            return Failf(Errc::kUnsupported, "import '{}' at {}+{:#x} has an incompatible definition in {}",
+                         symbol.name, image.name, relocation.offset, binding->second.image->name);
+        }
+        return DefinitionAddress(*binding->second.image, definition)
+            .transform([addend](auto address) { return address + addend; });
     }
     if (symbol.binding == lift::kBindingWeak) {
         return addend;
     }
-    return Failf(Errc::kNotFound, "unresolved import '{}' at main+{:#x}", symbol.name, relocation.offset);
+    return Failf(Errc::kNotFound, "unresolved import '{}' at {}+{:#x}", symbol.name, image.name, relocation.offset);
 }
 
-Status ApplyRelocations(GuestMemory& memory, const lift::Module& module, std::uint64_t base,
-                        const ImportSlots& imports) {
+Status ApplyRelocations(GuestMemory& memory, const LoadedImage& image,
+                        const ImportSlots& imports, const Exports& exports) {
     std::set<std::uint64_t> places;
-    for (const auto& relocation : module.relocations) {
+    for (const auto& relocation : image.module.relocations) {
         const auto next = places.lower_bound(relocation.offset);
         if ((next != places.end() && *next - relocation.offset < sizeof(std::uint64_t)) ||
             (next != places.begin() && relocation.offset - *std::prev(next) < sizeof(std::uint64_t))) {
-            return Failf(Errc::kCorrupt, "overlapping relocation at main+{:#x}", relocation.offset);
+            return Failf(Errc::kCorrupt, "overlapping relocation at {}+{:#x}", image.name, relocation.offset);
         }
         places.emplace_hint(next, relocation.offset);
 
-        const auto value = RelocationValue(module, relocation, base, imports);
+        const auto value = RelocationValue(image, relocation, imports, exports);
         if (!value) {
             return std::unexpected(value.error());
         }
-        if (!memory.Write(base + relocation.offset, std::as_bytes(std::span(&*value, 1)))) {
-            return Failf(Errc::kCorrupt, "relocation target main+{:#x} is outside writable memory", relocation.offset);
+        if (!memory.Write(image.base + relocation.offset, std::as_bytes(std::span(&*value, 1)))) {
+            return Failf(Errc::kCorrupt, "relocation target {}+{:#x} is outside writable memory",
+                         image.name, relocation.offset);
         }
     }
     return {};
 }
 
-Result<GuestMemory> LoadImage(const std::filesystem::path& path, const BiwaNsoProgram& program,
-                              const BootOptions& options) {
-    const auto base = options.base;
+Result<LoadedImage> ReadImage(const BootModule& input) {
+    if (!input.program || input.base % 4096 != 0) {
+        return Failf(Errc::kInvalidArgument, "invalid descriptor or base for {}", input.name);
+    }
+    const auto& program = *input.program;
     Sha256Digest build_id;
     Sha256Digest digest;
     std::ranges::copy(program.build_id, build_id.begin());
     std::ranges::copy(program.sha256, digest.begin());
-    auto nso = nx::ReadPinnedNso(path, build_id, digest);
+    auto nso = nx::ReadPinnedNso(input.path, build_id, digest, input.name);
     if (!nso) {
-        return std::unexpected(std::move(nso).error());
+        return std::unexpected(nso.error());
     }
     auto module = lift::LoadModule(std::move(*nso));
     if (!module) {
-        return std::unexpected(std::move(module).error());
+        return Failf(module.error().code(), "{}: {}", input.name, module.error().message());
     }
-    if (module->text.end != program.text_size || !nx::RangeFits(program.entry, 4, program.text_size)) {
-        return Fail(Errc::kCorrupt, "compiled entry or text size differs from the loaded module");
+    if (module->text.end != program.text_size ||
+        (input.name == "main" && !nx::RangeFits(program.entry, 4, program.text_size))) {
+        return Failf(Errc::kCorrupt, "compiled entry or text size differs from {}", input.name);
     }
-    if (base % 4096 != 0 || module->zero_fill.end > UINT64_MAX - base) {
-        return Fail(Errc::kInvalidArgument, "invalid NSO guest base address");
+    if (module->zero_fill.end > UINT64_MAX - input.base) {
+        return Failf(Errc::kInvalidArgument, "invalid NSO guest base address for {}", input.name);
+    }
+    return LoadedImage{input.name, input.base, std::move(*module)};
+}
+
+Status MapImage(GuestMemory& memory, const LoadedImage& image) {
+    const auto& module = image.module;
+    const auto bytes = std::span<const std::byte>(module.image);
+    const auto map_segment = [&](lift::Range range, std::uint64_t mapped_end, GuestAccess access) -> Status {
+        if (range.begin == mapped_end) {
+            return {};
+        }
+        return memory.Map(image.base + range.begin, mapped_end - range.begin, access,
+                          bytes.subspan(range.begin, range.Size()));
+    };
+    BIWA_RETURN_IF_ERROR(map_segment(module.text, module.text.end, GuestAccess::kRead | GuestAccess::kExecute));
+    BIWA_RETURN_IF_ERROR(map_segment(module.rodata, module.rodata.end, GuestAccess::kRead));
+    return map_segment(module.data, module.zero_fill.end, kReadWrite);
+}
+
+Result<GuestMemory> LoadImages(const std::filesystem::path& path, const BiwaNsoProgram& program,
+                               const BootOptions& options) {
+    auto main = ReadImage({"main", path, options.base, &program});
+    if (!main) {
+        return std::unexpected(main.error());
+    }
+    std::vector<LoadedImage> images;
+    images.reserve(options.companions.size() + 1);
+    images.push_back(std::move(*main));
+    std::set<std::string_view> names{"main"};
+    for (const auto& companion : options.companions) {
+        if (companion.name.empty() || !names.insert(companion.name).second) {
+            return Failf(Errc::kInvalidArgument, "invalid or duplicate module name '{}'", companion.name);
+        }
+        auto image = ReadImage(companion);
+        if (!image) {
+            return std::unexpected(image.error());
+        }
+        const auto end = image->base + image->module.zero_fill.end;
+        for (const auto& previous : images) {
+            if (image->base < previous.base + previous.module.zero_fill.end && previous.base < end) {
+                return Failf(Errc::kInvalidArgument, "guest image ranges overlap for {} and {}", image->name, previous.name);
+            }
+        }
+        images.push_back(std::move(*image));
     }
 
     GuestMemory memory;
-    const auto image = std::span<const std::byte>(module->image);
-    const auto map_segment = [&](lift::Range range, GuestAccess access) -> Status {
-        if (range.Size() == 0) {
-            return {};
+    Exports exports;
+    for (const auto& image : images) {
+        BIWA_RETURN_IF_ERROR(MapImage(memory, image));
+        if (!options.companions.empty()) {
+            for (const auto& symbol : image.module.symbols) {
+                if (IsExport(symbol)) {
+                    exports.try_emplace(symbol.name, Export{&image, &symbol});
+                }
+            }
         }
-        return memory.Map(base + range.begin, range.Size(), access, image.subspan(range.begin, range.Size()));
-    };
-    BIWA_RETURN_IF_ERROR(map_segment(module->text, GuestAccess::kRead | GuestAccess::kExecute));
-    BIWA_RETURN_IF_ERROR(map_segment(module->rodata, GuestAccess::kRead));
-    const auto data_size = module->zero_fill.end - module->data.begin;
-    if (data_size != 0) {
-        BIWA_RETURN_IF_ERROR(memory.Map(base + module->data.begin, data_size, kReadWrite,
-                                        image.subspan(module->data.begin, module->data.Size())));
     }
     const auto imports = ReserveThunks(memory, options);
     if (!imports) {
         return std::unexpected(imports.error());
     }
-    BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, *module, base, *imports));
+    for (const auto& image : images) {
+        BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, image, *imports, exports));
+    }
     return memory;
 }
 
@@ -263,11 +348,11 @@ Result<GuestMemory> LoadImage(const std::filesystem::path& path, const BiwaNsoPr
 
 Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaNsoProgram& program,
                                  std::uint64_t base) {
-    return LoadImage(path, program, {.base = base});
+    return LoadImages(path, program, {.base = base});
 }
 
 Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgram& program, BootOptions options) {
-    auto memory = LoadImage(path, program, options);
+    auto memory = LoadImages(path, program, options);
     if (!memory) {
         return std::unexpected(std::move(memory).error());
     }
@@ -281,11 +366,26 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
         .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
     };
-    report.result = biwa_nso_execute(&program, &report.cpu, &context, UINT64_MAX - 3, options.max_blocks);
+    std::vector<BiwaNsoLoadedModule> modules;
+    modules.reserve(options.companions.size() + 1);
+    modules.push_back({&program, options.base});
+    for (const auto& companion : options.companions) {
+        modules.push_back({companion.program, companion.base});
+    }
+    report.result = biwa_nso_execute_modules(modules.data(), modules.size(), &report.cpu, &context,
+                                            UINT64_MAX - 3, options.max_blocks);
     report.fault_address = context.fault_address;
     report.svc = context.svc;
     report.interpreted_instructions = execution.interpreted;
-    report.coverage.assign(execution.coverage.begin(), execution.coverage.end());
+    if (const auto main = execution.coverage.find(options.base); main != execution.coverage.end()) {
+        report.coverage.assign(main->second.begin(), main->second.end());
+    }
+    for (const auto& companion : options.companions) {
+        if (const auto covered = execution.coverage.find(companion.base); covered != execution.coverage.end()) {
+            report.companion_coverage.emplace(companion.name,
+                std::vector<std::uint64_t>(covered->second.begin(), covered->second.end()));
+        }
+    }
     return report;
 }
 

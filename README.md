@@ -50,6 +50,14 @@ To regenerate the NSO fixture's C after building on Linux:
 
 The lifter takes a profile, a revision name, and one prepared `main` NSO. It emits C for the discovered functions and a dispatch table. If startup is at a known offset after a module header, set `modules.main.entry` in that revision to the aligned hexadecimal offset. Without an override, startup defaults to the beginning of `.text`. The original `biwa lift-words <input.hex> <output.c>` demonstration remains available.
 
+When a revision lists additional NSOs under `modules`, pass `--module <name>` to lift one of them. Its generated program descriptor uses the module name as a suffix. The launcher supplies each companion's NSO path, guest base, and descriptor through `BootOptions::companions`.
+
+The synthetic linked boot calls the companion's `biwa_fixture_tick` export. The companion reads an exported value from `main` and returns. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
+
+```sh
+./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso --peer build/linux/boot-peer.nso
+```
+
 Inspect a local NSO before configuring a port. The command reports the segment layout and counts of symbols, imports, relocations by AArch64 ABI type, and unwind entries. With `--analyze`, it also reports entry and function discovery. The first discovered entry is ordered by address.
 
 ```sh

@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -19,6 +21,13 @@ struct BootImport {
     std::size_t thunk;  // Index into BootOptions::thunks.
 };
 
+struct BootModule {
+    std::string_view name;
+    std::filesystem::path path;
+    std::uint64_t base;
+    const BiwaNsoProgram* program;
+};
+
 struct BootOptions {
     std::uint64_t base = UINT64_C(0x7100000000);
     std::uint64_t max_blocks = 100000;
@@ -26,6 +35,8 @@ struct BootOptions {
     std::uint64_t thunk_base = 0;
     std::span<const BiwaGuestThunk> thunks{};
     std::span<const BootImport> imports{};
+    // Pinned companion images in import lookup order. Boot starts at main's entry.
+    std::span<const BootModule> companions{};
 };
 
 struct BootReport {
@@ -34,7 +45,8 @@ struct BootReport {
     std::uint64_t fault_address = 0;
     std::uint16_t svc = 0;
     std::size_t interpreted_instructions = 0;
-    std::vector<std::uint64_t> coverage;  // sorted module-relative fallback entry offsets
+    std::vector<std::uint64_t> coverage;  // sorted main-relative fallback entry offsets
+    std::map<std::string, std::vector<std::uint64_t>> companion_coverage;
 };
 
 // Only the headless fixture's process exit call is handled by the launcher.

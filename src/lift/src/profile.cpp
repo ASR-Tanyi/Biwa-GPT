@@ -73,13 +73,6 @@ std::uint64_t ReadAddress(const Json& object, std::string_view field) {
     return address;
 }
 
-std::uint64_t ReadOffset(const Json& binding) {
-    if (ReadString(binding, "module") != "main") {
-        Invalid("this lifter accepts the 'main' module");
-    }
-    return ReadAddress(binding, "offset");
-}
-
 const Json& ReadArray(const Json& value, std::string_view field) {
     if (!value.is_array()) {
         Invalid(std::format("'{}' must be an array", field));
@@ -87,12 +80,24 @@ const Json& ReadArray(const Json& value, std::string_view field) {
     return value;
 }
 
-std::map<std::uint64_t, PortBinding> ReadBindings(const Json& revision, std::string_view field) {
-    std::map<std::uint64_t, PortBinding> bindings;
+using Modules = std::map<std::string, PortRevision, std::less<>>;
+
+PortRevision& BindingModule(Modules& modules, const Json& binding) {
+    const auto name = ReadString(binding, "module");
+    const auto found = modules.find(name);
+    if (found == modules.end()) {
+        Invalid(std::format("binding names unknown module '{}'", name));
+    }
+    return found->second;
+}
+
+void ReadBindings(const Json& revision, std::string_view field, Modules& modules,
+                  std::map<std::uint64_t, PortBinding> PortRevision::* destination) {
     if (const auto list = revision.find(field); list != revision.end()) {
         for (const auto& binding : ReadArray(*list, field)) {
             CheckFields(binding, {"module", "offset", "callback", "with_context"}, field);
-            const auto offset = ReadOffset(binding);
+            auto& port = BindingModule(modules, binding);
+            const auto offset = ReadAddress(binding, "offset");
             const auto name = ReadString(binding, "callback");
             constexpr std::string_view prefix = "biwa_port_";
             if (!name.starts_with(prefix) || name.size() == prefix.size() ||
@@ -105,45 +110,59 @@ std::map<std::uint64_t, PortBinding> ReadBindings(const Json& revision, std::str
                 Invalid("'with_context' must be a boolean");
             }
             const bool with_context = context != binding.end() && context->get<bool>();
-            if (!bindings.try_emplace(offset, PortBinding{std::string(name), with_context}).second) {
-                Invalid(std::format("duplicate {} binding at main+{:#x}", field, offset));
+            if (!(port.*destination).try_emplace(offset, PortBinding{std::string(name), with_context}).second) {
+                Invalid(std::format("duplicate {} binding at {}+{:#x}", field, port.module, offset));
             }
         }
     }
-    return bindings;
 }
 
-PortRevision ParseRevision(const Json& revision) {
+Modules ParseRevision(const Json& revision) {
     const auto& modules = Required(revision, "modules");
-    CheckFields(modules, {"main"}, "modules");
-    const auto& main = Required(modules, "main");
-    CheckFields(main, {"build_id", "sha256", "entry"}, "modules.main");
+    if (!modules.is_object() || !modules.contains("main")) {
+        Invalid("modules must be an object with a 'main' module");
+    }
 
-    PortRevision port{
-        .build_id = ReadHex<32>(main, "build_id"),
-        .sha256 = ReadHex<32>(main, "sha256"),
-        .entries = {},
-        .hooks = ReadBindings(revision, "hooks"),
-        .takeovers = ReadBindings(revision, "takeovers"),
-        .entry = main.contains("entry") ? std::optional{ReadAddress(main, "entry")} : std::nullopt,
-    };
+    Modules parsed;
+    for (const auto& [name, metadata] : modules.items()) {
+        if (!IsPortModuleName(name)) {
+            Invalid(std::format("invalid module name '{}'", name));
+        }
+        CheckFields(metadata, {"build_id", "sha256", "entry"}, "module");
+        parsed.try_emplace(name, PortRevision{
+            .build_id = ReadHex<32>(metadata, "build_id"),
+            .sha256 = ReadHex<32>(metadata, "sha256"),
+            .entries = {},
+            .hooks = {},
+            .takeovers = {},
+            .entry = metadata.contains("entry") ? std::optional{ReadAddress(metadata, "entry")} : std::nullopt,
+            .module = name,
+        });
+    }
+    ReadBindings(revision, "hooks", parsed, &PortRevision::hooks);
+    ReadBindings(revision, "takeovers", parsed, &PortRevision::takeovers);
     if (const auto list = revision.find("entries"); list != revision.end()) {
-        std::set<std::uint64_t> seen;
+        std::map<std::string_view, std::set<std::uint64_t>> seen;
         for (const auto& entry : ReadArray(*list, "entries")) {
             CheckFields(entry, {"module", "offset"}, "entries");
-            const auto offset = ReadOffset(entry);
-            if (!seen.insert(offset).second) {
-                Invalid(std::format("duplicate entry at main+{:#x}", offset));
+            auto& port = BindingModule(parsed, entry);
+            const auto offset = ReadAddress(entry, "offset");
+            if (!seen[port.module].insert(offset).second) {
+                Invalid(std::format("duplicate entry at {}+{:#x}", port.module, offset));
             }
             port.entries.push_back(offset);
         }
     }
-    return port;
+    return parsed;
 }
 
 }  // namespace
 
-PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version) {
+bool IsPortModuleName(std::string_view name) {
+    return !name.empty() && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string_view::npos;
+}
+
+PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version, std::string_view module) {
     const auto profile = ReadJson(path);
     if (!profile) {
         Invalid(profile.error().message());
@@ -165,7 +184,11 @@ PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_vie
         }
         auto parsed = ParseRevision(revision);
         if (name == version) {
-            selected = std::move(parsed);
+            const auto found = parsed.find(module);
+            if (found == parsed.end()) {
+                Invalid(std::format("unknown module '{}' in revision '{}'", module, version));
+            }
+            selected = std::move(found->second);
         }
     }
     if (!selected) {

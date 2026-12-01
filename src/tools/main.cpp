@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -178,23 +179,23 @@ void InspectNso(const std::filesystem::path& input, bool analyze) {
 }
 
 void LiftNso(const std::filesystem::path& profile, std::string_view version, const std::filesystem::path& input,
-             const std::filesystem::path& output, const std::filesystem::path& coverage = {}) {
+             const std::filesystem::path& output, const std::filesystem::path& coverage, std::string_view module_name) {
     CheckDestination(profile, output);
     CheckDestination(input, output);
-    const auto port = biwa::lift::ReadPortRevision(profile, version);
+    const auto port = biwa::lift::ReadPortRevision(profile, version, module_name);
 
-    auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256));
+    auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256, port.module));
     const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
     auto seeds = biwa::lift::SeedEntries(module);
     const auto add_seed = [&](std::uint64_t offset, biwa::lift::EntrySource source) {
         const auto kind = biwa::lift::EntrySourceName(source);
         if (!module.text.Contains(offset) || module.text.end - offset < 4) {
-            throw std::runtime_error(std::format("{} entry main+{:#x} is outside .text", kind, offset));
+            throw std::runtime_error(std::format("{} entry {}+{:#x} is outside .text", kind, port.module, offset));
         }
         std::uint32_t word = 0;
         std::memcpy(&word, module.image.data() + offset, sizeof(word));
         if (!biwa::a64::Decode(word)) {
-            throw std::runtime_error(std::format("{} entry main+{:#x} does not decode", kind, offset));
+            throw std::runtime_error(std::format("{} entry {}+{:#x} does not decode", kind, port.module, offset));
         }
         seeds.push_back({.address = offset, .source = source, .from = 0});
     };
@@ -212,7 +213,7 @@ void LiftNso(const std::filesystem::path& profile, std::string_view version, con
     }
     const auto analysis = biwa::lift::Analyze(module, seeds);
     WriteSource(output, biwa::lift::EmitModule(module, analysis, port));
-    std::cout << std::format("main: {} functions, {} rejected entries\n", analysis.functions.size(),
+    std::cout << std::format("{}: {} functions, {} rejected entries\n", port.module, analysis.functions.size(),
                              analysis.rejected.size());
 }
 
@@ -229,11 +230,23 @@ int main(int argc, char** argv) {
             InspectNso(argv[2], argc == 4);
             return 0;
         }
-        if (command == "lift-nso" && (argc == 6 || (argc == 8 && std::string_view(argv[6]) == "--coverage"))) {
-            if (argc == 8 && std::string_view(argv[7]).empty()) {
-                throw std::runtime_error("--coverage requires a path");
+        if (command == "lift-nso" && argc >= 6) {
+            std::optional<std::string_view> module;
+            std::filesystem::path coverage;
+            for (int i = 6; i < argc; i += 2) {
+                const std::string_view flag = argv[i];
+                if (i + 1 == argc || std::string_view(argv[i + 1]).empty()) {
+                    throw std::runtime_error(std::format("{} requires a value", flag));
+                }
+                if (flag == "--module" && !module) {
+                    module = argv[i + 1];
+                } else if (flag == "--coverage" && coverage.empty()) {
+                    coverage = argv[i + 1];
+                } else {
+                    throw std::runtime_error(std::format("unknown or repeated option '{}'", flag));
+                }
             }
-            LiftNso(argv[2], argv[3], argv[4], argv[5], argc == 8 ? argv[7] : "");
+            LiftNso(argv[2], argv[3], argv[4], argv[5], coverage, module.value_or("main"));
             return 0;
         }
     } catch (const std::exception& error) {
@@ -243,6 +256,6 @@ int main(int argc, char** argv) {
 
     std::cerr << "Usage: biwa lift-words <input.hex> <output.c>\n"
                  "       biwa inspect-nso <main.nso> [--analyze]\n"
-                 "       biwa lift-nso <port.json> <revision> <main.nso> <output.c> [--coverage <coverage.json>]\n";
+                 "       biwa lift-nso <port.json> <revision> <module.nso> <output.c> [--module <name>] [--coverage <coverage.json>]\n";
     return 2;
 }
