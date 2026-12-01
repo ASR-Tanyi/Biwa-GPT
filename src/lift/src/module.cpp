@@ -26,9 +26,12 @@ constexpr std::uint64_t kDtRelaSz = 8;
 constexpr std::uint64_t kDtRelaEnt = 9;
 constexpr std::uint64_t kDtStrSz = 10;
 constexpr std::uint64_t kDtSymEnt = 11;
+constexpr std::uint64_t kDtInit = 12;
 constexpr std::uint64_t kDtRelSz = 18;
 constexpr std::uint64_t kDtPltRel = 20;
 constexpr std::uint64_t kDtJmpRel = 23;
+constexpr std::uint64_t kDtInitArray = 25;
+constexpr std::uint64_t kDtInitArraySz = 27;
 constexpr std::uint64_t kDtRelrSz = 35;
 constexpr std::uint64_t kDtRelr = 36;
 constexpr std::uint64_t kDtRelrEnt = 37;
@@ -100,6 +103,35 @@ Result<Range> Table(const Image& image, const Tags& tags, std::uint64_t address_
         return Failf(Errc::kCorrupt, "the {} entries are {} bytes, not {}", what, Tag(tags, entry_tag), entry_size);
     }
     return Range{address, address + size};
+}
+
+Status ReadInitializers(const Image& image, const Tags& tags, Module& module) {
+    if (const auto init = tags.find(kDtInit); init != tags.end()) {
+        const auto offset = init->second;
+        if (offset % 4 != 0 || !module.text.Contains(offset) || module.text.end - offset < 4) {
+            return Failf(Errc::kCorrupt, "DT_INIT at {:#x} is outside aligned .text", offset);
+        }
+        module.init = offset;
+    }
+
+    if (tags.contains(kDtInitArray) != tags.contains(kDtInitArraySz)) {
+        return Fail(Errc::kCorrupt, "DT_INIT_ARRAY and DT_INIT_ARRAYSZ must be paired");
+    }
+    const auto array = Table(image, tags, kDtInitArray, kDtInitArraySz, kDtNull, sizeof(std::uint64_t), "DT_INIT_ARRAY");
+    if (!array) {
+        return std::unexpected(array.error());
+    }
+    if (array->Size() != 0) {
+        const auto in_segment = [&](Range segment) {
+            return segment.Contains(array->begin) && array->end <= segment.end;
+        };
+        if (array->begin % alignof(std::uint64_t) != 0 ||
+            (!in_segment(module.text) && !in_segment(module.rodata) && !in_segment(module.data))) {
+            return Fail(Errc::kCorrupt, "DT_INIT_ARRAY must fit in an aligned file-backed segment");
+        }
+    }
+    module.init_array = *array;
+    return {};
 }
 
 // The number of dynamic symbols, from DT_HASH's chain count, the highest index DT_GNU_HASH
@@ -587,6 +619,7 @@ Result<Module> LoadModule(nx::Nso nso) {
     if (!tags) {
         return std::unexpected(tags.error());
     }
+    BIWA_RETURN_IF_ERROR(ReadInitializers(image, *tags, module));
     auto symbols = ReadSymbols(image, *tags);
     if (!symbols) {
         return std::unexpected(std::move(symbols).error());

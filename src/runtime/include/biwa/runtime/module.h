@@ -67,6 +67,17 @@ typedef struct BiwaNsoLoadedModule {
     uint64_t base;
 } BiwaNsoLoadedModule;
 
+typedef struct BiwaNsoStartup {
+    const uint64_t* initializers;  /* Resolved guest PCs in invocation order. */
+    size_t count;
+    size_t completed;  /* Number of initializers that returned successfully. */
+} BiwaNsoStartup;
+
+/* Runs initializers before starting modules[0], with one shared block budget. */
+BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                                       BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks,
+                                       BiwaNsoStartup* startup);
+
 /* Enters modules[0]. During dispatch, context->base is the active code module's guest base.
    A companion with no compiled blocks runs through the checked fallback. */
 BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,

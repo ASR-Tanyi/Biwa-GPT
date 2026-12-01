@@ -63,30 +63,19 @@ static const BiwaNsoLoadedModule* find_module(const BiwaNsoLoadedModule* modules
     return NULL;
 }
 
-BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
-                                       BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks) {
-    if (!modules || count == 0 || !cpu || !context || return_pc % 4 != 0 ||
-        !valid_thunks(context, return_pc) || !valid_modules(modules, count, context, return_pc)) {
-        return BIWA_NSO_INVALID_PROGRAM;
-    }
-    const BiwaNsoProgram* main = modules[0].program;
-    if (main->entry >= main->text_size || main->entry % 4 != 0 || !find_block(main, main->entry)) {
-        return BIWA_NSO_INVALID_PROGRAM;
-    }
-
-    context->fault_address = 0;
-    context->svc = 0;
-    const BiwaNsoLoadedModule* active = modules;
+static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
+                               const BiwaNsoLoadedModule* active, uint64_t entry, BiwaCpu* cpu, BiwaNsoContext* context,
+                               uint64_t return_pc, uint64_t* remaining) {
     context->base = active->base;
-    cpu->pc = active->base + main->entry;
+    cpu->pc = entry;
     cpu->x[30] = return_pc;
     bool interpreted = false;
     uint64_t fallthrough = 0;
     while (cpu->pc != return_pc) {
-        if (max_blocks == 0) {
+        if (*remaining == 0) {
             return BIWA_NSO_BLOCK_LIMIT;
         }
-        --max_blocks;
+        --*remaining;
         if (cpu->pc % 4 != 0) {
             return BIWA_NSO_MISSING_BLOCK;
         }
@@ -129,6 +118,57 @@ BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_
         }
     }
     return BIWA_NSO_OK;
+}
+
+BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                                       BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks,
+                                       BiwaNsoStartup* startup) {
+    if (startup) {
+        startup->completed = 0;
+    }
+    if (!modules || count == 0 || !cpu || !context || return_pc % 4 != 0 ||
+        !valid_thunks(context, return_pc) || !valid_modules(modules, count, context, return_pc) ||
+        (startup && startup->count && !startup->initializers)) {
+        return BIWA_NSO_INVALID_PROGRAM;
+    }
+    const BiwaNsoProgram* main = modules[0].program;
+    if (main->entry >= main->text_size || main->text_size - main->entry < 4 ||
+        main->entry % 4 != 0 || !find_block(main, main->entry)) {
+        return BIWA_NSO_INVALID_PROGRAM;
+    }
+    context->fault_address = 0;
+    context->svc = 0;
+
+    if (startup && startup->count) {
+        for (size_t i = 0; i < startup->count; ++i) {
+            const uint64_t pc = startup->initializers[i];
+            const BiwaNsoLoadedModule* owner = find_module(modules, count, pc);
+            if (!owner || pc % 4 != 0 || owner->program->text_size - (pc - owner->base) < 4) {
+                return BIWA_NSO_INVALID_PROGRAM;
+            }
+        }
+
+        BiwaCpu entry_state = *cpu;
+        sem_clrex(&entry_state);
+        for (size_t i = 0; i < startup->count; ++i) {
+            const uint64_t pc = startup->initializers[i];
+            const BiwaNsoLoadedModule* owner = find_module(modules, count, pc);
+            *cpu = entry_state;
+            const BiwaNsoResult result = run_entry(modules, count, owner, pc, cpu, context, return_pc, &max_blocks);
+            if (result != BIWA_NSO_OK) {
+                return result;
+            }
+            ++startup->completed;
+        }
+        *cpu = entry_state;
+    }
+
+    return run_entry(modules, count, modules, modules[0].base + main->entry, cpu, context, return_pc, &max_blocks);
+}
+
+BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                                       BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks) {
+    return biwa_nso_execute_startup(modules, count, cpu, context, return_pc, max_blocks, NULL);
 }
 
 BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, BiwaNsoContext* context,

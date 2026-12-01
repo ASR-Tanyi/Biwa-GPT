@@ -62,9 +62,9 @@ def pack_nso(text, rodata, data, rodata_base, data_base, bss_size, build_id=byte
 
 
 def build_boot_nso():
-    text = bytearray(0xC4)
+    text = bytearray(0xE8)
     instructions = {
-        0x00: 0x14000010,  # b 0x40
+        0x00: 0x14000031,  # b 0xc4
         0x40: 0x10007E02,  # adr x2, 0x1000
         0x44: 0xF9400043,  # ldr x3, [x2]
         0x48: 0xF9400060,  # ldr x0, [x3]
@@ -95,6 +95,16 @@ def build_boot_nso():
         0xB8: 0xC8DFFD6A,  # ldar x10, [x11]
         0xBC: 0xB1000800,  # adds x0, x0, #2
         0xC0: 0xD65F03C0,  # ret
+        0xC4: 0x10008D2F,  # adr x15, 0x1268 (initializer result)
+        0xC8: 0xF94001F1,  # ldr x17, [x15]
+        0xCC: 0x17FFFFDD,  # b 0x40
+
+        0xD0: 0x10008CCF,  # adr x15, 0x1268 (DT_INIT)
+        0xD4: 0xF94001F0,  # ldr x16, [x15]
+        0xD8: 0x91008210,  # add x16, x16, #32
+        0xDC: 0xF90001F0,  # str x16, [x15]
+        0xE0: 0xD2800C68,  # mov x8, #99 (caller's scratch register)
+        0xE4: 0xD65F03C0,  # ret
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
@@ -107,12 +117,14 @@ def build_boot_nso():
     )
 
     data = bytearray(0x280)
-    names = b"\0biwa_fixture_tick\0fixture_data\0fixture_absolute\0"
-    data[0x180:0x180 + len(names)] = names
-    # Symbol 1 is a weak function import. Symbols 2 and 3 are local and absolute data definitions.
+    names = b"\0biwa_fixture_tick\0fixture_data\0fixture_absolute\0fixture_startup\0"
+    rodata = struct.pack("<QQi", 40, 0, -32).ljust(0x20, b"\0") + names
+    # Symbol 1 is a weak function import. The rest are defined data symbols.
     struct.pack_into("<IBBHQQ", data, 0x138, names.index(b"biwa_fixture_tick"), 0x22, 0, 0, 0, 0)
     struct.pack_into("<IBBHQQ", data, 0x150, names.index(b"fixture_data"), 0x11, 0, 1, 0x800, 8)
     struct.pack_into("<IBBHQQ", data, 0x168, names.index(b"fixture_absolute"), 0x11, 0, 0xFFF1, 0x40, 0)
+
+    struct.pack_into("<IBBHQQ", data, 0x180, names.index(b"fixture_startup"), 0x11, 0, 2, 0x1268, 8)
 
     # RELA names its addend. RELR uses the initial word at the relocation target.
     struct.pack_into("<Q", data, 0x08, 0x808)
@@ -122,17 +134,17 @@ def build_boot_nso():
     struct.pack_into("<Q", data, 0x230, 0x1008)
     struct.pack_into("<QQq", data, 0x240, 0x1010, (1 << 32) | 1026, 0)
     dynamic = [
-        (4, 0x11C0), (5, 0x1180), (6, 0x1120), (10, len(names)), (11, 24),
+        (4, 0x11C0), (5, 0x820), (6, 0x1120), (10, len(names)), (11, 24),
         (7, 0x11E0), (8, 72), (9, 24), (36, 0x1230), (35, 8), (37, 8),
-        (23, 0x1240), (2, 24), (20, 7), (0, 0),
+        (23, 0x1240), (2, 24), (20, 7), (12, 0xD0), (0, 0),
     ]
     for index, (tag, value) in enumerate(dynamic):
         struct.pack_into("<QQ", data, 0x20 + index * 16, tag, value)
-    struct.pack_into("<2I", data, 0x1C0, 1, 4)  # DT_HASH supplies the dynamic symbol count.
-    return pack_nso(text, struct.pack("<QQi", 40, 0, -32), data, 0x800, 0x1000, 0x40)
+    struct.pack_into("<2I", data, 0x1C0, 1, 5)  # DT_HASH supplies the dynamic symbol count.
+    return pack_nso(text, rodata, data, 0x800, 0x1000, 0x40)
 
 def build_peer_nso():
-    text = bytearray(0x54)
+    text = bytearray(0xB8)
     instructions = {
         0x00: 0x14000010,  # b 0x40
         0x40: 0x10007E0D,  # adr x13, 0x1000
@@ -140,27 +152,54 @@ def build_peer_nso():
         0x48: 0xF94001C9,  # ldr x9, [x14]
         0x4C: 0xD1009D29,  # sub x9, x9, #39
         0x50: 0xD65F03C0,  # ret
+
+        0x60: 0x10007D4F,  # adr x15, 0x1008 (DT_INIT)
+        0x64: 0xF94001EF,  # ldr x15, [x15]
+        0x68: 0xD2800050,  # mov x16, #2
+        0x6C: 0xF90001F0,  # str x16, [x15]
+        0x70: 0xD65F03C0,  # ret
+
+        0x80: 0x10007C4F,  # adr x15, 0x1008 (DT_INIT_ARRAY[0])
+        0x84: 0xF94001EF,  # ldr x15, [x15]
+        0x88: 0xF94001F0,  # ldr x16, [x15]
+        0x8C: 0x91000E10,  # add x16, x16, #3
+        0x90: 0xF90001F0,  # str x16, [x15]
+        0x94: 0xD65F03C0,  # ret
+
+        0xA0: 0x10007B4F,  # adr x15, 0x1008 (DT_INIT_ARRAY[1])
+        0xA4: 0xF94001EF,  # ldr x15, [x15]
+        0xA8: 0xF94001F0,  # ldr x16, [x15]
+        0xAC: 0x8B100210,  # add x16, x16, x16
+        0xB0: 0xF90001F0,  # str x16, [x15]
+        0xB4: 0xD65F03C0,  # ret
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
 
     base = 0x1000
-    data = bytearray(0x148)
+    data = bytearray(0x200)
     mod0 = 8
     end = base + len(data)
     struct.pack_into("<I", text, 4, mod0)
     struct.pack_into("<4s6i", text, mod0, b"MOD0", base + 0x10 - mod0, end - mod0,
                      end - mod0, base - mod0, base - mod0, end - mod0)
 
-    names = b"\0biwa_fixture_tick\0fixture_data\0"
-    data[0xA0:0xA0 + len(names)] = names
-    struct.pack_into("<IBBHQQ", data, 0xE8, names.index(b"biwa_fixture_tick"), 0x12, 0, 1, 0x40, 0x14)
-    struct.pack_into("<IBBHQQ", data, 0x100, names.index(b"fixture_data"), 0x11, 0, 0, 0, 0)
-    struct.pack_into("<2I", data, 0x120, 1, 3)
-    struct.pack_into("<QQq", data, 0x130, base, (2 << 32) | 1025, 0)
+    names = b"\0biwa_fixture_tick\0fixture_data\0fixture_startup\0"
+    data[0xD0:0xD0 + len(names)] = names
+    struct.pack_into("<IBBHQQ", data, 0x128, names.index(b"biwa_fixture_tick"), 0x12, 0, 1, 0x40, 0x14)
+    struct.pack_into("<IBBHQQ", data, 0x140, names.index(b"fixture_data"), 0x11, 0, 0, 0, 0)
+    struct.pack_into("<IBBHQQ", data, 0x158, names.index(b"fixture_startup"), 0x11, 0, 0, 0, 0)
+    struct.pack_into("<2I", data, 0x170, 1, 4)
+
+    # Import slots come first. The initializer array is populated by RELA.
+    relocations = [(0x1000, (2 << 32) | 1025, 0), (0x1008, (3 << 32) | 1025, 0),
+                   (0x11F0, 1027, 0x80), (0x11F8, 1027, 0xA0)]
+    for index, item in enumerate(relocations):
+        struct.pack_into("<QQq", data, 0x190 + index * 24, *item)
     dynamic = [
-        (4, base + 0x120), (5, base + 0xA0), (6, base + 0xD0), (10, len(names)), (11, 24),
-        (7, base + 0x130), (8, 24), (9, 24), (0, 0),
+        (4, base + 0x170), (5, base + 0xD0), (6, base + 0x110), (10, len(names)), (11, 24),
+        (7, base + 0x190), (8, len(relocations) * 24), (9, 24),
+        (12, 0x60), (25, base + 0x1F0), (27, 16), (0, 0),
     ]
     for index, (tag, value) in enumerate(dynamic):
         struct.pack_into("<QQ", data, 0x10 + index * 16, tag, value)

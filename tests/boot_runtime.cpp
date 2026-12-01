@@ -188,7 +188,7 @@ bool TestImage(const std::filesystem::path& path) {
         image->CanAccess(kBase + 0x12c0, 1, GuestAccess::kWrite) ||
         image->Read(kBase + 0x600, std::as_writable_bytes(std::span(&bss, 1))) ||
         image->Write(kBase, write_data) || image->Write(kBase + 0x800, write_data) ||
-        !image->Fetch(kBase, instruction) || instruction != 0x14000010 ||
+        !image->Fetch(kBase, instruction) || instruction != 0x14000031 ||
         image->Fetch(kBase + 1, instruction) || image->Fetch(kBase + 0x1000, instruction)) {
         std::cerr << "The boot image should enforce its layout, permissions, and relative relocations\n";
         return false;
@@ -221,9 +221,22 @@ bool TestBoot(const std::filesystem::path& path) {
         normal->cpu.x[2] != kBase + 0x1000 || normal->cpu.x[9] != 0 ||
         normal->cpu.x[4] != 40 || normal->cpu.x[5] != UINT64_MAX || normal->cpu.x[7] != kBase + 0x808 ||
         normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 9 ||
-        normal->cpu.x[10] != 1 || normal->cpu.x[12] != 0 ||
+        normal->cpu.x[10] != 1 || normal->cpu.x[12] != 0 || normal->cpu.x[8] != 0 || normal->cpu.x[17] != 32 ||
+        normal->initializers_scheduled != 1 || normal->initializers_completed != 1 ||
         normal->coverage != std::vector<std::uint64_t>{0xa0}) {
         std::cerr << "The relocated fixture should preserve pair writeback, signed loads, shifts, coverage, and the SVC\n";
+        return false;
+    }
+    const auto limited = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .max_blocks = 1});
+    if (!limited || limited->result != BIWA_NSO_BLOCK_LIMIT || limited->initializers_completed != 1 ||
+        limited->cpu.pc != kBase) {
+        std::cerr << "The initializer and main must share the dispatch budget\n";
+        return false;
+    }
+    const auto delegated = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .run_main_initializers = false});
+    if (!delegated || delegated->result != BIWA_NSO_SUPERVISOR_CALL || delegated->initializers_scheduled != 0 ||
+        delegated->cpu.x[17] != 0) {
+        std::cerr << "A launcher that delegates startup must be able to disable the main initializer\n";
         return false;
     }
     const std::array<BiwaGuestThunk, 1> slots{nullptr};
@@ -274,6 +287,15 @@ bool TestInvalidBss(const std::filesystem::path& path, const std::filesystem::pa
     return true;
 }
 
+std::size_t FixtureDataOffset(std::span<const std::byte> file) {
+    std::uint32_t offset = 0;
+    constexpr std::size_t field = 0x30;
+    if (file.size() >= field + sizeof(offset)) {
+        std::memcpy(&offset, file.data() + field, sizeof(offset));
+    }
+    return offset;
+}
+
 bool TestImports(const std::filesystem::path& path, const std::filesystem::path& temporary) {
     constexpr std::uint64_t thunk_base = 0x400000;
     constexpr std::array<BiwaGuestThunk, 2> thunks{nullptr, Tick};
@@ -284,8 +306,11 @@ bool TestImports(const std::filesystem::path& path, const std::filesystem::path&
     auto image = biwa::ReadFileBytes(path);
     // The uncompressed fixture lays out its header, text, rodata, then data. Change the first
     // import's st_info to STB_GLOBAL | STT_FUNC so boot requires a binding.
-    constexpr std::size_t symbol_info = 0x100 + 0xc4 + 0x14 + 0x13c;
-    if (!image || image->size() <= symbol_info) {
+    if (!image) {
+        return false;
+    }
+    const auto symbol_info = FixtureDataOffset(*image) + 0x13c;
+    if (image->size() <= symbol_info) {
         return false;
     }
     (*image)[symbol_info] = std::byte{0x12};
@@ -326,8 +351,18 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     if (!linked || linked->result != BIWA_NSO_SUPERVISOR_CALL || linked->svc != biwa::runtime::kSvcExitProcess ||
         linked->cpu.pc != kBase + 0x88 || linked->cpu.x[1] != peer_base + 0x40 || linked->cpu.x[9] != 1 ||
         linked->cpu.x[13] != peer_base + 0x1000 || linked->cpu.x[14] != kBase + 0x800 ||
-        linked->interpreted_instructions != 9 || !linked->companion_coverage.empty()) {
+        linked->cpu.x[17] != 42 || linked->cpu.x[8] != 0 || linked->initializers_scheduled != 4 ||
+        linked->initializers_completed != 4 || linked->interpreted_instructions != 9 || !linked->companion_coverage.empty()) {
         std::cerr << "Both compiled NSOs should resolve imports and dispatch at their own guest bases\n";
+        return false;
+    }
+
+    companions[0].run_initializers = false;
+    const auto delegated = boot(options);
+    companions[0].run_initializers = true;
+    if (!delegated || delegated->result != BIWA_NSO_SUPERVISOR_CALL ||
+        delegated->initializers_completed != 1 || delegated->cpu.x[17] != 32) {
+        std::cerr << "Disabling companion startup should still permit calls to its exports\n";
         return false;
     }
 
@@ -338,8 +373,9 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     const auto interpreted = boot(options);
     if (!interpreted || interpreted->result != BIWA_NSO_SUPERVISOR_CALL ||
         interpreted->svc != biwa::runtime::kSvcExitProcess || interpreted->cpu.x[9] != 1 ||
-        interpreted->interpreted_instructions != 14 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
-        interpreted->companion_coverage != decltype(interpreted->companion_coverage){{"peer", {0x40}}}) {
+        interpreted->cpu.x[17] != 42 || interpreted->initializers_completed != 4 ||
+        interpreted->interpreted_instructions != 31 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->companion_coverage != decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0}}}) {
         std::cerr << "Fallback must execute the companion and record its offsets separately\n";
         return false;
     }
@@ -350,9 +386,11 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     override.thunk_base = 0x400000;
     override.thunks = thunks;
     override.imports = imports;
+    companions[0].program = &biwa_nso_program_peer;
     const auto replaced = boot(override);
     if (!replaced || replaced->result != BIWA_NSO_SUPERVISOR_CALL || replaced->cpu.x[9] != 43 ||
-        replaced->cpu.x[1] != override.thunk_base || !replaced->companion_coverage.empty()) {
+        replaced->cpu.x[1] != override.thunk_base || replaced->cpu.x[17] != 42 ||
+        replaced->initializers_completed != 4 || !replaced->companion_coverage.empty()) {
         std::cerr << "An explicit host import must still override an undefined symbol\n";
         return false;
     }
@@ -369,12 +407,16 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     }
 
     auto variant = biwa::ReadFileBytes(peer);
-    constexpr std::size_t visibility = 0x100 + 0x54 + 0xe8 + 5;  // peer export's st_other
-    if (!variant || variant->size() <= visibility) {
+    if (!variant) {
+        return false;
+    }
+    const auto visibility = FixtureDataOffset(*variant) + 0x128 + 5;  // peer export's st_other
+    if (variant->size() <= visibility) {
         return false;
     }
     (*variant)[visibility] = std::byte{2};  // STV_HIDDEN
     companions[0].path = temporary;
+    companions[0].program = &fallback;
     if (!WriteVariant(temporary, *variant, fallback)) {
         return false;
     }
@@ -394,6 +436,84 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     if (!fault || fault->result != BIWA_NSO_MEMORY_FAULT || fault->cpu.pc != peer_base + 0x48 ||
         fault->fault_address != kBase + 0x800) {
         std::cerr << "A cross-module write must respect the exporting mapping's permissions\n";
+        return false;
+    }
+
+    constexpr std::uint32_t load = 0xf94001c9;  // restore the original ldr x9, [x14]
+    constexpr std::uint32_t different_initial_value = 0xd2800070;  // mov x16, #3 in the first peer's DT_INIT
+    std::memcpy(variant->data() + 0x100 + 0x48, &load, sizeof(load));
+    std::memcpy(variant->data() + 0x100 + 0x68, &different_initial_value, sizeof(different_initial_value));
+    if (!WriteVariant(temporary, *variant, fallback)) {
+        return false;
+    }
+    const std::array ordered{
+        companions[0], biwa::runtime::BootModule{"second_peer", peer, peer_base + 0x10000, &biwa_nso_program_peer},
+    };
+    const auto reverse = boot({.base = kBase, .companions = ordered});
+    if (!reverse || reverse->result != BIWA_NSO_SUPERVISOR_CALL ||
+        reverse->initializers_completed != 7 || reverse->cpu.x[17] != 44) {
+        std::cerr << "The last companion in link order must initialize first, and main must initialize last\n";
+        return false;
+    }
+    return true;
+}
+
+bool TestInvalidInitializers(const std::filesystem::path& main, const std::filesystem::path& peer,
+                            const std::filesystem::path& temporary) {
+    constexpr std::uint64_t peer_base = 0x380000;
+    auto descriptor = biwa_nso_program_peer;
+    descriptor.blocks = nullptr;
+    descriptor.block_count = 0;
+    const std::array companions{biwa::runtime::BootModule{"peer", temporary, peer_base, &descriptor}};
+    const auto boot = [&] {
+        return biwa::runtime::BootNso(main, biwa_nso_program, {.base = kBase, .companions = companions});
+    };
+    const auto original = biwa::ReadFileBytes(peer);
+    if (!original) {
+        return false;
+    }
+    const auto data = FixtureDataOffset(*original);
+    if (original->size() < data + 0x200) {
+        return false;
+    }
+    auto variant = *original;
+    // Change the first init-array RELATIVE relocation to target writable data.
+    constexpr std::int64_t data_target = 0x1000;
+    std::memcpy(variant.data() + data + 0x190 + 2 * 24 + 16, &data_target, sizeof(data_target));
+    if (!WriteVariant(temporary, variant, descriptor)) {
+        return false;
+    }
+    const auto invalid_target = boot();
+    if (invalid_target || invalid_target.error().code() != biwa::Errc::kCorrupt ||
+        !invalid_target.error().message().contains("peer+0x11f0 points outside executable code")) {
+        std::cerr << "Post-relocation initializer pointers must point to aligned executable code\n";
+        return false;
+    }
+
+    variant = *original;
+    constexpr std::uint64_t incomplete_array_size = 12;
+    std::memcpy(variant.data() + data + 0x10 + 10 * 16 + 8, &incomplete_array_size, sizeof(incomplete_array_size));
+    if (!WriteVariant(temporary, variant, descriptor)) {
+        return false;
+    }
+    const auto invalid_size = boot();
+    if (invalid_size || invalid_size.error().code() != biwa::Errc::kCorrupt ||
+        !invalid_size.error().message().contains("DT_INIT_ARRAY table")) {
+        std::cerr << "The init array must contain complete 64-bit pointers\n";
+        return false;
+    }
+
+    variant = *original;
+    constexpr std::uint32_t bad_instruction = 0xd4200000;  // brk #0
+    std::memcpy(variant.data() + 0x100 + 0x80, &bad_instruction, sizeof(bad_instruction));
+    if (!WriteVariant(temporary, variant, descriptor)) {
+        return false;
+    }
+    const auto interrupted = boot();
+    if (!interrupted || interrupted->result != BIWA_NSO_UNSUPPORTED_INSTRUCTION ||
+        interrupted->initializers_scheduled != 4 || interrupted->initializers_completed != 1 ||
+        interrupted->cpu.pc != peer_base + 0x80 || interrupted->cpu.x[17] != 0) {
+        std::cerr << "An initializer failure must stop startup at the guest PC before main runs\n";
         return false;
     }
     return true;
@@ -442,5 +562,6 @@ int main(int argc, char** argv) {
     }
     return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
-           TestLinkedModules(argv[1], argv[2], argv[3]) && TestFailedFallback(argv[1], argv[3]) ? 0 : 1;
+           TestLinkedModules(argv[1], argv[2], argv[3]) && TestInvalidInitializers(argv[1], argv[2], argv[3]) &&
+           TestFailedFallback(argv[1], argv[3]) ? 0 : 1;
 }

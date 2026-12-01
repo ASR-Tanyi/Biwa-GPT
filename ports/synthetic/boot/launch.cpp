@@ -72,6 +72,12 @@ int main(int argc, char** argv) {
                     std::cerr << "The exclusive increment did not update its guest counter\n";
                     return 1;
                 }
+                const auto expected_initializers = link_peer ? 4u : 1u;
+                if (report->initializers_completed != expected_initializers ||
+                    report->cpu.x[17] != (link_peer ? 42u : 32u) || report->cpu.x[8] != 0) {
+                    std::cerr << "Unexpected initializer state at main entry\n";
+                    return 1;
+                }
                 std::cout << std::format("ExitProcess x0={} interpreted={}\n", report->cpu.x[0],
                                          report->interpreted_instructions);
                 return 0;

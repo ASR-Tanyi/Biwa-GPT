@@ -152,6 +152,13 @@ void InspectNso(const std::filesystem::path& input, bool analyze) {
     });
     std::cout << std::format("MOD0: {} symbols, {} imports, {} relocations, {} unwind entries\n",
                              module.symbols.size(), imports, module.relocations.size(), module.fdes.size());
+    if (module.init) {
+        std::cout << std::format("DT_INIT at {:#x}\n", *module.init);
+    }
+    if (module.init_array.Size() != 0) {
+        std::cout << std::format("DT_INIT_ARRAY: {} entries at {:#x}\n",
+                                 module.init_array.Size() / sizeof(std::uint64_t), module.init_array.begin);
+    }
     if (!module.relocations.empty()) {
         std::map<std::uint32_t, std::size_t> counts;
         for (const auto& relocation : module.relocations) {

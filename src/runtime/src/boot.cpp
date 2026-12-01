@@ -122,6 +122,12 @@ struct LoadedImage {
     std::string_view name;
     std::uint64_t base;
     lift::Module module;
+    bool run_initializers;
+};
+
+struct LoadedProcess {
+    GuestMemory memory;
+    std::vector<std::uint64_t> initializers;
 };
 
 struct Export {
@@ -277,7 +283,7 @@ Result<LoadedImage> ReadImage(const BootModule& input) {
     if (module->zero_fill.end > UINT64_MAX - input.base) {
         return Failf(Errc::kInvalidArgument, "invalid NSO guest base address for {}", input.name);
     }
-    return LoadedImage{input.name, input.base, std::move(*module)};
+    return LoadedImage{input.name, input.base, std::move(*module), input.run_initializers};
 }
 
 Status MapImage(GuestMemory& memory, const LoadedImage& image) {
@@ -295,9 +301,34 @@ Status MapImage(GuestMemory& memory, const LoadedImage& image) {
     return map_segment(module.data, module.zero_fill.end, kReadWrite);
 }
 
-Result<GuestMemory> LoadImages(const std::filesystem::path& path, const BiwaNsoProgram& program,
-                               const BootOptions& options) {
-    auto main = ReadImage({"main", path, options.base, &program});
+Status AppendInitializers(LoadedProcess& process, const LoadedImage& image) {
+    if (!image.run_initializers) {
+        return {};
+    }
+    if (image.module.init) {
+        process.initializers.push_back(image.base + *image.module.init);
+    }
+    for (auto offset = image.module.init_array.begin; offset < image.module.init_array.end;
+         offset += sizeof(std::uint64_t)) {
+        std::uint64_t entry = 0;
+        if (!process.memory.Read(image.base + offset, std::as_writable_bytes(std::span(&entry, 1)))) {
+            return Failf(Errc::kCorrupt, "unreadable DT_INIT_ARRAY slot at {}+{:#x}", image.name, offset);
+        }
+        if (entry == 0) {
+            continue;
+        }
+        if (entry % 4 != 0 || !process.memory.CanAccess(entry, 4, GuestAccess::kExecute)) {
+            return Failf(Errc::kCorrupt, "DT_INIT_ARRAY slot at {}+{:#x} points outside executable code ({:#x})",
+                         image.name, offset, entry);
+        }
+        process.initializers.push_back(entry);
+    }
+    return {};
+}
+
+Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNsoProgram& program,
+                                 const BootOptions& options) {
+    auto main = ReadImage({"main", path, options.base, &program, options.run_main_initializers});
     if (!main) {
         return std::unexpected(main.error());
     }
@@ -322,7 +353,8 @@ Result<GuestMemory> LoadImages(const std::filesystem::path& path, const BiwaNsoP
         images.push_back(std::move(*image));
     }
 
-    GuestMemory memory;
+    LoadedProcess process;
+    auto& memory = process.memory;
     Exports exports;
     for (const auto& image : images) {
         BIWA_RETURN_IF_ERROR(MapImage(memory, image));
@@ -341,25 +373,29 @@ Result<GuestMemory> LoadImages(const std::filesystem::path& path, const BiwaNsoP
     for (const auto& image : images) {
         BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, image, *imports, exports));
     }
-    return memory;
+    for (auto image = images.rbegin(); image != images.rend(); ++image) {
+        BIWA_RETURN_IF_ERROR(AppendInitializers(process, *image));
+    }
+    return process;
 }
 
 }  // namespace
 
 Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaNsoProgram& program,
                                  std::uint64_t base) {
-    return LoadImages(path, program, {.base = base});
+    return LoadImages(path, program, {.base = base, .run_main_initializers = false})
+        .transform([](LoadedProcess&& process) { return std::move(process.memory); });
 }
 
 Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgram& program, BootOptions options) {
-    auto memory = LoadImages(path, program, options);
-    if (!memory) {
-        return std::unexpected(std::move(memory).error());
+    auto process = LoadImages(path, program, options);
+    if (!process) {
+        return std::unexpected(std::move(process).error());
     }
-    BIWA_RETURN_IF_ERROR(memory->Map(kStackBase, kStackSize, kReadWrite));
+    BIWA_RETURN_IF_ERROR(process->memory.Map(kStackBase, kStackSize, kReadWrite));
     BootReport report;
     report.cpu.sp = kStackBase + kStackSize;
-    Execution execution{.memory = *memory, .coverage = {}};
+    Execution execution{.memory = process->memory, .coverage = {}};
     BiwaNsoContext context{
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
@@ -372,8 +408,12 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     for (const auto& companion : options.companions) {
         modules.push_back({companion.program, companion.base});
     }
-    report.result = biwa_nso_execute_modules(modules.data(), modules.size(), &report.cpu, &context,
-                                            UINT64_MAX - 3, options.max_blocks);
+    BiwaNsoStartup startup{.initializers = process->initializers.data(), .count = process->initializers.size(),
+                           .completed = 0};
+    report.result = biwa_nso_execute_startup(modules.data(), modules.size(), &report.cpu, &context,
+                                            UINT64_MAX - 3, options.max_blocks, &startup);
+    report.initializers_scheduled = startup.count;
+    report.initializers_completed = startup.completed;
     report.fault_address = context.fault_address;
     report.svc = context.svc;
     report.interpreted_instructions = execution.interpreted;

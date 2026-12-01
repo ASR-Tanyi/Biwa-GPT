@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,8 @@ struct Module {
     Range data;
     Range bss;        // Logical BSS from MOD0.
     Range zero_fill;  // The NSO header reserves this writable tail after the file-backed data.
+    std::optional<std::uint64_t> init;  // DT_INIT, relative to the module base.
+    Range init_array;                  // DT_INIT_ARRAY, an array of guest pointers.
     std::uint64_t dynamic = 0;            // .dynamic
     std::vector<Symbol> symbols;          // .dynsym, the null symbol first
     std::vector<Relocation> relocations;  // DT_RELA, DT_RELR, then DT_JMPREL (the PLT's)

@@ -52,13 +52,13 @@ The lifter takes a profile, a revision name, and one prepared `main` NSO. It emi
 
 When a revision lists additional NSOs under `modules`, pass `--module <name>` to lift one of them. Its generated program descriptor uses the module name as a suffix. The launcher supplies each companion's NSO path, guest base, and descriptor through `BootOptions::companions`.
 
-The synthetic linked boot calls the companion's `biwa_fixture_tick` export. The companion reads an exported value from `main` and returns. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
+The synthetic linked boot runs the companion's `DT_INIT`, two relocated `DT_INIT_ARRAY` functions, and then the main initializer. Main checks the combined result before calling the companion's `biwa_fixture_tick` export. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
 
 ```sh
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso --peer build/linux/boot-peer.nso
 ```
 
-Inspect a local NSO before configuring a port. The command reports the segment layout and counts of symbols, imports, relocations by AArch64 ABI type, and unwind entries. With `--analyze`, it also reports entry and function discovery. The first discovered entry is ordered by address.
+Inspect a local NSO before configuring a port. The command reports the segment layout and counts of symbols, imports, relocations by AArch64 ABI type, and unwind entries. It also shows initializer metadata when present. With `--analyze`, it also reports entry and function discovery. The first discovered entry is ordered by address.
 
 ```sh
 ./build/linux/biwa inspect-nso /path/to/main.nso --analyze
@@ -84,7 +84,7 @@ Pass an output path to the launcher to save a coverage snapshot from that run. F
 
 ```sh
 ./build/linux/biwa-demo-boot build/linux/boot-main.nso build/linux/captured-coverage.json
-./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-3 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
+./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-4 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso
 ```
 

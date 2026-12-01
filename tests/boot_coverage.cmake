@@ -16,10 +16,10 @@ if(NOT count EQUAL 1 OR NOT target STREQUAL "0xa0")
     message(FATAL_ERROR "Expected exactly one missed entry at main+0xa0")
 endif()
 
-execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-3 "${NSO}" "${regenerated}"
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-4 "${NSO}" "${regenerated}"
                         --coverage "${coverage}"
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
-if(NOT status STREQUAL "0" OR NOT out MATCHES "main: 2 functions")
+if(NOT status STREQUAL "0" OR NOT out MATCHES "main: 3 functions")
     message(FATAL_ERROR "Coverage lift failed (exit ${status}): ${out} ${err}")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${regenerated}" "${COVERED_SOURCE}"
@@ -39,6 +39,13 @@ if(NOT count EQUAL 0)
     message(FATAL_ERROR "The covered build should report no missed entries")
 endif()
 
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" inspect-nso "${PEER}" --analyze
+    RESULT_VARIABLE status OUTPUT_VARIABLE info ERROR_VARIABLE err)
+if(NOT status STREQUAL "0" OR NOT info MATCHES "DT_INIT at 0x60" OR
+   NOT info MATCHES "DT_INIT_ARRAY: 2 entries at 0x11f0")
+    message(FATAL_ERROR "Expected the peer's dynamic initializer metadata (exit ${status}): ${info} ${err}")
+endif()
+
 execute_process(COMMAND ${EMULATOR} "${COVERED_BOOT}" "${NSO}" --peer "${PEER}"
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT status STREQUAL "0" OR NOT out STREQUAL "ExitProcess x0=42 interpreted=0")
@@ -47,7 +54,7 @@ endif()
 
 string(JSON stale SET "${snapshot}" sha256 "\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"")
 file(WRITE "${coverage}" "${stale}")
-execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-3 "${NSO}" "${regenerated}"
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-4 "${NSO}" "${regenerated}"
                         --coverage "${coverage}"
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
 if(NOT status STREQUAL "1" OR NOT err MATCHES "different NSO revision")

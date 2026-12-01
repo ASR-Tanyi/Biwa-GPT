@@ -26,6 +26,7 @@ struct BootModule {
     std::filesystem::path path;
     std::uint64_t base;
     const BiwaNsoProgram* program;
+    bool run_initializers = true;  // Set false when guest startup owns this image's initialization.
 };
 
 struct BootOptions {
@@ -35,8 +36,9 @@ struct BootOptions {
     std::uint64_t thunk_base = 0;
     std::span<const BiwaGuestThunk> thunks{};
     std::span<const BootImport> imports{};
-    // Pinned companion images in import lookup order. Boot starts at main's entry.
+    // Pinned companion images in import lookup order. Initialization uses reverse order.
     std::span<const BootModule> companions{};
+    bool run_main_initializers = true;
 };
 
 struct BootReport {
@@ -45,6 +47,8 @@ struct BootReport {
     std::uint64_t fault_address = 0;
     std::uint16_t svc = 0;
     std::size_t interpreted_instructions = 0;
+    std::size_t initializers_scheduled = 0;
+    std::size_t initializers_completed = 0;
     std::vector<std::uint64_t> coverage;  // sorted main-relative fallback entry offsets
     std::map<std::string, std::vector<std::uint64_t>> companion_coverage;
 };
