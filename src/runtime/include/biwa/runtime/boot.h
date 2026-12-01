@@ -34,6 +34,7 @@ struct BootIdentity {
     std::uint64_t thread_id = 1;
     // A nonzero handle names the main thread and is passed to guest startup in X1.
     std::uint32_t thread_handle = 0;
+    std::uint64_t program_id = 0;
 };
 
 struct BootOptions {

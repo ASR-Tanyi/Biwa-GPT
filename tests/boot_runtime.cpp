@@ -225,12 +225,23 @@ bool TestBoot(const std::filesystem::path& path) {
         normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 9 ||
         normal->cpu.x[10] != 1 || normal->cpu.x[12] != 0 || normal->cpu.x[8] != 0 || normal->cpu.x[17] != 32 ||
         normal->cpu.x[18] != 0x5a || normal->cpu.x[20] != 1 || normal->cpu.x[25] != 0 ||
+        normal->cpu.x[23] != biwa::runtime::BootOptions{}.heap_capacity ||
         normal->cpu.x[27] != biwa::runtime::BootOptions{}.heap_base ||
         normal->cpu.tpidrro_el0 != UINT64_C(0x7fff020200) ||
         normal->cpu.tpidr_el0 != normal->cpu.tpidrro_el0 + 0x180 ||
         normal->initializers_scheduled != 1 || normal->initializers_completed != 1 ||
         normal->coverage != std::vector<std::uint64_t>{0xa0}) {
         std::cerr << "The relocated fixture should preserve pair writeback, signed loads, shifts, coverage, and the SVC\n";
+        return false;
+    }
+    auto fallback_program = biwa_nso_program;
+    // The dispatcher requires a compiled main entry. Its branch enters fallback.
+    fallback_program.block_count = 1;
+    const auto fallback = biwa::runtime::BootNso(path, fallback_program, {.base = kBase});
+    if (!fallback || fallback->result != normal->result || fallback->svc != normal->svc ||
+        fallback->cpu.x[0] != normal->cpu.x[0] || fallback->cpu.x[23] != normal->cpu.x[23] ||
+        fallback->interpreted_instructions <= normal->interpreted_instructions) {
+        std::cerr << "Guest GetInfo must resume interpreted code with the same heap capacity as compiled code\n";
         return false;
     }
     const auto limited = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .max_blocks = 1});
@@ -372,7 +383,8 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         linked->cpu.x[18] != 0x5a || linked->cpu.x[20] != identity.process_id ||
         linked->cpu.x[21] != identity.thread_id || linked->cpu.x[22] != 0x5a ||
         linked->cpu.x[24] != 0xe401 || linked->cpu.x[25] != identity.thread_handle ||
-        linked->cpu.x[27] != options.heap_base || linked->cpu.x[28] != 0x200000 || linked->cpu.x[29] != 5 ||
+        linked->cpu.x[23] != options.heap_capacity || linked->cpu.x[27] != options.heap_base ||
+        linked->cpu.x[28] != 0x200000 || linked->cpu.x[29] != 5 ||
         linked->initializers_completed != 4 || linked->interpreted_instructions != 9 || !linked->companion_coverage.empty()) {
         std::cerr << "Both compiled NSOs should resolve imports and dispatch at their own guest bases\n";
         return false;
@@ -545,6 +557,8 @@ bool TestInvalidInitializers(const std::filesystem::path& main, const std::files
 
 constexpr std::uint64_t kTestHeap = 0x600000;
 constexpr std::uint64_t kHeapChunk = 0x200000;
+constexpr std::uint64_t kTestProgramId = UINT64_C(0x0100123456789000);
+constexpr std::uint64_t kAddressLimit = UINT64_C(1) << 39;
 
 BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     struct QueryOutput {
@@ -568,11 +582,41 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto inspect = [&](std::uint64_t address) {
         return query(address, output, 0) && context->read(context->state, output, &info, sizeof(info));
     };
+    constexpr auto process = biwa::runtime::kCurrentProcessHandle;
+    const auto get_info = [&](std::uint64_t type, std::uint64_t handle, std::uint64_t subtype, std::uint64_t result) {
+        cpu->x[0] = UINT64_MAX;  // No output pointer is used by the raw SVC.
+        cpu->x[1] = type;
+        cpu->x[2] = handle;
+        cpu->x[3] = subtype;
+        return biwa_nso_svc(cpu, context, 0x29) == BIWA_NSO_OK && context->svc == 0 && cpu->x[0] == result &&
+               (result == 0 || cpu->x[1] == 0);
+    };
+    const auto check_info = [&](std::uint64_t type, std::uint64_t value) {
+        return get_info(type, process, 0, 0) && cpu->x[1] == value;
+    };
+    if (!get_info(7, process, 0, 0) || cpu->x[1] < 0x11000) {
+        std::cerr << "GetInfo must include startup mappings in used memory\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    const auto initial_used = cpu->x[1];
+    const auto total = initial_used + 2 * kHeapChunk;
+    if (!check_info(2, 0) || !check_info(3, 0) || !check_info(4, kTestHeap) || !check_info(5, 2 * kHeapChunk) ||
+        !check_info(6, total) || !check_info(12, 0) || !check_info(13, kAddressLimit) ||
+        !check_info(14, cpu->sp - 0x10000) || !check_info(15, 0x10000) || !check_info(18, kTestProgramId) ||
+        !check_info(21, total) || !check_info(22, initial_used) || !check_info(28, 0) ||
+        !get_info(UINT64_C(0xffffffff00000005), UINT64_C(0x12345678ffff8001), 0, 0) ||
+        cpu->x[1] != 2 * kHeapChunk ||
+        !get_info(5, biwa::runtime::kCurrentThreadHandle, 0, 0xe401) ||
+        !get_info(5, 0, UINT64_C(1) << 32, 0xe801) || !get_info(0xffffffff, 0, 1, 0xf001)) {
+        std::cerr << "GetInfo must report the boot layout and return Horizon errors for invalid requests\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
 
     if (!resize(kHeapChunk - 1, 0xca01) || !resize(UINT64_C(0x100200000), 0xca01) ||
         !inspect(kTestHeap) || info.fields[0] != 0 ||
         !resize(kHeapChunk, 0) || !inspect(kTestHeap + 8) || info.address != kTestHeap || info.size != kHeapChunk ||
-        info.fields != std::array<std::uint32_t, 6>{5, 0, 3, 0, 0, 0}) {
+        info.fields != std::array<std::uint32_t, 6>{5, 0, 3, 0, 0, 0} ||
+        !check_info(7, initial_used + kHeapChunk) || !check_info(6, total)) {
         std::cerr << "SetHeapSize and QueryMemory should use the Horizon size and output ABI\n";
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
@@ -586,7 +630,8 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
         !context->write(context->state, upper, &value, sizeof(value)) ||
         !context->read_exclusive(context->state, upper, &observed, sizeof(observed)) ||
         !resize(3 * kHeapChunk, 0xd001) || !inspect(upper) || info.size != 2 * kHeapChunk ||
-        !resize(kHeapChunk, 0) || !inspect(upper) || info.address != upper || info.fields[0] != 0 ||
+        !check_info(22, total) || !resize(kHeapChunk, 0) || !inspect(upper) || info.address != upper ||
+        info.fields[0] != 0 || !check_info(22, initial_used + kHeapChunk) ||
         context->read(context->state, upper, &observed, sizeof(observed)) ||
         !resize(2 * kHeapChunk, 0) ||
         !context->read(context->state, upper, &observed, sizeof(observed)) || observed != 0) {
@@ -595,7 +640,7 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     }
     bool stored = true;
     if (!context->write_exclusive(context->state, upper, &value, sizeof(value), &stored) || stored ||
-        !resize(0, 0) || !inspect(kTestHeap) || info.fields[0] != 0 ||
+        !resize(0, 0) || !inspect(kTestHeap) || info.fields[0] != 0 || !check_info(7, initial_used) ||
         context->probe(context->state, kTestHeap, 1, false)) {
         std::cerr << "Releasing heap memory must invalidate removed reservations and permissions\n";
         return BIWA_NSO_HOST_CALLBACK_FAILED;
@@ -608,6 +653,9 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
         info.fields != std::array<std::uint32_t, 6>{0xb, 0, 3, 0, 0, 0} ||
         !inspect(context->base) || info.address != context->base ||
         info.fields != std::array<std::uint32_t, 6>{3, 0, 5, 0, 0, 0} ||
+        !inspect(kAddressLimit - 1) || info.address + info.size != kAddressLimit || info.fields[0] != 0 ||
+        !inspect(kAddressLimit) || info.address != kAddressLimit || info.size != std::uint64_t{0} - kAddressLimit ||
+        info.fields != std::array<std::uint32_t, 6>{0x10, 0, 0, 0, 0, 0} ||
         !query(output, context->base, 0xe601) ||
         !context->write(context->state, tail, &value, sizeof(value)) ||
         !query(output, tail, 0xe601) ||
@@ -624,7 +672,8 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
     program.blocks = blocks;
     program.block_count = 1;
     const auto boot = biwa::runtime::BootNso(path, program, {
-        .base = kBase, .run_main_initializers = false, .heap_base = kTestHeap, .heap_capacity = 2 * kHeapChunk,
+        .base = kBase, .run_main_initializers = false, .identity = {.program_id = kTestProgramId},
+        .heap_base = kTestHeap, .heap_capacity = 2 * kHeapChunk,
     });
     if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
         std::cerr << "The memory SVC sequence must reach ExitProcess\n";
@@ -636,6 +685,11 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
     });
     if (overlapping || !overlapping.error().message().contains("cannot reserve")) {
         std::cerr << "The heap reservation must not overlap loaded NSO memory\n";
+        return false;
+    }
+    if (biwa::runtime::BootNso(path, program, {.base = kAddressLimit - 0x1000}) ||
+        biwa::runtime::BootNso(path, program, {.heap_base = kAddressLimit - kHeapChunk, .heap_capacity = 2 * kHeapChunk})) {
+        std::cerr << "Boot must reject NSO and heap ranges that cross the reported address space boundary\n";
         return false;
     }
     return true;

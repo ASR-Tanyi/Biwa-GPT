@@ -11,6 +11,10 @@
 
 namespace biwa::runtime {
 
+bool GuestMemory::ContainsRange(std::uint64_t address, std::uint64_t size) const {
+    return size <= UINT64_MAX - address && (address_limit_ == 0 || address + size <= address_limit_);
+}
+
 bool GuestMemory::OverlapsMappings(std::uint64_t begin, std::uint64_t end) const {
     const auto next = regions_.lower_bound(begin);
     return (next != regions_.end() && end > next->first) ||
@@ -19,7 +23,7 @@ bool GuestMemory::OverlapsMappings(std::uint64_t begin, std::uint64_t end) const
 
 Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess access,
                         std::span<const std::byte> initial, GuestMemoryType type) {
-    if (size == 0 || size > UINT64_MAX - address || size > std::numeric_limits<std::size_t>::max() ||
+    if (size == 0 || !ContainsRange(address, size) || size > std::numeric_limits<std::size_t>::max() ||
         initial.size() > size) {
         return Failf(Errc::kInvalidArgument, "invalid mapping of {:#x} bytes at {:#x}", size, address);
     }
@@ -35,7 +39,7 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
 }
 
 Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
-    if (heap_ || capacity == 0 || capacity > UINT64_MAX - address ||
+    if (heap_ || capacity == 0 || !ContainsRange(address, capacity) ||
         capacity > std::vector<std::byte>{}.max_size() || OverlapsMappings(address, address + capacity)) {
         return Failf(Errc::kInvalidArgument, "cannot reserve a {:#x}-byte heap at {:#x}", capacity, address);
     }
@@ -75,6 +79,9 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
 }
 
 GuestMapping GuestMemory::Query(std::uint64_t address) const {
+    if (address_limit_ != 0 && address >= address_limit_) {
+        return {address_limit_, std::uint64_t{0} - address_limit_, GuestAccess::kNone, GuestMemoryType::kReserved};
+    }
     const auto next = regions_.upper_bound(address);
     std::uint64_t start = 0;
     if (next != regions_.begin()) {
@@ -86,8 +93,18 @@ GuestMapping GuestMemory::Query(std::uint64_t address) const {
         start = info.end;
     }
     // An unmapped tail extends to the end of the guest address space.
-    const auto end = next == regions_.end() ? std::uint64_t{0} : next->first;
+    const auto end = next == regions_.end() ? address_limit_ : next->first;
     return {start, end - start, GuestAccess::kNone, GuestMemoryType::kUnmapped};
+}
+
+std::uint64_t GuestMemory::AccessibleBytes() const {
+    std::uint64_t size = 0;
+    for (const auto& [address, region] : regions_) {
+        if (region.access != GuestAccess::kNone) {
+            size += region.end - address;
+        }
+    }
+    return size;
 }
 
 GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, std::size_t size,

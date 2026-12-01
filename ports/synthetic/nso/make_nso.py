@@ -62,7 +62,7 @@ def pack_nso(text, rodata, data, rodata_base, data_base, bss_size, build_id=byte
 
 
 def build_boot_nso():
-    text = bytearray(0x14C)
+    text = bytearray(0x164)
     instructions = {
         0x00: 0x14000031,  # b 0xc4
         0x40: 0x10007E02,  # adr x2, 0x1000
@@ -125,7 +125,13 @@ def build_boot_nso():
         0x13C: 0xD4000021,  # svc #1 (SetHeapSize)
         0x140: 0x35FFFA80,  # cbnz w0, 0x90
         0x144: 0xAA0103FB,  # mov x27, x1
-        0x148: 0x17FFFFBE,  # b 0x40
+        0x148: 0x528000A1,  # mov w1, #5 (heap region capacity)
+        0x14C: 0x128FFFC2,  # mov w2, #0xffff8001 (current process)
+        0x150: 0xAA1F03E3,  # mov x3, xzr (subtype 0)
+        0x154: 0xD4000521,  # svc #0x29 (GetInfo)
+        0x158: 0x35FFF9C0,  # cbnz w0, 0x90
+        0x15C: 0xAA0103F7,  # mov x23, x1
+        0x160: 0x17FFFFB8,  # b 0x40
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)

@@ -52,7 +52,7 @@ The lifter takes a profile, a revision name, and one prepared `main` NSO. It emi
 
 When a revision lists additional NSOs under `modules`, pass `--module <name>` to lift one of them. Its generated program descriptor uses the module name as a suffix. The launcher supplies each companion's NSO path, guest base, and descriptor through `BootOptions::companions`.
 
-The synthetic linked boot runs the companion's `DT_INIT`, two relocated `DT_INIT_ARRAY` functions, and then the main initializer. Main checks the combined result before calling the companion's `biwa_fixture_tick` export. The two modules share the boot thread's local region, obtain process and thread IDs, and verify the heap that `SetHeapSize` and `QueryMemory` expose to guest code. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
+The synthetic linked boot runs the companion's `DT_INIT`, two relocated `DT_INIT_ARRAY` functions, and then the main initializer. Main checks the combined result before calling the companion's `biwa_fixture_tick` export. The two modules share the boot thread's local region and obtain process and thread IDs. Main allocates the heap with `SetHeapSize` and reads its capacity with `GetInfo`. The companion inspects the active heap mapping with `QueryMemory`. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
 
 ```sh
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso --peer build/linux/boot-peer.nso
@@ -84,7 +84,7 @@ Pass an output path to the launcher to save a coverage snapshot from that run. F
 
 ```sh
 ./build/linux/biwa-demo-boot build/linux/boot-main.nso build/linux/captured-coverage.json
-./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-6 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
+./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-7 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso
 ```
 

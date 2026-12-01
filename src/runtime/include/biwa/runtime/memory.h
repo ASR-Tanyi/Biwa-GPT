@@ -45,11 +45,15 @@ struct GuestMapping {
 // One guest thread. All accesses use a virtual guest address and stay within a mapping.
 class GuestMemory {
    public:
+    GuestMemory() = default;
+    explicit GuestMemory(std::uint64_t address_limit) : address_limit_(address_limit) {}
+
     Status Map(std::uint64_t address, std::uint64_t size, GuestAccess access, std::span<const std::byte> initial = {},
                GuestMemoryType type = GuestMemoryType::kNormal);
     Status ReserveHeap(std::uint64_t address, std::uint64_t capacity);
     [[nodiscard]] std::optional<std::uint64_t> ResizeHeap(std::uint64_t size);
     [[nodiscard]] GuestMapping Query(std::uint64_t address) const;
+    [[nodiscard]] std::uint64_t AccessibleBytes() const;
     [[nodiscard]] bool Read(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] bool Write(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out);
@@ -66,6 +70,7 @@ class GuestMemory {
     };
     using Regions = std::map<std::uint64_t, Region>;
     [[nodiscard]] Regions::const_iterator Find(std::uint64_t address, std::size_t size, GuestAccess access) const;
+    [[nodiscard]] bool ContainsRange(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool OverlapsMappings(std::uint64_t begin, std::uint64_t end) const;
     void InvalidateReservation(std::uint64_t address, std::uint64_t size);
 
@@ -82,6 +87,7 @@ class GuestMemory {
     Regions regions_;
     std::optional<Reservation> reservation_;
     std::optional<Heap> heap_;
+    std::uint64_t address_limit_ = 0;  // Exclusive upper bound. Zero represents the full 64-bit range.
 };
 
 }  // namespace biwa::runtime

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <utility>
@@ -20,6 +21,7 @@ namespace {
 
 using a64::Op;
 
+constexpr std::uint64_t kAddressSpaceSize = UINT64_C(1) << 39;
 constexpr std::uint64_t kStackBase = UINT64_C(0x7fff000000);
 constexpr std::uint64_t kStackSize = 64 * 1024;
 constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
@@ -31,16 +33,20 @@ constexpr std::uint16_t kSvcSetHeapSize = 0x01;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
 constexpr std::uint16_t kSvcGetThreadId = 0x25;
+constexpr std::uint16_t kSvcGetInfo = 0x29;
 constexpr std::uint32_t KernelResult(unsigned description) { return (description << 9) | 1u; }
 constexpr std::uint32_t kResultInvalidSize = KernelResult(101);
 constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
 constexpr std::uint32_t kResultInvalidHandle = KernelResult(114);
 constexpr std::uint32_t kResultInvalidPointer = KernelResult(115);
+constexpr std::uint32_t kResultInvalidCombination = KernelResult(116);
+constexpr std::uint32_t kResultInvalidEnumValue = KernelResult(120);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 
 struct Execution {
     GuestMemory& memory;
-    BootIdentity identity;
+    const BootOptions& options;
+    std::uint64_t total_memory;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
 };
@@ -107,9 +113,73 @@ BiwaNsoResult QueryMemory(BiwaCpu& cpu, GuestMemory& memory) {
     return BIWA_NSO_OK;
 }
 
+enum class InfoType : std::uint32_t {
+    kAliasRegionAddress = 2,
+    kAliasRegionSize = 3,
+    kHeapRegionAddress = 4,
+    kHeapRegionSize = 5,
+    kTotalMemorySize = 6,
+    kUsedMemorySize = 7,
+    kAslrRegionAddress = 12,
+    kAslrRegionSize = 13,
+    kStackRegionAddress = 14,
+    kStackRegionSize = 15,
+    kProgramId = 18,
+    kTotalNonSystemMemorySize = 21,
+    kUsedNonSystemMemorySize = 22,
+    kAliasRegionExtraSize = 28,
+};
+
+std::optional<std::uint64_t> ProcessInfoValue(InfoType type, const Execution& execution) {
+    switch (type) {
+        case InfoType::kAliasRegionAddress:
+        case InfoType::kAliasRegionSize:
+        case InfoType::kAliasRegionExtraSize:
+        case InfoType::kAslrRegionAddress:
+            return 0;
+        case InfoType::kHeapRegionAddress:
+            return execution.options.heap_base;
+        case InfoType::kHeapRegionSize:
+            return execution.options.heap_capacity;
+        case InfoType::kTotalMemorySize:
+        case InfoType::kTotalNonSystemMemorySize:
+            return execution.total_memory;
+        case InfoType::kUsedMemorySize:
+        case InfoType::kUsedNonSystemMemorySize:
+            return execution.memory.AccessibleBytes();
+        case InfoType::kAslrRegionSize:
+            return kAddressSpaceSize;
+        case InfoType::kStackRegionAddress:
+            return kStackBase;
+        case InfoType::kStackRegionSize:
+            return kStackSize;
+        case InfoType::kProgramId:
+            return execution.options.identity.program_id;
+    }
+    return std::nullopt;
+}
+
+BiwaNsoResult GetInfo(BiwaCpu& cpu, const Execution& execution) {
+    const auto type = static_cast<InfoType>(cpu.x[1]);
+    const auto handle = static_cast<std::uint32_t>(cpu.x[2]);
+    const auto value = ProcessInfoValue(type, execution);
+    cpu.x[1] = 0;
+    if (!value) {
+        cpu.x[0] = kResultInvalidEnumValue;
+    } else if (cpu.x[3] != 0) {
+        cpu.x[0] = kResultInvalidCombination;
+    } else if (handle != kCurrentProcessHandle) {
+        cpu.x[0] = kResultInvalidHandle;
+    } else {
+        cpu.x[0] = 0;
+        cpu.x[1] = *value;
+    }
+    return BIWA_NSO_OK;
+}
+
 BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
     auto& execution = *static_cast<Execution*>(context->state);
-    const auto& identity = execution.identity;
+    const auto& identity = execution.options.identity;
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
     const bool is_thread = handle == kCurrentThreadHandle ||
                            (identity.thread_handle != 0 && handle == identity.thread_handle);
@@ -128,6 +198,8 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             cpu->x[0] = is_thread ? 0 : kResultInvalidHandle;
             cpu->x[1] = is_thread ? identity.thread_id : 0;
             return BIWA_NSO_OK;
+        case kSvcGetInfo:
+            return GetInfo(*cpu, execution);
         default:
             return BIWA_NSO_SUPERVISOR_CALL;
     }
@@ -412,7 +484,7 @@ Status AppendInitializers(LoadedProcess& process, const LoadedImage& image) {
 }
 
 Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNsoProgram& program,
-                                 const BootOptions& options) {
+                                 const BootOptions& options, std::uint64_t address_limit = 0) {
     auto main = ReadImage({"main", path, options.base, &program, options.run_main_initializers});
     if (!main) {
         return std::unexpected(main.error());
@@ -438,7 +510,7 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
         images.push_back(std::move(*image));
     }
 
-    LoadedProcess process;
+    LoadedProcess process{.memory = GuestMemory{address_limit}, .initializers = {}};
     auto& memory = process.memory;
     Exports exports;
     for (const auto& image : images) {
@@ -481,7 +553,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         options.heap_capacity > kMaxHeapSize) {
         return Fail(Errc::kInvalidArgument, "guest heap configuration uses an invalid size or alignment");
     }
-    auto process = LoadImages(path, program, options);
+    auto process = LoadImages(path, program, options, kAddressSpaceSize);
     if (!process) {
         return std::unexpected(std::move(process).error());
     }
@@ -493,7 +565,10 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     report.cpu.sp = kStackBase + kStackSize;
     report.cpu.x[1] = options.identity.thread_handle;
     report.cpu.tpidrro_el0 = kThreadLocalPage + kMainThreadLocalOffset;
-    Execution execution{.memory = process->memory, .identity = options.identity, .coverage = {}};
+    Execution execution{
+        .memory = process->memory, .options = options,
+        .total_memory = process->memory.AccessibleBytes() + options.heap_capacity, .coverage = {},
+    };
     BiwaNsoContext context{
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
