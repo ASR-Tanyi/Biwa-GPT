@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <span>
+#include <string_view>
+
+#include "biwa/runtime/boot.h"
+
+extern "C" const BiwaNsoProgram biwa_nso_program;
+
+namespace {
+
+constexpr std::uint16_t kCloseHandle = 0x16;
+constexpr std::uint16_t kConnectToNamedPort = 0x1f;
+constexpr std::uint16_t kSendSyncRequest = 0x21;
+constexpr std::uint16_t kGetThreadId = 0x25;
+constexpr std::uint32_t kSfci = 0x49434653;
+constexpr std::uint32_t kSfco = 0x4f434653;
+
+constexpr std::array<std::uint32_t, 15> kRegister{4, 0x8000000a, 1, 0xdeadbeef, 0, 0, 0, 0, kSfci, 0, 0, 0, 0, 0, 0};
+constexpr std::array<std::uint32_t, 12> kGetSet{4, 10, 0, 0, kSfci, 0, 1, 0, 0x00746573, 0, 0, 0};
+constexpr std::array<std::uint32_t, 10> kQueryBuffer{5, 8, 0, 0, kSfci, 0, 3, 0, 0, 0};
+constexpr std::array<std::uint32_t, 10> kGetLanguage{4, 8, 0, 0, kSfci, 0, 0, 0, 0, 0};
+constexpr std::array<std::uint32_t, 2> kCmifClose{2, 0};
+
+BiwaNsoResult Failure(std::string_view message) {
+    std::cerr << message << '\n';
+    return BIWA_NSO_HOST_CALLBACK_FAILED;
+}
+
+BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
+    const auto bootstrap_handle = static_cast<std::uint32_t>(cpu->x[1]);
+    const auto buffer = cpu->tpidrro_el0;
+    constexpr std::array name{'s', 'm', ':', '\0'};
+    constexpr std::array unknown{'n', 'o', 'p', '\0'};
+    constexpr std::array too_long{'s', 'm', ':', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'};
+    const auto name_address = cpu->sp - name.size();
+    std::array<std::uint32_t, 64> reply{};
+
+    const auto invoke = [&](std::uint16_t number, std::uint32_t result) {
+        return biwa_nso_svc(cpu, context, number) == BIWA_NSO_OK && context->svc == 0 && cpu->x[0] == result;
+    };
+    const auto connect = [&](std::uint64_t address, std::uint32_t result) {
+        cpu->x[1] = address;
+        return invoke(kConnectToNamedPort, result) && (result == 0 ? cpu->x[1] != 0 : cpu->x[1] == 0);
+    };
+    const auto with_handle = [&](std::uint16_t number, std::uint64_t handle, std::uint32_t result) {
+        cpu->x[0] = handle;
+        return invoke(number, result);
+    };
+    const auto send = [&](std::uint64_t handle, std::span<const std::uint32_t> words, std::uint32_t transport = 0) {
+        return context->write(context->state, buffer, words.data(), words.size_bytes()) &&
+               with_handle(kSendSyncRequest, handle, transport) &&
+               context->read(context->state, buffer, reply.data(), sizeof(reply));
+    };
+    const auto response = [&](std::uint32_t result, std::uint32_t flags = 6) {
+        return reply[0] == 0 && reply[1] == flags && reply[4] == kSfco && reply[5] == 0 && reply[6] == result && reply[7] == 0;
+    };
+    const auto rejected = [&](std::uint32_t handle, std::span<const std::uint32_t> words, std::uint32_t status) {
+        return send(handle, words, status) && std::equal(words.begin(), words.end(), reply.begin());
+    };
+
+    constexpr std::uint32_t marker = 0xfedcba98;
+    if (!context->write(context->state, buffer + sizeof(reply), &marker, sizeof(marker)) ||
+        !rejected(0x10001, kGetLanguage, 0xe401) || !connect(UINT64_MAX, 0xe601) ||
+        !context->write(context->state, cpu->sp - too_long.size(), too_long.data(), too_long.size()) ||
+        !connect(cpu->sp - too_long.size(), 0xee01) ||
+        !context->write(context->state, name_address, unknown.data(), unknown.size()) || !connect(name_address, 0xf201) ||
+        !context->write(context->state, name_address, name.data(), name.size()) || !connect(name_address, 0)) {
+        return Failure("ConnectToNamedPort must check guest strings and start with an empty session table");
+    }
+    const auto manager = static_cast<std::uint32_t>(cpu->x[1]);
+    if (manager == bootstrap_handle || !send(manager, kQueryBuffer) || !response(0, 7) || reply[8] != 0 ||
+        !send(manager, kGetSet) || !response(0x415)) {
+        return Failure("The SM session needs registration and advertises a zero-length pointer buffer");
+    }
+
+    auto invalid = kGetSet;
+    invalid[1] = 0x3ff;
+    if (!rejected(manager, invalid, 0x1c01)) {
+        return Failure("A raw-data count beyond the 0x100-byte command buffer must be rejected intact");
+    }
+    invalid[1] = 8;  // The physically present service name is outside the declared payload.
+    if (!rejected(manager, invalid, 0x1c01)) {
+        return Failure("Truncated raw arguments must not be read from padding or stale bytes");
+    }
+    auto incoming_handle = kRegister;
+    incoming_handle[2] |= 0x20;
+    if (!rejected(manager, incoming_handle, 0xfe01)) {
+        return Failure("Unsupported input handle descriptors must be rejected intact");
+    }
+    cpu->tpidrro_el0 = context->base;
+    const auto read_only = with_handle(kSendSyncRequest, manager, 0xe601);
+    cpu->tpidrro_el0 = buffer + 0xd80;
+    const auto crossing = with_handle(kSendSyncRequest, manager, 0xe601);
+    cpu->tpidrro_el0 = buffer;
+    if (!read_only || !crossing) {
+        return Failure("SendSyncRequest requires a fully readable and writable command buffer");
+    }
+
+    auto missing_service = kGetSet;
+    missing_service[8] = 0x3a7366;  // "fs:"
+    if (!send(manager, kRegister) || !response(0) ||
+        !send(manager, missing_service) || !response(0xe15) ||
+        !send(manager, kGetSet) || !response(0, 0x80000004) || reply[2] != 0x20 || reply[3] == 0) {
+        return Failure("SM must return a service result and move the handle only for a registered service");
+    }
+    const auto settings = reply[3];
+    auto unknown_command = kGetLanguage;
+    unknown_command[6] = 99;
+    if (settings == manager || !with_handle(kCloseHandle, manager, 0) ||
+        !rejected(manager, kGetSet, 0xe401) || !send(settings, unknown_command) || !response(0x1ba0a) ||
+        !send(UINT64_C(0xabcd00000000) | settings, kGetLanguage) || !response(0, 8) ||
+        reply[8] != 0x442d6564 || reply[9] != 0x45) {  // de-DE, zero-padded.
+        return Failure("A moved settings session must survive the manager handle and return the configured language");
+    }
+    if (!rejected(settings, kCmifClose, 0xf601) || !rejected(settings, kGetLanguage, 0xf601) ||
+        !with_handle(kCloseHandle, settings, 0) || !with_handle(kCloseHandle, settings, 0xe401) ||
+        !rejected(settings, kGetLanguage, 0xe401) ||
+        !with_handle(kCloseHandle, biwa::runtime::kCurrentThreadHandle, 0xe401) ||
+        !with_handle(kCloseHandle, bootstrap_handle, 0)) {
+        return Failure("Closing either end of a session must invalidate it without releasing unrelated handles");
+    }
+    cpu->x[1] = bootstrap_handle;
+    if (!invoke(kGetThreadId, 0xe401)) {
+        return Failure("The closed bootstrap handle must no longer identify the thread");
+    }
+    cpu->x[1] = biwa::runtime::kCurrentThreadHandle;
+    if (!invoke(kGetThreadId, 0) || cpu->x[1] != 1) {
+        return Failure("The current-thread pseudo-handle must remain usable");
+    }
+
+    std::array<std::uint32_t, 64> sessions{};
+    for (auto& session : sessions) {
+        if (!connect(name_address, 0)) {
+            return Failure("Valid session slots should be available after closing earlier handles");
+        }
+        session = static_cast<std::uint32_t>(cpu->x[1]);
+    }
+    const auto registered = sessions.front();
+    std::uint32_t preserved = 0;
+    if (!connect(name_address, 0xd201) || !send(registered, kRegister) || !response(0) ||
+        !send(registered, kGetSet) || !response(0xd201) ||
+        !with_handle(kCloseHandle, sessions.back(), 0) ||
+        !send(registered, kGetSet) || !response(0, 0x80000004) || reply[3] <= sessions.back() ||
+        !rejected(sessions.back(), kGetSet, 0xe401) ||
+        !context->read(context->state, buffer + sizeof(reply), &preserved, sizeof(preserved)) || preserved != marker) {
+        return Failure("Exhausted sessions must recover without reusing a stale handle or touching adjacent TLS bytes");
+    }
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        return 2;
+    }
+    const BiwaNsoBlock entry{0, ExerciseIpc};
+    auto program = biwa_nso_program;
+    program.blocks = &entry;
+    program.block_count = 1;
+    biwa::runtime::BootOptions options{
+        .run_main_initializers = false, .identity = {.thread_handle = 0x10000}, .settings_language_code = "de-DE",
+    };
+    // Run twice to cover independent process state even when the first run leaves open handles.
+    for (int run = 0; run < 2; ++run) {
+        const auto boot = biwa::runtime::BootNso(argv[1], program, options);
+        if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
+            std::cerr << "The IPC sequence must reach ExitProcess\n";
+            return 1;
+        }
+    }
+    const std::array<std::string_view, 3> invalid_codes{"", "abcdefgh", std::string_view("a\0b", 3)};
+    for (const auto code : invalid_codes) {
+        options.settings_language_code = code;
+        const auto boot = biwa::runtime::BootNso(argv[1], program, options);
+        if (boot || boot.error().code() != biwa::Errc::kInvalidArgument) {
+            std::cerr << "Invalid settings language code accepted\n";
+            return 1;
+        }
+    }
+    return 0;
+}

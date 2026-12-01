@@ -371,7 +371,10 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     constexpr biwa::runtime::BootIdentity identity{
         .process_id = UINT64_C(0x111223344), .thread_id = UINT64_C(0x556677889), .thread_handle = 0x40040,
     };
-    const biwa::runtime::BootOptions options{.base = kBase, .companions = companions, .identity = identity};
+    const biwa::runtime::BootOptions options{
+        .base = kBase, .companions = companions, .identity = identity, .settings_language_code = "fr-CA",
+    };
+    constexpr std::uint64_t language_code = UINT64_C(0x41432d7266);  // fr-CA
     const auto boot = [&](biwa::runtime::BootOptions selected) {
         return biwa::runtime::BootNso(main, biwa_nso_program, selected);
     };
@@ -380,7 +383,7 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         linked->cpu.pc != kBase + 0x88 || linked->cpu.x[1] != peer_base + 0x40 || linked->cpu.x[9] != 1 ||
         linked->cpu.x[13] != peer_base + 0x1000 || linked->cpu.x[14] != kBase + 0x800 ||
         linked->cpu.x[17] != 42 || linked->cpu.x[8] != 0 || linked->initializers_scheduled != 4 ||
-        linked->cpu.x[18] != 0x5a || linked->cpu.x[20] != identity.process_id ||
+        linked->cpu.x[18] != 0x5a || linked->cpu.x[19] != language_code || linked->cpu.x[20] != identity.process_id ||
         linked->cpu.x[21] != identity.thread_id || linked->cpu.x[22] != 0x5a ||
         linked->cpu.x[24] != 0xe401 || linked->cpu.x[25] != identity.thread_handle ||
         linked->cpu.x[23] != options.heap_capacity || linked->cpu.x[27] != options.heap_base ||
@@ -408,10 +411,10 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         interpreted->svc != biwa::runtime::kSvcExitProcess || interpreted->cpu.x[9] != 1 ||
         interpreted->cpu.x[17] != 42 || interpreted->initializers_completed != 4 ||
         interpreted->cpu.x[21] != identity.thread_id || interpreted->cpu.x[22] != 0x5a || interpreted->cpu.x[24] != 0xe401 ||
-        interpreted->cpu.x[28] != 0x200000 || interpreted->cpu.x[29] != 5 ||
-        interpreted->interpreted_instructions != 56 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->cpu.x[19] != language_code || interpreted->cpu.x[28] != 0x200000 || interpreted->cpu.x[29] != 5 ||
+        interpreted->interpreted_instructions != 119 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
         interpreted->companion_coverage !=
-            decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0, 0xc0}}}) {
+            decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0, 0xc0, 0x12c}}}) {
         std::cerr << "Fallback must execute the companion and record its offsets separately\n";
         return false;
     }

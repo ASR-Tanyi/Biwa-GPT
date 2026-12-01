@@ -51,6 +51,8 @@ struct BootOptions {
     // Guest address and byte capacity for SetHeapSize. Both are 2 MiB aligned.
     std::uint64_t heap_base = UINT64_C(0x4000000000);
     std::uint64_t heap_capacity = 256 * UINT64_C(1024) * 1024;
+    // LanguageCode returned by the headless settings service, at most seven bytes.
+    std::string_view settings_language_code = "en-US";
 };
 
 struct BootReport {

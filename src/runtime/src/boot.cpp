@@ -3,6 +3,7 @@
 #include "biwa/runtime/boot.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <iterator>
 #include <map>
@@ -15,6 +16,8 @@
 #include "biwa/a64/interpreter.h"
 #include "biwa/a64/lowering.h"
 #include "biwa/lift/module.h"
+#include "horizon_result.h"
+#include "ipc.h"
 
 namespace biwa::runtime {
 namespace {
@@ -31,14 +34,14 @@ constexpr std::uint64_t kHeapGranularity = 2 * 1024 * 1024;
 constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
 constexpr std::uint16_t kSvcSetHeapSize = 0x01;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
+constexpr std::uint16_t kSvcCloseHandle = 0x16;
+constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
+constexpr std::uint16_t kSvcSendSyncRequest = 0x21;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
 constexpr std::uint16_t kSvcGetThreadId = 0x25;
 constexpr std::uint16_t kSvcGetInfo = 0x29;
-constexpr std::uint32_t KernelResult(unsigned description) { return (description << 9) | 1u; }
 constexpr std::uint32_t kResultInvalidSize = KernelResult(101);
 constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
-constexpr std::uint32_t kResultInvalidHandle = KernelResult(114);
-constexpr std::uint32_t kResultInvalidPointer = KernelResult(115);
 constexpr std::uint32_t kResultInvalidCombination = KernelResult(116);
 constexpr std::uint32_t kResultInvalidEnumValue = KernelResult(120);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
@@ -47,6 +50,8 @@ struct Execution {
     GuestMemory& memory;
     const BootOptions& options;
     std::uint64_t total_memory;
+    std::uint32_t thread_handle;
+    Ipc ipc;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
 };
@@ -182,12 +187,32 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
     const auto& identity = execution.options.identity;
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
     const bool is_thread = handle == kCurrentThreadHandle ||
-                           (identity.thread_handle != 0 && handle == identity.thread_handle);
+                           (execution.thread_handle != 0 && handle == execution.thread_handle);
     switch (number) {
         case kSvcSetHeapSize:
             return SetHeapSize(*cpu, execution.memory);
         case kSvcQueryMemory:
             return QueryMemory(*cpu, execution.memory);
+        case kSvcCloseHandle: {
+            const auto closing = static_cast<std::uint32_t>(cpu->x[0]);
+            if (closing != 0 && closing == execution.thread_handle) {
+                execution.thread_handle = 0;
+                cpu->x[0] = 0;
+            } else {
+                cpu->x[0] = execution.ipc.CloseHandle(closing) ? 0 : kResultInvalidHandle;
+            }
+            return BIWA_NSO_OK;
+        }
+        case kSvcConnectToNamedPort: {
+            const auto connection = execution.ipc.ConnectToNamedPort(execution.memory, cpu->x[1]);
+            cpu->x[0] = connection.result;
+            cpu->x[1] = connection.handle;
+            return BIWA_NSO_OK;
+        }
+        case kSvcSendSyncRequest:
+            cpu->x[0] = execution.ipc.SendSyncRequest(execution.memory, static_cast<std::uint32_t>(cpu->x[0]),
+                                                      cpu->tpidrro_el0);
+            return BIWA_NSO_OK;
         case kSvcGetProcessId: {
             const bool valid = handle == kCurrentProcessHandle || is_thread;
             cpu->x[0] = valid ? 0 : kResultInvalidHandle;
@@ -553,6 +578,12 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         options.heap_capacity > kMaxHeapSize) {
         return Fail(Errc::kInvalidArgument, "guest heap configuration uses an invalid size or alignment");
     }
+    std::array<char, 8> language_code{};
+    if (options.settings_language_code.empty() || options.settings_language_code.size() >= language_code.size() ||
+        options.settings_language_code.contains('\0')) {
+        return Fail(Errc::kInvalidArgument, "settings language code must contain one to seven non-NUL bytes");
+    }
+    std::ranges::copy(options.settings_language_code, language_code.begin());
     auto process = LoadImages(path, program, options, kAddressSpaceSize);
     if (!process) {
         return std::unexpected(std::move(process).error());
@@ -567,7 +598,9 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     report.cpu.tpidrro_el0 = kThreadLocalPage + kMainThreadLocalOffset;
     Execution execution{
         .memory = process->memory, .options = options,
-        .total_memory = process->memory.AccessibleBytes() + options.heap_capacity, .coverage = {},
+        .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
+        .thread_handle = options.identity.thread_handle, .ipc = Ipc(options.identity.thread_handle, language_code),
+        .coverage = {},
     };
     BiwaNsoContext context{
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,

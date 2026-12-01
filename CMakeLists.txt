@@ -45,7 +45,7 @@ add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c 
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
-add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/memory.cpp)
+add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp)
 target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64)
 
 add_library(biwa_lift STATIC
@@ -126,7 +126,7 @@ add_custom_command(OUTPUT "${biwa_peer_fixture}"
     DEPENDS "${biwa_nso_port_dir}/make_nso.py"
     VERBATIM)
 add_custom_command(OUTPUT "${biwa_peer_source}"
-    COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-7 "${biwa_peer_fixture}" "${biwa_peer_source}" --module peer
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-8 "${biwa_peer_fixture}" "${biwa_peer_source}" --module peer
     DEPENDS "${biwa_boot_profile}" "${biwa_peer_fixture}" ${biwa_lifter_dependency}
     VERBATIM)
 add_library(biwa_peer_fixture OBJECT "${biwa_peer_source}")
@@ -139,7 +139,7 @@ function(biwa_add_boot suffix)
         set(coverage_args --coverage "${ARGV1}")
     endif()
     add_custom_command(OUTPUT "${generated}"
-        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-7 "${biwa_boot_fixture}"
+        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-8 "${biwa_boot_fixture}"
             "${generated}" ${coverage_args}
         DEPENDS "${biwa_boot_profile}" "${biwa_boot_fixture}" ${biwa_lifter_dependency} ${ARGN}
         VERBATIM)

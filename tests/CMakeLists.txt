@@ -9,6 +9,9 @@ target_link_libraries(biwa_nso_runtime_test PRIVATE biwa_synthetic_nso biwa_runt
 add_executable(biwa_boot_runtime_test boot_runtime.cpp)
 target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_peer_fixture biwa_boot)
 
+add_executable(biwa_boot_ipc_test boot_ipc.cpp)
+target_link_libraries(biwa_boot_ipc_test PRIVATE biwa_boot_fixture biwa_boot)
+
 add_executable(biwa_guest_thunks_test guest_thunks.c)
 target_link_libraries(biwa_guest_thunks_test PRIVATE biwa_runtime)
 
@@ -50,6 +53,7 @@ add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
 
 add_test(NAME boot_runtime COMMAND biwa_boot_runtime_test "${biwa_boot_fixture}" "${biwa_peer_fixture}"
     "${CMAKE_CURRENT_BINARY_DIR}/boot-invalid-fallback.nso")
+add_test(NAME boot_ipc COMMAND biwa_boot_ipc_test "${biwa_boot_fixture}")
 add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
     "-DBOOT=$<TARGET_FILE:biwa-demo-boot>"
     "-DCOVERED_BOOT=$<TARGET_FILE:biwa-demo-boot-covered>"

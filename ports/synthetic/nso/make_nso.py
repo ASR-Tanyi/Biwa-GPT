@@ -170,8 +170,66 @@ def build_boot_nso():
     struct.pack_into("<2I", data, 0x1C0, 1, 5)  # DT_HASH supplies the dynamic symbol count.
     return pack_nso(text, rodata, data, 0x800, 0x1000, 0x40)
 
+
+def add_peer_ipc(instructions, rodata_base):
+    """Connect to sm:, look up set, and return its LanguageCode in X19."""
+    cursor, failure = 0x12C, 0x124
+    rodata = bytearray(b"sm:\0".ljust(16, b"\0"))
+
+    def emit(word):
+        nonlocal cursor
+        instructions[cursor] = word
+        cursor += 4
+
+    def adr(register, address):
+        immediate = (address - cursor) & 0x1FFFFF
+        emit(0x10000000 | ((immediate & 3) << 29) | ((immediate >> 2) << 5) | register)
+
+    def check_result():
+        immediate = ((failure - cursor) // 4) & 0x7FFFF
+        emit(0x35000000 | (immediate << 5))  # cbnz w0, failure
+
+    def svc(number):
+        emit(0xD4000001 | (number << 5))
+        check_result()
+
+    def send(handle, packet):
+        adr(11, rodata_base + len(rodata))
+        raw = struct.pack(f"<{len(packet)}I", *packet)
+        raw = raw.ljust((len(raw) + 15) & ~15, b"\0")
+        rodata.extend(raw)
+        for offset in range(0, len(raw), 16):
+            scaled = (offset // 8) << 15
+            emit(0xA9401965 | scaled)  # ldp x5, x6, [x11, #offset]
+            emit(0xA9001B45 | scaled)  # stp x5, x6, [x26, #offset]
+        emit(0x2A0003E0 | (handle << 16))  # mov w0, whandle
+        svc(0x21)
+        emit(0xB9401B40)  # ldr w0, [x26, #0x18] (SFCO result)
+        check_result()
+
+    def close(handle):
+        emit(0x2A0003E0 | (handle << 16))
+        svc(0x16)
+
+    sfci = 0x49434653
+    adr(1, rodata_base)
+    svc(0x1F)
+    emit(0x2A0103F3)  # mov w19, w1 (sm: handle)
+    send(19, (5, 8, 0, 0, sfci, 0, 3, 0, 0, 0))  # QueryPointerBufferSize
+    send(19, (4, 0x8000000A, 1, 0, 0, 0, 0, 0, sfci, 0, 0, 0, 0, 0, 0))  # RegisterClient
+    send(19, (4, 10, 0, 0, sfci, 0, 1, 0, 0x00746573, 0, 0, 0))  # GetServiceHandle("set")
+    emit(0xB9400F47)  # ldr w7, [x26, #0xc] (moved handle)
+    close(19)
+    send(7, (4, 8, 0, 0, sfci, 0, 0, 0, 0, 0))  # GetLanguageCode
+    emit(0xF9401353)  # ldr x19, [x26, #0x20] (LanguageCode)
+    close(7)
+    emit(0xAA0F03E0)  # mov x0, x15
+    emit(0xAA1003E1)  # mov x1, x16
+    emit(0xD65F03C0)  # ret
+    return rodata
+
+
 def build_peer_nso():
-    text = bytearray(0x12C)
     instructions = {
         0x00: 0x14000010,  # b 0x40
         0x40: 0x10007E0D,  # adr x13, 0x1000
@@ -222,13 +280,14 @@ def build_peer_nso():
         0x10C: 0x350000C0,  # cbnz w0, 0x124
         0x110: 0xF940075C,  # ldr x28, [x26, #8] (heap size)
         0x114: 0xB940135D,  # ldr w29, [x26, #16] (memory type)
-        0x118: 0xAA0F03E0,  # mov x0, x15
-        0x11C: 0xAA1003E1,  # mov x1, x16
-        0x120: 0xD65F03C0,  # ret
+        0x118: 0x14000005,  # b 0x12c (service IPC)
 
         0x124: 0xD41FFFE1,  # svc #0xffff (fixture failure)
         0x128: 0xD65F03C0,  # ret
     }
+    rodata_base = 0x800
+    rodata = add_peer_ipc(instructions, rodata_base)
+    text = bytearray(max(instructions) + 4)
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
 
@@ -259,7 +318,7 @@ def build_peer_nso():
     ]
     for index, (tag, value) in enumerate(dynamic):
         struct.pack_into("<QQ", data, 0x10 + index * 16, tag, value)
-    return pack_nso(text, b"", data, base, base, 0, bytes(reversed(range(32))))
+    return pack_nso(text, rodata, data, rodata_base, base, 0, bytes(reversed(range(32))))
 
 
 def build_frame_nso():

@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "ipc.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <span>
+#include <string_view>
+
+#include "biwa/runtime/boot.h"
+#include "biwa/runtime/memory.h"
+#include "horizon_result.h"
+
+namespace biwa::runtime {
+
+enum class CmifType : std::uint16_t { kClose = 2, kRequest = 4, kControl = 5 };
+
+struct CmifRequest {
+    CmifType type;
+    std::uint32_t command = 0;
+    bool sends_pid = false;
+    std::span<const std::uint32_t> payload{};
+};
+
+struct CmifReply {
+    std::uint32_t result = 0;
+    std::uint32_t move_handle = 0;
+    std::span<const std::uint32_t> payload{};
+    bool register_client = false;
+};
+
+namespace {
+
+constexpr auto kInvalidArgument = KernelResult(14);
+constexpr auto kOutOfHandles = KernelResult(105);
+constexpr auto kOutOfRange = KernelResult(119);
+constexpr auto kPortNotFound = KernelResult(121);
+constexpr auto kSessionClosed = KernelResult(123);
+constexpr auto kUnsupported = KernelResult(127);
+constexpr auto kInvalidClient = HorizonResult(21, 2);
+constexpr auto kInvalidServiceName = HorizonResult(21, 6);
+constexpr auto kServiceNotRegistered = HorizonResult(21, 7);
+constexpr auto kUnknownCommand = HorizonResult(10, 221);
+
+constexpr std::uint32_t kHasSpecialHeader = 1u << 31;
+constexpr std::uint32_t kRawWordCountMask = 0x3ff;
+constexpr std::uint32_t kSendPid = 1;
+constexpr std::uint32_t kMoveOneHandle = 1u << 5;
+constexpr std::uint32_t kCmifInMagic = 0x49434653;   // SFCI
+constexpr std::uint32_t kCmifOutMagic = 0x4f434653;  // SFCO
+constexpr std::size_t kHipcHeaderWords = 2;
+constexpr std::size_t kCmifHeaderWords = 4;
+constexpr std::size_t kCmifPaddingWords = 4;
+constexpr std::uint32_t kQueryPointerBufferSize = 3;
+
+// The first 0x100 bytes of the TLR contain the HIPC command buffer.
+using CommandBuffer = std::array<std::uint32_t, 0x100 / sizeof(std::uint32_t)>;
+
+std::expected<CmifRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer) {
+    const auto type = static_cast<CmifType>(buffer[0]);
+    const auto flags = buffer[1];
+    if ((buffer[0] >> 16) != 0 || (flags & ~(kHasSpecialHeader | kRawWordCountMask)) != 0) {
+        return std::unexpected(kUnsupported);  // Buffer descriptors and receive lists.
+    }
+    const bool sends_pid = (flags & kHasSpecialHeader) != 0;
+    if (sends_pid && buffer[kHipcHeaderWords] != kSendPid) {
+        return std::unexpected(kUnsupported);  // The only supported input descriptor is a PID.
+    }
+    const std::size_t raw_words = flags & kRawWordCountMask;
+    if (type == CmifType::kClose) {
+        if (sends_pid || raw_words != 0) {
+            return std::unexpected(kInvalidArgument);
+        }
+        return CmifRequest{.type = type};
+    }
+    if (type != CmifType::kRequest && type != CmifType::kControl) {
+        return std::unexpected(kUnsupported);
+    }
+
+    // The special header and PID occupy three words. CMIF begins on the next
+    // 16-byte boundary and divides its 16 bytes of padding around the message.
+    const std::size_t raw_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
+    const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
+    const std::size_t overhead = kCmifHeaderWords + kCmifPaddingWords;
+    if (raw_words < overhead || raw_words > buffer.size() - raw_start ||
+        buffer[cmif_start] != kCmifInMagic || buffer[cmif_start + 1] != 0) {
+        return std::unexpected(kInvalidArgument);
+    }
+    return CmifRequest{
+        .type = type, .command = buffer[cmif_start + 2], .sends_pid = sends_pid,
+        .payload = std::span(buffer).subspan(cmif_start + kCmifHeaderWords, raw_words - overhead),
+    };
+}
+
+bool WriteReply(GuestMemory& memory, std::uint64_t address, const CmifReply& reply) {
+    CommandBuffer buffer{};
+    std::size_t raw_start = kHipcHeaderWords;
+    if (reply.move_handle != 0) {
+        buffer[1] = kHasSpecialHeader;
+        buffer[2] = kMoveOneHandle;
+        buffer[3] = reply.move_handle;
+        raw_start += 2;
+    }
+    const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
+    const std::size_t payload_start = cmif_start + kCmifHeaderWords;
+    const std::size_t end = payload_start + reply.payload.size();
+    buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
+    buffer[cmif_start] = kCmifOutMagic;
+    buffer[cmif_start + 2] = reply.result;
+    std::ranges::copy(reply.payload, buffer.begin() + payload_start);
+    return memory.Write(address, std::as_bytes(std::span(buffer).first(end)));
+}
+
+}  // namespace
+
+Ipc::Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code)
+    : language_code_(std::bit_cast<decltype(language_code_)>(language_code)),
+      bootstrap_thread_handle_(bootstrap_thread_handle) {}
+
+Ipc::Session* Ipc::Find(std::uint32_t handle) {
+    const auto session = std::ranges::find(sessions_, handle, &Session::handle);
+    return handle != 0 && session != sessions_.end() ? &*session : nullptr;
+}
+
+Ipc::Connection Ipc::Open(Service service) {
+    const auto free = std::ranges::find(sessions_, 0u, &Session::handle);
+    if (next_handle_ == bootstrap_thread_handle_) {
+        ++next_handle_;
+    }
+    if (free == sessions_.end() || next_handle_ >= kCurrentThreadHandle) {
+        return {kOutOfHandles};
+    }
+    *free = Session{.handle = next_handle_++, .service = service};
+    return {0, free->handle};
+}
+
+Ipc::Connection Ipc::ConnectToNamedPort(const GuestMemory& memory, std::uint64_t name_address) {
+    std::array<char, 12> name{};
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        if (!memory.Read(name_address + i, std::as_writable_bytes(std::span(&name[i], 1)))) {
+            return {kResultInvalidPointer};
+        }
+        if (name[i] == '\0') {
+            return std::string_view(name.data(), i) == "sm:" ? Open(Service::kManager) : Connection{kPortNotFound};
+        }
+    }
+    return {kOutOfRange};
+}
+
+bool Ipc::CloseHandle(std::uint32_t handle) {
+    if (auto* session = Find(handle)) {
+        *session = {};
+        return true;
+    }
+    return false;
+}
+
+std::expected<CmifReply, std::uint32_t> Ipc::Dispatch(const Session& session, const CmifRequest& request) {
+    if (request.type == CmifType::kControl) {
+        if (request.command != kQueryPointerBufferSize) {
+            return CmifReply{.result = kUnknownCommand};
+        }
+        if (request.sends_pid || !request.payload.empty()) {
+            return std::unexpected(kInvalidArgument);
+        }
+        static constexpr std::array<std::uint32_t, 1> kPointerBufferSize{0};
+        return CmifReply{.payload = kPointerBufferSize};
+    }
+    if (session.service == Service::kSettings) {
+        if (request.command != 0) {  // GetLanguageCode
+            return CmifReply{.result = kUnknownCommand};
+        }
+        if (request.sends_pid || !request.payload.empty()) {
+            return std::unexpected(kInvalidArgument);
+        }
+        return CmifReply{.payload = language_code_};
+    }
+    switch (request.command) {
+        case 0:  // RegisterClient
+            if (request.payload.size() != 2) {
+                return std::unexpected(kInvalidArgument);
+            }
+            // The session already belongs to this process. Only the PID descriptor
+            // matters here. The caller's placeholder PID is never used as identity.
+            return request.sends_pid ? CmifReply{.register_client = true} : CmifReply{.result = kInvalidClient};
+        case 1: {  // GetServiceHandle
+            if (request.sends_pid || request.payload.size() != 2) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (!session.registered) {
+                return CmifReply{.result = kInvalidClient};
+            }
+            if (request.payload[0] == 0 && request.payload[1] == 0) {
+                return CmifReply{.result = kInvalidServiceName};
+            }
+            constexpr std::uint32_t kSettingsName = 0x00746573;  // "set" and zero padding.
+            if (request.payload[0] != kSettingsName || request.payload[1] != 0) {
+                return CmifReply{.result = kServiceNotRegistered};
+            }
+            const auto settings = Open(Service::kSettings);
+            return CmifReply{.result = settings.result, .move_handle = settings.handle};
+        }
+        default:
+            return CmifReply{.result = kUnknownCommand};
+    }
+}
+
+std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t address) {
+    auto* session = Find(handle);
+    if (!session) {
+        return kResultInvalidHandle;
+    }
+    if (session->closed) {
+        return kSessionClosed;
+    }
+    CommandBuffer buffer;
+    if (!memory.CanAccess(address, sizeof(buffer), GuestAccess::kWrite) ||
+        !memory.Read(address, std::as_writable_bytes(std::span(buffer)))) {
+        return kResultInvalidPointer;
+    }
+    const auto request = ParseRequest(buffer);
+    if (!request) {
+        return request.error();
+    }
+    if (request->type == CmifType::kClose) {
+        session->closed = true;
+        return kSessionClosed;
+    }
+    const auto reply = Dispatch(*session, *request);
+    if (!reply) {
+        return reply.error();
+    }
+    if (!WriteReply(memory, address, *reply)) {
+        if (reply->move_handle != 0) {
+            (void)CloseHandle(reply->move_handle);
+        }
+        return kResultInvalidPointer;
+    }
+    session->registered |= reply->register_client;
+    return 0;
+}
+
+}  // namespace biwa::runtime
