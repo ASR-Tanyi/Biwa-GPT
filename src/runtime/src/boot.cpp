@@ -3,6 +3,7 @@
 #include "biwa/runtime/boot.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <map>
 #include <set>
@@ -24,9 +25,17 @@ constexpr std::uint64_t kStackSize = 64 * 1024;
 constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
 constexpr std::uint64_t kThreadLocalPageSize = 4096;
 constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
+constexpr std::uint64_t kHeapGranularity = 2 * 1024 * 1024;
+constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
+constexpr std::uint16_t kSvcSetHeapSize = 0x01;
+constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
 constexpr std::uint16_t kSvcGetThreadId = 0x25;
-constexpr std::uint32_t kResultInvalidHandle = (114u << 9) | 1u;
+constexpr std::uint32_t KernelResult(unsigned description) { return (description << 9) | 1u; }
+constexpr std::uint32_t kResultInvalidSize = KernelResult(101);
+constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
+constexpr std::uint32_t kResultInvalidHandle = KernelResult(114);
+constexpr std::uint32_t kResultInvalidPointer = KernelResult(115);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 
 struct Execution {
@@ -58,12 +67,57 @@ bool WriteExclusive(void* state, std::uint64_t address, const void* data, std::s
         address, {static_cast<const std::byte*>(data), size}, *stored);
 }
 
+// Horizon's 64-bit MemoryInfo output buffer. No IPC or device reference counts are modeled yet.
+struct SvcMemoryInfo {
+    std::uint64_t address;
+    std::uint64_t size;
+    std::uint32_t type;
+    std::uint32_t attributes = 0;
+    std::uint32_t permissions;
+    std::uint32_t ipc_refcount = 0;
+    std::uint32_t device_refcount = 0;
+    std::uint32_t padding = 0;
+};
+static_assert(sizeof(SvcMemoryInfo) == 0x28);
+static_assert(offsetof(SvcMemoryInfo, permissions) == 0x18);
+
+BiwaNsoResult SetHeapSize(BiwaCpu& cpu, GuestMemory& memory) {
+    const auto size = cpu.x[1];
+    cpu.x[1] = 0;
+    if (size > kMaxHeapSize || size % kHeapGranularity != 0) {
+        cpu.x[0] = kResultInvalidSize;
+    } else if (auto base = memory.ResizeHeap(size)) {
+        cpu.x[0] = 0;
+        cpu.x[1] = *base;
+    } else {
+        cpu.x[0] = kResultOutOfMemory;
+    }
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult QueryMemory(BiwaCpu& cpu, GuestMemory& memory) {
+    const auto mapping = memory.Query(cpu.x[2]);
+    const SvcMemoryInfo output{
+        .address = mapping.address, .size = mapping.size, .type = static_cast<std::uint32_t>(mapping.type),
+        .permissions = static_cast<std::uint32_t>(mapping.access),
+    };
+    const bool written = memory.Write(cpu.x[0], std::as_bytes(std::span(&output, 1)));
+    cpu.x[0] = written ? 0 : kResultInvalidPointer;
+    cpu.x[1] = 0;  // PageInfo.
+    return BIWA_NSO_OK;
+}
+
 BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
-    const auto& identity = static_cast<Execution*>(context->state)->identity;
+    auto& execution = *static_cast<Execution*>(context->state);
+    const auto& identity = execution.identity;
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
     const bool is_thread = handle == kCurrentThreadHandle ||
                            (identity.thread_handle != 0 && handle == identity.thread_handle);
     switch (number) {
+        case kSvcSetHeapSize:
+            return SetHeapSize(*cpu, execution.memory);
+        case kSvcQueryMemory:
+            return QueryMemory(*cpu, execution.memory);
         case kSvcGetProcessId: {
             const bool valid = handle == kCurrentProcessHandle || is_thread;
             cpu->x[0] = valid ? 0 : kResultInvalidHandle;
@@ -172,7 +226,8 @@ Result<ImportSlots> ReserveThunks(GuestMemory& memory, const BootOptions& option
             options.thunks.size() > (UINT64_MAX - options.thunk_base) / 4) {
             return Fail(Errc::kInvalidArgument, "invalid guest thunk range");
         }
-        BIWA_RETURN_IF_ERROR(memory.Map(options.thunk_base, options.thunks.size() * 4, GuestAccess::kNone));
+        BIWA_RETURN_IF_ERROR(memory.Map(options.thunk_base, options.thunks.size() * 4, GuestAccess::kNone, {},
+                                        GuestMemoryType::kReserved));
     }
     ImportSlots slots;
     for (const auto& [name, index] : options.imports) {
@@ -317,16 +372,18 @@ Result<LoadedImage> ReadImage(const BootModule& input) {
 Status MapImage(GuestMemory& memory, const LoadedImage& image) {
     const auto& module = image.module;
     const auto bytes = std::span<const std::byte>(module.image);
-    const auto map_segment = [&](lift::Range range, std::uint64_t mapped_end, GuestAccess access) -> Status {
+    const auto map_segment = [&](lift::Range range, std::uint64_t mapped_end, GuestAccess access,
+                                 GuestMemoryType type) -> Status {
         if (range.begin == mapped_end) {
             return {};
         }
         return memory.Map(image.base + range.begin, mapped_end - range.begin, access,
-                          bytes.subspan(range.begin, range.Size()));
+                          bytes.subspan(range.begin, range.Size()), type);
     };
-    BIWA_RETURN_IF_ERROR(map_segment(module.text, module.text.end, GuestAccess::kRead | GuestAccess::kExecute));
-    BIWA_RETURN_IF_ERROR(map_segment(module.rodata, module.rodata.end, GuestAccess::kRead));
-    return map_segment(module.data, module.zero_fill.end, kReadWrite);
+    BIWA_RETURN_IF_ERROR(map_segment(module.text, module.text.end, GuestAccess::kRead | GuestAccess::kExecute,
+                                     GuestMemoryType::kCode));
+    BIWA_RETURN_IF_ERROR(map_segment(module.rodata, module.rodata.end, GuestAccess::kRead, GuestMemoryType::kCode));
+    return map_segment(module.data, module.zero_fill.end, kReadWrite, GuestMemoryType::kCodeData);
 }
 
 Status AppendInitializers(LoadedProcess& process, const LoadedImage& image) {
@@ -419,12 +476,19 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     if (options.identity.thread_handle >= kCurrentThreadHandle) {
         return Fail(Errc::kInvalidArgument, "a bootstrap thread handle cannot use the pseudo-handle range");
     }
+    if (options.heap_base == 0 || options.heap_base % kHeapGranularity != 0 ||
+        options.heap_capacity == 0 || options.heap_capacity % kHeapGranularity != 0 ||
+        options.heap_capacity > kMaxHeapSize) {
+        return Fail(Errc::kInvalidArgument, "guest heap configuration uses an invalid size or alignment");
+    }
     auto process = LoadImages(path, program, options);
     if (!process) {
         return std::unexpected(std::move(process).error());
     }
-    BIWA_RETURN_IF_ERROR(process->memory.Map(kStackBase, kStackSize, kReadWrite));
-    BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, kThreadLocalPageSize, kReadWrite));
+    BIWA_RETURN_IF_ERROR(process->memory.Map(kStackBase, kStackSize, kReadWrite, {}, GuestMemoryType::kStack));
+    BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, kThreadLocalPageSize, kReadWrite, {},
+                                             GuestMemoryType::kThreadLocal));
+    BIWA_RETURN_IF_ERROR(process->memory.ReserveHeap(options.heap_base, options.heap_capacity));
     BootReport report;
     report.cpu.sp = kStackBase + kStackSize;
     report.cpu.x[1] = options.identity.thread_handle;

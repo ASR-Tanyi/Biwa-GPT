@@ -47,6 +47,9 @@ struct BootOptions {
     std::span<const BootModule> companions{};
     bool run_main_initializers = true;
     BootIdentity identity{};
+    // Guest address and byte capacity for SetHeapSize. Both are 2 MiB aligned.
+    std::uint64_t heap_base = UINT64_C(0x4000000000);
+    std::uint64_t heap_capacity = 256 * UINT64_C(1024) * 1024;
 };
 
 struct BootReport {

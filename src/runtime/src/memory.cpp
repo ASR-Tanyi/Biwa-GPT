@@ -6,26 +6,88 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace biwa::runtime {
 
+bool GuestMemory::OverlapsMappings(std::uint64_t begin, std::uint64_t end) const {
+    const auto next = regions_.lower_bound(begin);
+    return (next != regions_.end() && end > next->first) ||
+           (next != regions_.begin() && std::prev(next)->second.end > begin);
+}
+
 Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess access,
-                        std::span<const std::byte> initial) {
+                        std::span<const std::byte> initial, GuestMemoryType type) {
     if (size == 0 || size > UINT64_MAX - address || size > std::numeric_limits<std::size_t>::max() ||
         initial.size() > size) {
         return Failf(Errc::kInvalidArgument, "invalid mapping of {:#x} bytes at {:#x}", size, address);
     }
     const auto end = address + size;
-    const auto next = regions_.lower_bound(address);
-    if ((next != regions_.end() && end > next->first) ||
-        (next != regions_.begin() && std::prev(next)->second.end > address)) {
+    if (OverlapsMappings(address, end) || (heap_ && address < heap_->end && heap_->address < end)) {
         return Failf(Errc::kInvalidArgument, "overlapping mapping at {:#x}", address);
     }
-    Region region{.end = end, .access = access, .bytes = std::vector<std::byte>(static_cast<std::size_t>(size))};
+    Region region{.end = end, .access = access, .type = type,
+                  .bytes = std::vector<std::byte>(static_cast<std::size_t>(size))};
     std::ranges::copy(initial, region.bytes.begin());
-    regions_.emplace_hint(next, address, std::move(region));
+    regions_.emplace(address, std::move(region));
     return {};
+}
+
+Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
+    if (heap_ || capacity == 0 || capacity > UINT64_MAX - address ||
+        capacity > std::vector<std::byte>{}.max_size() || OverlapsMappings(address, address + capacity)) {
+        return Failf(Errc::kInvalidArgument, "cannot reserve a {:#x}-byte heap at {:#x}", capacity, address);
+    }
+    heap_.emplace(address, address + capacity);
+    return {};
+}
+
+std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
+    if (!heap_ || size > heap_->end - heap_->address) {
+        return std::nullopt;
+    }
+    const auto base = heap_->address;
+    const auto region = regions_.find(base);
+    const auto old_end = region == regions_.end() ? base : region->second.end;
+    const auto new_end = base + size;
+    if (old_end == new_end) {
+        return base;
+    }
+    try {
+        if (size == 0) {
+            regions_.erase(region);
+        } else if (region == regions_.end()) {
+            regions_.emplace(base, Region{.end = new_end, .access = GuestAccess::kRead | GuestAccess::kWrite,
+                                          .type = GuestMemoryType::kHeap,
+                                          .bytes = std::vector<std::byte>(static_cast<std::size_t>(size))});
+        } else {
+            region->second.bytes.resize(static_cast<std::size_t>(size));
+            region->second.end = new_end;
+        }
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
+    if (new_end < old_end) {
+        InvalidateReservation(new_end, old_end - new_end);
+    }
+    return base;
+}
+
+GuestMapping GuestMemory::Query(std::uint64_t address) const {
+    const auto next = regions_.upper_bound(address);
+    std::uint64_t start = 0;
+    if (next != regions_.begin()) {
+        const auto region = std::prev(next);
+        const auto& info = region->second;
+        if (address < info.end) {
+            return {region->first, info.end - region->first, info.access, info.type};
+        }
+        start = info.end;
+    }
+    // An unmapped tail extends to the end of the guest address space.
+    const auto end = next == regions_.end() ? std::uint64_t{0} : next->first;
+    return {start, end - start, GuestAccess::kNone, GuestMemoryType::kUnmapped};
 }
 
 GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, std::size_t size,
@@ -62,12 +124,16 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
     if (!data.empty()) {
         auto& bytes = regions_.find(region->first)->second.bytes;
         std::memcpy(bytes.data() + (address - region->first), data.data(), data.size());
-        if (reservation_ && address < reservation_->address + reservation_->size &&
-            reservation_->address < address + data.size()) {
-            reservation_.reset();
-        }
+        InvalidateReservation(address, data.size());
     }
     return true;
+}
+
+void GuestMemory::InvalidateReservation(std::uint64_t address, std::uint64_t size) {
+    if (reservation_ && address < reservation_->address + reservation_->size &&
+        reservation_->address < address + size) {
+        reservation_.reset();
+    }
 }
 
 bool GuestMemory::ReadExclusive(std::uint64_t address, std::span<std::byte> out) {

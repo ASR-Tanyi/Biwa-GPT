@@ -62,7 +62,7 @@ def pack_nso(text, rodata, data, rodata_base, data_base, bss_size, build_id=byte
 
 
 def build_boot_nso():
-    text = bytearray(0x13C)
+    text = bytearray(0x14C)
     instructions = {
         0x00: 0x14000031,  # b 0xc4
         0x40: 0x10007E02,  # adr x2, 0x1000
@@ -84,7 +84,7 @@ def build_boot_nso():
         0x80: 0xD63F0020,  # blr x1
         0x84: 0xD40000E1,  # svc #7
         0x88: 0xD65F03C0,  # ret
-        0x90: 0xD4000021,  # svc #1 (reported if a BSS or relocated load differs)
+        0x90: 0xD41FFFE1,  # svc #0xffff (fixture failure)
         0x94: 0xD65F03C0,  # ret
         0xA0: 0xF8657864,  # ldr x4, [x3, x5, lsl #3]
         0xA4: 0x9109C04B,  # add x11, x2, #0x270 (counter)
@@ -121,7 +121,11 @@ def build_boot_nso():
         0x12C: 0xD4000481,  # svc #0x24 (GetProcessId)
         0x130: 0x35FFFB00,  # cbnz w0, 0x90
         0x134: 0xAA0103F4,  # mov x20, x1
-        0x138: 0x17FFFFC2,  # b 0x40
+        0x138: 0xD2A00401,  # mov x1, #0x200000
+        0x13C: 0xD4000021,  # svc #1 (SetHeapSize)
+        0x140: 0x35FFFA80,  # cbnz w0, 0x90
+        0x144: 0xAA0103FB,  # mov x27, x1
+        0x148: 0x17FFFFBE,  # b 0x40
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
@@ -161,7 +165,7 @@ def build_boot_nso():
     return pack_nso(text, rodata, data, 0x800, 0x1000, 0x40)
 
 def build_peer_nso():
-    text = bytearray(0x108)
+    text = bytearray(0x12C)
     instructions = {
         0x00: 0x14000010,  # b 0x40
         0x40: 0x10007E0D,  # adr x13, 0x1000
@@ -199,16 +203,25 @@ def build_peer_nso():
         0xD8: 0xF100033F,  # cmp x25, #0
         0xDC: 0x1A811321,  # csel w1, w25, w1, ne (use thread handle if supplied)
         0xE0: 0xD40004A1,  # svc #0x25 (GetThreadId)
-        0xE4: 0x350000E0,  # cbnz w0, 0x100
+        0xE4: 0x35000200,  # cbnz w0, 0x124
         0xE8: 0xAA0103F5,  # mov x21, x1
         0xEC: 0xAA1003E1,  # mov x1, x16
         0xF0: 0xAA0F03E0,  # mov x0, x15
         0xF4: 0xD53BD076,  # mrs x22, tpidrro_el0
         0xF8: 0xF940C2D6,  # ldr x22, [x22, #0x180]
-        0xFC: 0xD65F03C0,  # ret
+        0xFC: 0xAA1B03E2,  # mov x2, x27
+        0x100: 0xD53BD07A,  # mrs x26, tpidrro_el0
+        0x104: 0xAA1A03E0,  # mov x0, x26
+        0x108: 0xD40000C1,  # svc #6 (QueryMemory)
+        0x10C: 0x350000C0,  # cbnz w0, 0x124
+        0x110: 0xF940075C,  # ldr x28, [x26, #8] (heap size)
+        0x114: 0xB940135D,  # ldr w29, [x26, #16] (memory type)
+        0x118: 0xAA0F03E0,  # mov x0, x15
+        0x11C: 0xAA1003E1,  # mov x1, x16
+        0x120: 0xD65F03C0,  # ret
 
-        0x100: 0xD4000021,  # svc #1 (fixture failure)
-        0x104: 0xD65F03C0,  # ret
+        0x124: 0xD41FFFE1,  # svc #0xffff (fixture failure)
+        0x128: 0xD65F03C0,  # ret
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
@@ -258,7 +271,7 @@ def build_frame_nso():
     vertex_bytes = len(positions) * stride
     bootstrap, fail = 0xF00, 0xEF0
 
-    code = {0: 0x14000010, bootstrap: 0xD65F03C0, fail: 0xD4000021, fail + 4: 0xD65F03C0}
+    code = {0: 0x14000010, bootstrap: 0xD65F03C0, fail: 0xD41FFFE1, fail + 4: 0xD65F03C0}
     rodata = bytearray()
     names = {}
     cursor = 0x40

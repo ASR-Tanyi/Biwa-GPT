@@ -24,10 +24,32 @@ constexpr GuestAccess operator|(GuestAccess left, GuestAccess right) {
     return static_cast<GuestAccess>(static_cast<unsigned>(left) | static_cast<unsigned>(right));
 }
 
+enum class GuestMemoryType : std::uint32_t {
+    kUnmapped = 0,
+    kNormal = 2,
+    kCode = 3,
+    kCodeData = 4,
+    kHeap = 5,
+    kStack = 0xb,
+    kThreadLocal = 0xc,
+    kReserved = 0x10,
+};
+
+struct GuestMapping {
+    std::uint64_t address;
+    std::uint64_t size;
+    GuestAccess access;
+    GuestMemoryType type;
+};
+
 // One guest thread. All accesses use a virtual guest address and stay within a mapping.
 class GuestMemory {
    public:
-    Status Map(std::uint64_t address, std::uint64_t size, GuestAccess access, std::span<const std::byte> initial = {});
+    Status Map(std::uint64_t address, std::uint64_t size, GuestAccess access, std::span<const std::byte> initial = {},
+               GuestMemoryType type = GuestMemoryType::kNormal);
+    Status ReserveHeap(std::uint64_t address, std::uint64_t capacity);
+    [[nodiscard]] std::optional<std::uint64_t> ResizeHeap(std::uint64_t size);
+    [[nodiscard]] GuestMapping Query(std::uint64_t address) const;
     [[nodiscard]] bool Read(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] bool Write(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out);
@@ -39,18 +61,27 @@ class GuestMemory {
     struct Region {
         std::uint64_t end;
         GuestAccess access;
+        GuestMemoryType type;
         std::vector<std::byte> bytes;
     };
     using Regions = std::map<std::uint64_t, Region>;
     [[nodiscard]] Regions::const_iterator Find(std::uint64_t address, std::size_t size, GuestAccess access) const;
+    [[nodiscard]] bool OverlapsMappings(std::uint64_t begin, std::uint64_t end) const;
+    void InvalidateReservation(std::uint64_t address, std::uint64_t size);
 
     struct Reservation {
         std::uint64_t address;
         std::size_t size;
     };
 
+    struct Heap {
+        std::uint64_t address;
+        std::uint64_t end;
+    };
+
     Regions regions_;
     std::optional<Reservation> reservation_;
+    std::optional<Heap> heap_;
 };
 
 }  // namespace biwa::runtime

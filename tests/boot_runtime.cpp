@@ -225,6 +225,7 @@ bool TestBoot(const std::filesystem::path& path) {
         normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 9 ||
         normal->cpu.x[10] != 1 || normal->cpu.x[12] != 0 || normal->cpu.x[8] != 0 || normal->cpu.x[17] != 32 ||
         normal->cpu.x[18] != 0x5a || normal->cpu.x[20] != 1 || normal->cpu.x[25] != 0 ||
+        normal->cpu.x[27] != biwa::runtime::BootOptions{}.heap_base ||
         normal->cpu.tpidrro_el0 != UINT64_C(0x7fff020200) ||
         normal->cpu.tpidr_el0 != normal->cpu.tpidrro_el0 + 0x180 ||
         normal->initializers_scheduled != 1 || normal->initializers_completed != 1 ||
@@ -371,6 +372,7 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         linked->cpu.x[18] != 0x5a || linked->cpu.x[20] != identity.process_id ||
         linked->cpu.x[21] != identity.thread_id || linked->cpu.x[22] != 0x5a ||
         linked->cpu.x[24] != 0xe401 || linked->cpu.x[25] != identity.thread_handle ||
+        linked->cpu.x[27] != options.heap_base || linked->cpu.x[28] != 0x200000 || linked->cpu.x[29] != 5 ||
         linked->initializers_completed != 4 || linked->interpreted_instructions != 9 || !linked->companion_coverage.empty()) {
         std::cerr << "Both compiled NSOs should resolve imports and dispatch at their own guest bases\n";
         return false;
@@ -394,7 +396,8 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         interpreted->svc != biwa::runtime::kSvcExitProcess || interpreted->cpu.x[9] != 1 ||
         interpreted->cpu.x[17] != 42 || interpreted->initializers_completed != 4 ||
         interpreted->cpu.x[21] != identity.thread_id || interpreted->cpu.x[22] != 0x5a || interpreted->cpu.x[24] != 0xe401 ||
-        interpreted->interpreted_instructions != 47 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->cpu.x[28] != 0x200000 || interpreted->cpu.x[29] != 5 ||
+        interpreted->interpreted_instructions != 56 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
         interpreted->companion_coverage !=
             decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0, 0xc0}}}) {
         std::cerr << "Fallback must execute the companion and record its offsets separately\n";
@@ -540,6 +543,104 @@ bool TestInvalidInitializers(const std::filesystem::path& main, const std::files
     return true;
 }
 
+constexpr std::uint64_t kTestHeap = 0x600000;
+constexpr std::uint64_t kHeapChunk = 0x200000;
+
+BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
+    struct QueryOutput {
+        std::uint64_t address;
+        std::uint64_t size;
+        std::array<std::uint32_t, 6> fields;  // Type, attributes, permissions, reference counts, padding.
+    } info{};
+    static_assert(sizeof(QueryOutput) == 0x28);
+    const auto output = cpu->tpidrro_el0;
+    const auto resize = [&](std::uint64_t size, std::uint64_t expected_result) {
+        cpu->x[1] = size;
+        return biwa_nso_svc(cpu, context, 1) == BIWA_NSO_OK && context->svc == 0 &&
+               cpu->x[0] == expected_result && cpu->x[1] == (expected_result == 0 ? kTestHeap : 0);
+    };
+    const auto query = [&](std::uint64_t address, std::uint64_t destination, std::uint64_t expected_result) {
+        cpu->x[0] = destination;
+        cpu->x[2] = address;
+        return biwa_nso_svc(cpu, context, 6) == BIWA_NSO_OK && context->svc == 0 &&
+               cpu->x[0] == expected_result && cpu->x[1] == 0;
+    };
+    const auto inspect = [&](std::uint64_t address) {
+        return query(address, output, 0) && context->read(context->state, output, &info, sizeof(info));
+    };
+
+    if (!resize(kHeapChunk - 1, 0xca01) || !resize(UINT64_C(0x100200000), 0xca01) ||
+        !inspect(kTestHeap) || info.fields[0] != 0 ||
+        !resize(kHeapChunk, 0) || !inspect(kTestHeap + 8) || info.address != kTestHeap || info.size != kHeapChunk ||
+        info.fields != std::array<std::uint32_t, 6>{5, 0, 3, 0, 0, 0}) {
+        std::cerr << "SetHeapSize and QueryMemory should use the Horizon size and output ABI\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+
+    constexpr std::uint64_t value = UINT64_C(0x123456789abcdef0);
+    constexpr auto upper = kTestHeap + kHeapChunk;
+    std::uint64_t observed = 0;
+    if (!context->write(context->state, kTestHeap, &value, sizeof(value)) ||
+        !resize(2 * kHeapChunk, 0) ||
+        !context->read(context->state, kTestHeap, &observed, sizeof(observed)) || observed != value ||
+        !context->write(context->state, upper, &value, sizeof(value)) ||
+        !context->read_exclusive(context->state, upper, &observed, sizeof(observed)) ||
+        !resize(3 * kHeapChunk, 0xd001) || !inspect(upper) || info.size != 2 * kHeapChunk ||
+        !resize(kHeapChunk, 0) || !inspect(upper) || info.address != upper || info.fields[0] != 0 ||
+        context->read(context->state, upper, &observed, sizeof(observed)) ||
+        !resize(2 * kHeapChunk, 0) ||
+        !context->read(context->state, upper, &observed, sizeof(observed)) || observed != 0) {
+        std::cerr << "Heap resizing should preserve retained bytes and zero regrown bytes\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    bool stored = true;
+    if (!context->write_exclusive(context->state, upper, &value, sizeof(value), &stored) || stored ||
+        !resize(0, 0) || !inspect(kTestHeap) || info.fields[0] != 0 ||
+        context->probe(context->state, kTestHeap, 1, false)) {
+        std::cerr << "Releasing heap memory must invalidate removed reservations and permissions\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+
+    const auto tail = output + 0xe00 - sizeof(value);
+    if (!inspect(output) || info.address != output - 0x200 || info.size != 4096 ||
+        info.fields != std::array<std::uint32_t, 6>{0xc, 0, 3, 0, 0, 0} ||
+        !inspect(cpu->sp - 1) || info.address != cpu->sp - 0x10000 || info.size != 0x10000 ||
+        info.fields != std::array<std::uint32_t, 6>{0xb, 0, 3, 0, 0, 0} ||
+        !inspect(context->base) || info.address != context->base ||
+        info.fields != std::array<std::uint32_t, 6>{3, 0, 5, 0, 0, 0} ||
+        !query(output, context->base, 0xe601) ||
+        !context->write(context->state, tail, &value, sizeof(value)) ||
+        !query(output, tail, 0xe601) ||
+        !context->read(context->state, tail, &observed, sizeof(observed)) || observed != value) {
+        std::cerr << "QueryMemory must report permissions and reject unwritable output atomically\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
+bool TestMemorySvcs(const std::filesystem::path& path) {
+    const BiwaNsoBlock blocks[] = {{0, ExerciseMemorySvcs}};
+    auto program = biwa_nso_program;
+    program.blocks = blocks;
+    program.block_count = 1;
+    const auto boot = biwa::runtime::BootNso(path, program, {
+        .base = kBase, .run_main_initializers = false, .heap_base = kTestHeap, .heap_capacity = 2 * kHeapChunk,
+    });
+    if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
+        std::cerr << "The memory SVC sequence must reach ExitProcess\n";
+        return false;
+    }
+
+    const auto overlapping = biwa::runtime::BootNso(path, program, {
+        .base = kTestHeap, .run_main_initializers = false, .heap_base = kTestHeap, .heap_capacity = kHeapChunk,
+    });
+    if (overlapping || !overlapping.error().message().contains("cannot reserve")) {
+        std::cerr << "The heap reservation must not overlap loaded NSO memory\n";
+        return false;
+    }
+    return true;
+}
+
 bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem::path& temporary) {
     auto image = biwa::ReadFileBytes(path);
     constexpr std::size_t kFileOffset = 0x100 + 0xa0;  // .text offset plus the missed entry
@@ -582,6 +683,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
+           TestMemorySvcs(argv[1]) &&
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
            TestLinkedModules(argv[1], argv[2], argv[3]) && TestInvalidInitializers(argv[1], argv[2], argv[3]) &&
            TestFailedFallback(argv[1], argv[3]) ? 0 : 1;

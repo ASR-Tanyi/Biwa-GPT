@@ -83,6 +83,11 @@ int main(int argc, char** argv) {
                     std::cerr << "Unexpected guest thread region or Horizon identity results\n";
                     return 1;
                 }
+                if (report->cpu.x[27] != options.heap_base ||
+                    (link_peer && (report->cpu.x[28] != 0x200000 || report->cpu.x[29] != 5))) {
+                    std::cerr << "Unexpected heap mapping reported by the guest\n";
+                    return 1;
+                }
                 std::cout << std::format("ExitProcess x0={} interpreted={}\n", report->cpu.x[0],
                                          report->interpreted_instructions);
                 return 0;
