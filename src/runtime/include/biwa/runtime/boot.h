@@ -15,6 +15,7 @@ namespace biwa::runtime {
 struct BootOptions {
     std::uint64_t base = UINT64_C(0x7100000000);
     std::uint64_t max_blocks = 100000;
+    void* port_data = nullptr;
 };
 
 struct BootReport {

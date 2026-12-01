@@ -27,3 +27,13 @@ FetchContent_Declare(nlohmann_json
     EXCLUDE_FROM_ALL SYSTEM)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann_json)
+
+# Vulkan declarations are pinned for both the native and cross compilers. The loader is
+# opened at runtime, so the host tools and headless programs can run without a GPU driver.
+FetchContent_Declare(vulkan_headers
+    URL https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/19725e4d48082fe78e26622b15d3080ccd54112b
+    URL_HASH SHA256=3ae8d4a2cc8f3a570f586f845184e0e681f9fa306eafeba6d23360f2ea97c39d
+    EXCLUDE_FROM_ALL SYSTEM)
+set(VULKAN_HEADERS_ENABLE_TESTS OFF)
+set(VULKAN_HEADERS_ENABLE_INSTALL OFF)
+FetchContent_MakeAvailable(vulkan_headers)

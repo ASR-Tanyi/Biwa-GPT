@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "title_id": "0000000000000000",
+  "revisions": [
+    {
+      "version": "frame-1",
+      "modules": {
+        "main": {
+          "build_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sha256": "d4f4f9c589d4cd73bb2bab63947b688885c8216676638a791dbe5dccc4d37546"
+        }
+      },
+      "takeovers": [
+        {
+          "module": "main",
+          "offset": "0x60",
+          "callback": "biwa_port_clear_frame",
+          "with_context": true
+        }
+      ]
+    }
+  ]
+}

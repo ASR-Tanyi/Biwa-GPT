@@ -181,7 +181,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     Execution execution{.memory = *memory, .coverage = {}};
     BiwaNsoContext context{
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
-        .fault_address = 0, .svc = 0,
+        .fault_address = 0, .svc = 0, .port_data = options.port_data,
     };
     report.result = biwa_nso_execute(&program, &report.cpu, &context, UINT64_MAX - 3, options.max_blocks);
     report.fault_address = context.fault_address;

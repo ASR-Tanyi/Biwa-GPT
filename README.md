@@ -6,10 +6,11 @@ The [architecture](docs/architecture.md) describes the pipeline, port contract, 
 
 ## Current milestone
 
-Biwa can boot a synthetic NSO at a nonzero guest address. It maps the module and stack with guest permissions, applies relative relocations, and executes compiled code with checked interpreter fallback. The build and loader verify the NSO against the build ID and SHA-256 in the [boot port profile](ports/synthetic/boot/port.json).
+Biwa can boot a synthetic NSO at a nonzero guest address and run a guest call that clears a frame through the shared Vulkan backend. The [frame port profile](ports/synthetic/frame/port.json) identifies the exact NSO revision and binds its graphics function to a host takeover. The earlier boot fixtures cover relocation, guest memory permissions, and interpreter fallback.
 
 | Executable | Configured behavior | Output |
 | --- | --- | --- |
+| `biwa-demo-frame` | Clear a frame through a guest function takeover | Win32 presentation or offscreen pixel `32,128,192,255` |
 | `biwa-demo-boot` | Boot the relocated NSO and report one missed guest function | `ExitProcess x0=42 interpreted=3` |
 | `biwa-demo-boot-covered` | Boot with the missed function lifted | `ExitProcess x0=42 interpreted=0` |
 | `biwa-demo-nso` | Execute direct and indirect guest calls with a JSON-selected hook | `x0=23` |
@@ -17,11 +18,11 @@ Biwa can boot a synthetic NSO at a nonzero guest address. It maps the module and
 | `biwa-demo-hook` | Change an input to the flat fixture's addition | `x0=122` |
 | `biwa-demo-takeover` | Replace the flat fixture's guest function | `x0=7` |
 
-The tests replay a boot coverage snapshot through the lifter, verify that the rebuilt fixture executes without fallback, and check that invalid memory accesses stop at the guest PC. Retail title bring-up still needs the full loader, Horizon services, and Windows backends.
+The tests replay a boot coverage snapshot through the lifter, verify that the rebuilt fixture executes without fallback, and check that invalid memory accesses stop at the guest PC. Retail title bring-up still needs a selected revision, the full loader, Horizon services, and the NVN guest ABI.
 
 ## Build and test
 
-Use CMake 3.28 or newer, Python 3, and Clang with a C++23 standard library. On first configure, CMake fetches pinned LZ4, Mbed TLS, and nlohmann/json releases. On Windows, put Ninja and the x64 UCRT [llvm-mingw toolchain](https://github.com/mstorsjo/llvm-mingw) on PATH.
+Use CMake 3.28 or newer, Python 3, and Clang with a C++23 standard library. On first configure, CMake fetches pinned LZ4, Mbed TLS, nlohmann/json, and Vulkan headers. On Windows, put Ninja and the x64 UCRT [llvm-mingw toolchain](https://github.com/mstorsjo/llvm-mingw) on PATH.
 
 ```powershell
 cmake -S . -B build/win -G Ninja -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++
@@ -48,6 +49,20 @@ To regenerate the NSO fixture's C after building on Linux:
 ```
 
 The lifter takes a profile, a revision name, and one prepared `main` NSO. It emits C for the discovered functions and a dispatch table. The original `biwa lift-words <input.hex> <output.c>` demonstration remains available.
+
+## Run the first-frame fixture
+
+The frame demo opens the Vulkan loader at runtime and requires a Vulkan 1.3 device. Windows opens a fixed-size Win32 window, clears its swapchain image, and keeps the frame visible until the window closes.
+
+```powershell
+.\build\win\biwa-demo-frame.exe .\build\win\frame-main.nso
+```
+
+The offscreen path runs on Windows and Linux with `--offscreen`. It clears an RGBA image, copies one pixel to a staging buffer, and prints the bytes after GPU completion. The `frame_readback` test checks the color from the guest. A Linux software ICD such as Mesa lavapipe can run this test without a GPU.
+
+```sh
+./build/linux/biwa-demo-frame build/linux/frame-main.nso --offscreen
+```
 
 ## Replay boot coverage
 

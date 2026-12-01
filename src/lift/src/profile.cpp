@@ -83,11 +83,11 @@ const Json& ReadArray(const Json& value, std::string_view field) {
     return value;
 }
 
-std::map<std::uint64_t, std::string> ReadBindings(const Json& revision, std::string_view field) {
-    std::map<std::uint64_t, std::string> bindings;
+std::map<std::uint64_t, PortBinding> ReadBindings(const Json& revision, std::string_view field) {
+    std::map<std::uint64_t, PortBinding> bindings;
     if (const auto list = revision.find(field); list != revision.end()) {
         for (const auto& binding : ReadArray(*list, field)) {
-            CheckFields(binding, {"module", "offset", "callback"}, field);
+            CheckFields(binding, {"module", "offset", "callback", "with_context"}, field);
             const auto offset = ReadOffset(binding);
             const auto name = ReadString(binding, "callback");
             constexpr std::string_view prefix = "biwa_port_";
@@ -96,7 +96,12 @@ std::map<std::uint64_t, std::string> ReadBindings(const Json& revision, std::str
                     std::string_view::npos) {
                 Invalid("'callback' must be a C identifier beginning with biwa_port_");
             }
-            if (!bindings.try_emplace(offset, name).second) {
+            const auto context = binding.find("with_context");
+            if (context != binding.end() && !context->is_boolean()) {
+                Invalid("'with_context' must be a boolean");
+            }
+            const bool with_context = context != binding.end() && context->get<bool>();
+            if (!bindings.try_emplace(offset, PortBinding{std::string(name), with_context}).second) {
                 Invalid(std::format("duplicate {} binding at main+{:#x}", field, offset));
             }
         }

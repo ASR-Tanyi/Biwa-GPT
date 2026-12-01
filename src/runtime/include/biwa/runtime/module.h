@@ -20,7 +20,8 @@ typedef enum BiwaNsoResult {
     BIWA_NSO_BLOCK_LIMIT,
     BIWA_NSO_MEMORY_FAULT,
     BIWA_NSO_UNSUPPORTED_INSTRUCTION,
-    BIWA_NSO_SUPERVISOR_CALL
+    BIWA_NSO_SUPERVISOR_CALL,
+    BIWA_NSO_HOST_CALLBACK_FAILED
 } BiwaNsoResult;
 
 typedef struct BiwaNsoContext BiwaNsoContext;
@@ -32,6 +33,7 @@ struct BiwaNsoContext {
     BiwaNsoResult (*fallback)(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry);
     uint64_t fault_address;
     uint16_t svc;
+    void* port_data; /* Trusted per-run state supplied by the launcher. */
 };
 
 typedef struct BiwaNsoBlock {

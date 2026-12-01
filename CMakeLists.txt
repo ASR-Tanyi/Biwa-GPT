@@ -53,6 +53,13 @@ add_library(biwa_lift STATIC
     src/lift/src/integer.cpp src/lift/src/profile.cpp)
 target_link_libraries(biwa_lift PUBLIC biwa_module biwa_a64 PRIVATE biwa_runtime)
 
+add_library(biwa_graphics STATIC src/graphics/src/vulkan_frame.cpp)
+target_include_directories(biwa_graphics PUBLIC src/graphics/include)
+target_link_libraries(biwa_graphics PUBLIC biwa_core PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(biwa_graphics PRIVATE user32)
+endif()
+
 add_executable(biwa src/tools/main.cpp)
 target_link_libraries(biwa PRIVATE biwa_lift)
 
@@ -132,6 +139,21 @@ endfunction()
 
 biwa_add_boot("")
 biwa_add_boot("-covered" "${biwa_boot_coverage}")
+
+set(biwa_frame_port_dir "${CMAKE_CURRENT_SOURCE_DIR}/ports/synthetic/frame")
+set(biwa_frame_profile "${biwa_frame_port_dir}/port.json")
+set(biwa_frame_fixture "${CMAKE_CURRENT_BINARY_DIR}/frame-main.nso")
+set(biwa_frame_source "${CMAKE_CURRENT_BINARY_DIR}/frame.c")
+add_custom_command(OUTPUT "${biwa_frame_fixture}"
+    COMMAND "${Python3_EXECUTABLE}" "${biwa_nso_port_dir}/make_nso.py" --frame "${biwa_frame_fixture}"
+    DEPENDS "${biwa_nso_port_dir}/make_nso.py"
+    VERBATIM)
+add_custom_command(OUTPUT "${biwa_frame_source}"
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_frame_profile}" frame-1 "${biwa_frame_fixture}" "${biwa_frame_source}"
+    DEPENDS "${biwa_frame_profile}" "${biwa_frame_fixture}" ${biwa_lifter_dependency}
+    VERBATIM)
+add_executable(biwa-demo-frame "${biwa_frame_source}" "${biwa_frame_port_dir}/launch.cpp")
+target_link_libraries(biwa-demo-frame PRIVATE biwa_boot biwa_graphics)
 
 include(CTest)
 if(BUILD_TESTING)

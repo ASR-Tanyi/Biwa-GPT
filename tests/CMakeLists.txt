@@ -54,3 +54,10 @@ add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
     "-DCOVERED_SOURCE=${PROJECT_BINARY_DIR}/boot-covered.c"
     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/boot_coverage"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/boot_coverage.cmake")
+
+add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
+    "-DFRAME=$<TARGET_FILE:biwa-demo-frame>"
+    "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+    "-DNSO=${biwa_frame_fixture}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/frame_readback.cmake")
+set_tests_properties(frame_readback PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")

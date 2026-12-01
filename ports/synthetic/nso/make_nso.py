@@ -7,26 +7,27 @@ import sys
 from pathlib import Path
 
 
-def build_nso():
+def build_nso(instructions=None):
     text = bytearray(0xA8)
-    instructions = {
-        0x00: 0x14000010,  # b 0x40
-        0x40: 0x910003D3,  # add x19, x30, #0
-        0x44: 0x9400000F,  # bl 0x80
-        0x48: 0xB4000081,  # cbz x1, 0x58
-        0x4C: 0x9100003E,  # add x30, x1, #0
-        0x50: 0xD63F03C0,  # blr x30
-        0x54: 0x14000002,  # b 0x5c
-        0x58: 0x91000400,  # add x0, x0, #1
-        0x5C: 0x9100027E,  # add x30, x19, #0
-        0x60: 0xD65F03C0,  # ret
-        0x80: 0xB1000800,  # adds x0, x0, #2
-        0x84: 0xD65F03C0,  # ret
-        0x90: 0xF1000C00,  # subs x0, x0, #3
-        0x94: 0xD65F03C0,  # ret
-        0xA0: 0xD2800C60,  # movz x0, #99
-        0xA4: 0xD65F03C0,  # ret
-    }
+    if instructions is None:
+        instructions = {
+            0x00: 0x14000010,  # b 0x40
+            0x40: 0x910003D3,  # add x19, x30, #0
+            0x44: 0x9400000F,  # bl 0x80
+            0x48: 0xB4000081,  # cbz x1, 0x58
+            0x4C: 0x9100003E,  # add x30, x1, #0
+            0x50: 0xD63F03C0,  # blr x30
+            0x54: 0x14000002,  # b 0x5c
+            0x58: 0x91000400,  # add x0, x0, #1
+            0x5C: 0x9100027E,  # add x30, x19, #0
+            0x60: 0xD65F03C0,  # ret
+            0x80: 0xB1000800,  # adds x0, x0, #2
+            0x84: 0xD65F03C0,  # ret
+            0x90: 0xF1000C00,  # subs x0, x0, #3
+            0x94: 0xD65F03C0,  # ret
+            0xA0: 0xD2800C60,  # movz x0, #99
+            0xA4: 0xD65F03C0,  # ret
+        }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
 
@@ -111,6 +112,19 @@ def build_boot_nso():
     return pack_nso(text, struct.pack("<QQ", 40, 0), data, 0x800, 0x1000, 0x10)
 
 
+def build_frame_nso():
+    return build_nso({
+        0x00: 0x14000010,  # b 0x40
+        0x40: 0x52900400,  # movz w0, #0x8020
+        0x44: 0x72BFF800,  # movk w0, #0xffc0, lsl #16
+        0x48: 0x94000006,  # bl 0x60
+        0x4C: 0xD40000E1,  # svc #7
+        0x50: 0xD65F03C0,  # ret
+        0x60: 0xD65F03C0,  # fixture graphics function replaced by its port
+    })
+
+
 if __name__ == "__main__":
-    image = build_boot_nso() if sys.argv[1:2] == ["--boot"] else build_nso()
-    Path(sys.argv[-1]).write_bytes(image)
+    builders = {"--boot": build_boot_nso, "--frame": build_frame_nso}
+    builder = builders[sys.argv[1]] if len(sys.argv) == 3 else build_nso
+    Path(sys.argv[-1]).write_bytes(builder())
