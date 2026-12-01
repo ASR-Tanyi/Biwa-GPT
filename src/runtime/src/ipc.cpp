@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -18,6 +19,11 @@ namespace biwa::runtime {
 enum class IpcProtocol { kCmif, kTipc };
 enum class IpcRequestType { kClose, kRequest, kControl, kCloseObject };
 
+struct ReceiveBuffer {
+    std::uint64_t address;
+    std::uint64_t size;
+};
+
 struct IpcRequest {
     IpcProtocol protocol;
     IpcRequestType type;
@@ -25,6 +31,7 @@ struct IpcRequest {
     bool sends_pid = false;
     std::span<const std::uint32_t> payload{};
     std::optional<std::uint32_t> domain_object{};
+    std::optional<ReceiveBuffer> receive_buffer{};
 };
 
 struct IpcReply {
@@ -34,12 +41,14 @@ struct IpcReply {
     std::size_t payload_words = 0;
     std::optional<bool> registration{};
     std::optional<std::uint32_t> domain_root{};
+    std::span<const std::byte> output{};
 };
 
 namespace {
 
 constexpr auto kInvalidArgument = KernelResult(14);
 constexpr auto kOutOfHandles = KernelResult(105);
+constexpr auto kInvalidCurrentMemory = KernelResult(106);
 constexpr auto kOutOfRange = KernelResult(119);
 constexpr auto kPortNotFound = KernelResult(121);
 constexpr auto kSessionClosed = KernelResult(123);
@@ -54,6 +63,7 @@ constexpr auto kOutOfDomains = HorizonResult(11, 200);
 constexpr auto kTargetNotDomain = HorizonResult(11, 491);
 constexpr auto kDomainObjectNotFound = HorizonResult(11, 492);
 constexpr auto kTipcInvalidMethod = HorizonResult(35, 10);
+constexpr auto kInvalidLanguage = HorizonResult(105, 625);
 
 constexpr std::uint16_t kCmifClose = 2;
 constexpr std::uint16_t kCmifRequest = 4;
@@ -62,11 +72,13 @@ constexpr std::uint16_t kTipcClose = 0xf;
 constexpr std::uint16_t kTipcCommandBase = 0x10;
 constexpr std::uint32_t kHasSpecialHeader = 1u << 31;
 constexpr std::uint32_t kRawWordCountMask = 0x3ff;
+constexpr std::uint32_t kReceiveCountMask = 0xfu << 24;
 constexpr std::uint32_t kSendPid = 1;
 constexpr std::uint32_t kMoveOneHandle = 1u << 5;
 constexpr std::uint32_t kCmifInMagic = 0x49434653;   // SFCI
 constexpr std::uint32_t kCmifOutMagic = 0x4f434653;  // SFCO
 constexpr std::size_t kHipcHeaderWords = 2;
+constexpr std::size_t kMapAliasWords = 3;
 constexpr std::size_t kCmifHeaderWords = 4;
 constexpr std::size_t kCmifPaddingWords = 4;
 constexpr std::size_t kDomainHeaderWords = 4;
@@ -75,6 +87,16 @@ constexpr std::uint32_t kDomainCloseObject = 2;
 constexpr std::uint32_t kConvertCurrentObjectToDomain = 0;
 constexpr std::uint32_t kCopyFromCurrentDomain = 1;
 constexpr std::uint32_t kQueryPointerBufferSize = 3;
+constexpr std::uint32_t kGetLanguageCode = 0;
+constexpr std::uint32_t kMakeLanguageCode = 2;
+constexpr std::uint32_t kGetAvailableLanguageCodes2 = 5;
+constexpr std::uint32_t kGetAvailableLanguageCodeCount2 = 6;
+
+// LanguageCode entries are zero-padded eight-byte strings in Horizon Language order.
+constexpr char kLanguageCodes[][8] = {
+    "ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW",
+    "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR",
+};
 
 // The first 0x100 bytes of the TLR contain the HIPC command buffer.
 using CommandBuffer = std::array<std::uint32_t, 0x100 / sizeof(std::uint32_t)>;
@@ -82,15 +104,31 @@ using CommandBuffer = std::array<std::uint32_t, 0x100 / sizeof(std::uint32_t)>;
 std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer, bool is_domain) {
     const auto tag = static_cast<std::uint16_t>(buffer[0]);
     const auto flags = buffer[1];
-    if ((buffer[0] >> 16) != 0 || (flags & ~(kHasSpecialHeader | kRawWordCountMask)) != 0) {
-        return std::unexpected(kUnsupported);  // Buffer descriptors and receive lists.
+    const auto receive_count = (buffer[0] & kReceiveCountMask) >> 24;
+    if ((buffer[0] & ~(0xffffu | kReceiveCountMask)) != 0 ||
+        (flags & ~(kHasSpecialHeader | kRawWordCountMask)) != 0 ||
+        receive_count > 1 || (receive_count != 0 && tag != kCmifRequest)) {
+        return std::unexpected(kUnsupported);  // Only one map-alias receive descriptor on a CMIF request.
     }
     const bool sends_pid = (flags & kHasSpecialHeader) != 0;
     if (sends_pid && buffer[kHipcHeaderWords] != kSendPid) {
         return std::unexpected(kUnsupported);  // The only supported input descriptor is a PID.
     }
     const std::size_t raw_words = flags & kRawWordCountMask;
-    const std::size_t raw_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
+    std::size_t raw_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
+    std::optional<ReceiveBuffer> receive_buffer;
+    if (receive_count != 0) {
+        const auto upper = buffer[raw_start + 2];
+        if ((upper & 3) != 0) {
+            return std::unexpected(kUnsupported);  // Normal map-alias mode.
+        }
+        receive_buffer = ReceiveBuffer{
+            .address = buffer[raw_start + 1] | (std::uint64_t{upper >> 28} << 32) |
+                       (std::uint64_t{(upper >> 2) & 0x3fffff} << 36),
+            .size = buffer[raw_start] | (std::uint64_t{(upper >> 24) & 0xf} << 32),
+        };
+        raw_start += kMapAliasWords;
+    }
     if (raw_words > buffer.size() - raw_start) {
         return std::unexpected(kInvalidArgument);
     }
@@ -138,7 +176,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         if (data_size != cmif.size_bytes()) {
             return std::unexpected(kInvalidArgument);
         }
-        if (operation == kDomainCloseObject && !sends_pid && cmif.empty()) {
+        if (operation == kDomainCloseObject && !sends_pid && !receive_buffer && cmif.empty()) {
             return IpcRequest{.protocol = IpcProtocol::kCmif, .type = IpcRequestType::kCloseObject,
                               .domain_object = domain_object};
         }
@@ -153,6 +191,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         .protocol = IpcProtocol::kCmif, .type = tag == kCmifControl ? IpcRequestType::kControl : IpcRequestType::kRequest,
         .command = cmif[2], .sends_pid = sends_pid,
         .payload = cmif.subspan(kCmifHeaderWords), .domain_object = domain_object,
+        .receive_buffer = receive_buffer,
     };
 }
 
@@ -182,6 +221,12 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
     const std::size_t end = payload_start + reply.payload_words;
     buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
     std::ranges::copy(std::span(reply.payload).first(reply.payload_words), buffer.begin() + payload_start);
+    // Both mappings have been checked, and neither changes during a synchronous call.
+    if (!reply.output.empty() &&
+        (!request.receive_buffer || reply.output.size() > request.receive_buffer->size ||
+         !memory.Write(request.receive_buffer->address, reply.output))) {
+        return false;
+    }
     return memory.Write(address, std::as_bytes(std::span(buffer).first(end)));
 }
 
@@ -269,6 +314,46 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(const Session& sessi
     }
 }
 
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchSettings(const IpcRequest& request) const {
+    const auto codes = std::span(kLanguageCodes);
+    const auto valid_input = [&](std::size_t words) { return !request.sends_pid && request.payload.size() == words; };
+    switch (request.command) {
+        case kGetLanguageCode:
+            if (!valid_input(0)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{.payload = language_code_, .payload_words = language_code_.size()};
+        case kMakeLanguageCode: {
+            if (!valid_input(1)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto index = request.payload[0];
+            if (index >= codes.size()) {
+                return IpcReply{.result = kInvalidLanguage};
+            }
+            return IpcReply{.payload = std::bit_cast<decltype(language_code_)>(codes[index]), .payload_words = 2};
+        }
+        case kGetAvailableLanguageCodes2: {
+            if (!valid_input(0) || !request.receive_buffer) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(request.receive_buffer->size / sizeof(kLanguageCodes[0]), codes.size()));
+            return IpcReply{
+                .payload = {static_cast<std::uint32_t>(count)}, .payload_words = 1,
+                .output = std::as_bytes(codes.first(count)),
+            };
+        }
+        case kGetAvailableLanguageCodeCount2:
+            if (!valid_input(0)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{.payload = {static_cast<std::uint32_t>(codes.size())}, .payload_words = 1};
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request) {
     if (request.type == IpcRequestType::kControl) {
         return DispatchControl(session, request);
@@ -282,13 +367,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         }
     }
     if (session.service == Service::kSettings) {
-        if (request.command != 0) {  // GetLanguageCode
-            return IpcReply{.result = kUnknownCommand};
-        }
-        if (request.sends_pid || !request.payload.empty()) {
-            return std::unexpected(kInvalidArgument);
-        }
-        return IpcReply{.payload = language_code_, .payload_words = language_code_.size()};
+        return DispatchSettings(request);
     }
     switch (request.command) {
         case 0:  // RegisterClient
@@ -344,6 +423,17 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
     }
     if (request->protocol == IpcProtocol::kTipc && session->service != Service::kManager) {
         return kUnsupported;
+    }
+    if (const auto& output = request->receive_buffer) {
+        if (session->service != Service::kSettings || request->command != kGetAvailableLanguageCodes2) {
+            return kUnsupported;
+        }
+        if (output->size != 0 &&
+            (output->size > std::numeric_limits<std::size_t>::max() ||
+             !memory.CanAccess(output->address, static_cast<std::size_t>(output->size), GuestAccess::kWrite) ||
+             (output->address < address + sizeof(buffer) && address < output->address + output->size))) {
+            return kInvalidCurrentMemory;
+        }
     }
     if (request->type == IpcRequestType::kClose) {
         session->closed = true;

@@ -193,7 +193,7 @@ def add_peer_ipc(instructions, rodata_base):
         emit(0xD4000001 | (number << 5))
         check_result()
 
-    def send(handle, packet, result_offset=None, *, domain=False):
+    def send(handle, packet, result_offset=None, *, domain=False, receive=False):
         adr(11, rodata_base + len(rodata))
         raw = struct.pack(f"<{len(packet)}I", *packet)
         raw = raw.ljust((len(raw) + 15) & ~15, b"\0")
@@ -202,8 +202,16 @@ def add_peer_ipc(instructions, rodata_base):
             scaled = (offset // 8) << 15
             emit(0xA9401965 | scaled)  # ldp x5, x6, [x11, #offset]
             emit(0xA9001B45 | scaled)  # stp x5, x6, [x26, #offset]
+        if receive:
+            emit(0xB9000F44)  # str w4, [x26, #0xc] (receive address low)
+            emit(0xD360FC85)  # lsr x5, x4, #32
+            emit(0x53040CA6)  # lsl w6, w5, #28 (address bits 32–35)
+            emit(0x53047CA5)  # lsr w5, w5, #4 (address bits 36+)
+            emit(0x2A0508C6)  # orr w6, w6, w5, lsl #2
+            emit(0xB9001346)  # str w6, [x26, #0x10]
         if domain:
-            emit(0xB9001743)  # str w3, [x26, #0x14] (domain object ID)
+            # The extra descriptor moves the aligned domain header to 0x20.
+            emit(0xB9002743 if receive else 0xB9001743)  # str w3, [x26, #0x24 or #0x14]
         emit(0x2A0003E0 | (handle << 16))  # mov w0, whandle
         svc(0x21)
         if result_offset is not None:
@@ -228,6 +236,15 @@ def add_peer_ipc(instructions, rodata_base):
     emit(0xB9402343)  # ldr w3, [x26, #0x20] (root object ID)
     send(7, (4, 12, 0, 0, 0x00100001, 0, 0, 0, sfci, 0, 0, 0, 0, 0), 0x28, domain=True)  # GetLanguageCode
     emit(0xF9401B53)  # ldr x19, [x26, #0x30] (LanguageCode)
+    emit(0xD10043FF)  # sub sp, sp, #16 (two output LanguageCodes)
+    emit(0x910003E4)  # mov x4, sp
+    language_list = (0x01000004, 12, 16, 0, 0, 0, 0, 0, 0x00100001, 0, 0, 0, sfci, 0, 5, 0, 0)
+    send(7, language_list, 0x28, domain=True, receive=True)  # GetAvailableLanguageCodes2
+    emit(0xB9403340)  # ldr w0, [x26, #0x30] (written entry count)
+    emit(0x51000800)  # sub w0, w0, #2
+    check_result()
+    emit(0xF9400484)  # ldr x4, [x4, #8] (en-US)
+    emit(0x910043FF)  # add sp, sp, #16
     send(7, (4, 8, 0, 0, 2, 0, 0, 0, 0, 0), domain=True)  # Close domain object
     close(7)
     emit(0xAA0F03E0)  # mov x0, x15

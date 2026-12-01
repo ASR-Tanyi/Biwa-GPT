@@ -88,8 +88,9 @@ int main(int argc, char** argv) {
                     std::cerr << "Unexpected heap mapping reported by the guest\n";
                     return 1;
                 }
-                if (link_peer && report->cpu.x[19] != UINT64_C(0x53552d6e65)) {  // en-US
-                    std::cerr << "The guest did not read the default language from set\n";
+                constexpr auto english_us = UINT64_C(0x53552d6e65);
+                if (link_peer && (report->cpu.x[19] != english_us || report->cpu.x[4] != english_us)) {
+                    std::cerr << "The guest did not read the default language and language list from set\n";
                     return 1;
                 }
                 std::cout << std::format("ExitProcess x0={} interpreted={}\n", report->cpu.x[0],

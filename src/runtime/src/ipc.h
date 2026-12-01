@@ -44,6 +44,7 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(const Session& session, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchControl(
         const Session& session, const IpcRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSettings(const IpcRequest& request) const;
 
     std::array<Session, 64> sessions_{};
     std::array<std::uint32_t, 2> language_code_{};

@@ -24,6 +24,9 @@ constexpr std::array<std::uint32_t, 15> kRegister{4, 0x8000000a, 1, 0xdeadbeef, 
 constexpr std::array<std::uint32_t, 12> kGetSet{4, 10, 0, 0, kSfci, 0, 1, 0, 0x00746573, 0, 0, 0};
 constexpr std::array<std::uint32_t, 10> kQueryBuffer{5, 8, 0, 0, kSfci, 0, 3, 0, 0, 0};
 constexpr std::array<std::uint32_t, 10> kGetLanguage{4, 8, 0, 0, kSfci, 0, 0, 0, 0, 0};
+constexpr std::array<std::uint32_t, 10> kGetLanguageCount{4, 8, 0, 0, kSfci, 0, 6, 0, 0, 0};
+constexpr std::array<std::uint32_t, 11> kMakeLanguage{4, 9, 0, 0, kSfci, 0, 2, 0, 17, 0, 0};
+constexpr std::array<std::uint32_t, 13> kGetLanguages{0x01000004, 8, 0, 0, 0, 0, 0, 0, kSfci, 0, 5, 0, 0};
 constexpr std::array<std::uint32_t, 2> kCmifClose{2, 0};
 constexpr std::array<std::uint32_t, 5> kTipcRegister{0x10, 0x80000000, 1, 0xfeedface, 0};
 constexpr std::array<std::uint32_t, 4> kTipcGetSet{0x11, 2, 0x00746573, 0};
@@ -32,6 +35,9 @@ constexpr std::array<std::uint32_t, 2> kTipcClose{0xf, 0};
 constexpr std::array<std::uint32_t, 10> kConvertToDomain{5, 8, 0, 0, kSfci, 0, 0, 0, 0, 0};
 constexpr std::array<std::uint32_t, 11> kCopyFromDomain{5, 9, 0, 0, kSfci, 0, 1, 0, 1, 0, 0};
 constexpr std::array<std::uint32_t, 14> kDomainGetLanguage{4, 12, 0, 0, 0x00100001, 0, 0, 0, kSfci, 0, 0, 0, 0, 0};
+constexpr std::array<std::uint32_t, 17> kDomainGetLanguages{
+    0x01000004, 12, 0, 0, 0, 0, 0, 0, 0x00100001, 0, 0, 0, kSfci, 0, 5, 0, 0,
+};
 constexpr std::array<std::uint32_t, 10> kDomainCloseObject{4, 8, 0, 0, 2, 0, 0, 0, 0, 0};
 
 BiwaNsoResult Failure(std::string_view message) {
@@ -171,6 +177,53 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("A moved settings session must survive the manager handle and return the configured language");
     }
 
+    const auto bind_receive = [](auto packet, std::uint64_t address, std::uint64_t size) {
+        packet[2] = static_cast<std::uint32_t>(size);
+        packet[3] = static_cast<std::uint32_t>(address);
+        packet[4] = static_cast<std::uint32_t>(((address >> 36) & 0x3fffff) << 2 |
+                                               ((size >> 32) & 0xf) << 24 | ((address >> 32) & 0xf) << 28);
+        return packet;
+    };
+    constexpr std::uint64_t english_us = UINT64_C(0x53552d6e65);
+    constexpr std::uint64_t portuguese_br = UINT64_C(0x52422d7470);
+    std::array<std::uint64_t, 20> languages;
+    languages.fill(UINT64_MAX);
+    const auto list_address = cpu->sp - sizeof(languages) - 16;
+    const auto read_languages = [&] {
+        return context->read(context->state, list_address, languages.data(), sizeof(languages));
+    };
+    auto invalid_language = kMakeLanguage;
+    invalid_language[8] = 18;
+    auto without_descriptor = kGetLanguage;
+    without_descriptor[6] = 5;
+    if (!context->write(context->state, list_address, languages.data(), sizeof(languages)) ||
+        !send(settings, kGetLanguages) || !response(0, 7) || reply[8] != 0 ||
+        !rejected(settings, without_descriptor, 0x1c01) ||
+        !send(settings, bind_receive(kGetLanguages, list_address, 19)) || !response(0, 7) || reply[8] != 2 ||
+        !read_languages() || languages[0] != 0x616a || languages[1] != english_us || languages[2] != UINT64_MAX ||
+        !send(settings, bind_receive(kGetLanguages, list_address, sizeof(languages))) ||
+        !response(0, 7) || reply[8] != 18 || !read_languages() ||
+        languages[17] != portuguese_br || languages[18] != UINT64_MAX || languages[19] != UINT64_MAX ||
+        !send(settings, kGetLanguageCount) || !response(0, 7) || reply[8] != 18 ||
+        !send(settings, kMakeLanguage) || !response(0, 8) || reply[8] != 0x422d7470 || reply[9] != 0x52 ||
+        !send(settings, invalid_language) || !response(0x4e269)) {
+        return Failure("Settings must write whole language codes and return a count bounded by the receive buffer");
+    }
+    const auto written_languages = languages;
+    auto unsupported_buffer = bind_receive(kGetLanguages, list_address, sizeof(languages));
+    unsupported_buffer[4] |= 1;  // Non-secure mode.
+    auto extra_buffer = unsupported_buffer;
+    extra_buffer[0] = 0x02000004;
+    if (!rejected(settings, unsupported_buffer, 0xfe01) || !rejected(settings, extra_buffer, 0xfe01) ||
+        !rejected(settings, bind_receive(kGetLanguages, context->base, 8), 0xd401) ||
+        !rejected(settings, bind_receive(kGetLanguages, cpu->sp - 144, 152), 0xd401) ||
+        !rejected(settings, bind_receive(kGetLanguages, buffer + 8, 16), 0xd401) ||
+        !rejected(settings, bind_receive(kGetLanguages, list_address, UINT64_C(0x100000010)), 0xd401) ||
+        !rejected(settings, bind_receive(kGetLanguages, list_address | (UINT64_C(1) << 40), 16), 0xd401) ||
+        !read_languages() || languages != written_languages) {
+        return Failure("Receive descriptors must validate the full address and size before writing guest memory");
+    }
+
     if (!send(settings, kCopyFromDomain) || !response(0x3d60b) ||
         !send(settings, kConvertToDomain) || !response(0, 7) || reply[8] == 0) {
         return Failure("CMIF conversion must return a nonzero root ID in a plain control reply");
@@ -195,6 +248,19 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !send(tipc_settings, domain_language) || !domain_response(0x20a0a) ||
         !send(settings, domain_language) || !domain_response(0, 12) || reply[12] != 0x442d6564 || reply[13] != 0x45) {
         return Failure("The CMIF domain envelope must bound the command and route only the selected root");
+    }
+    languages.fill(UINT64_MAX);
+    auto domain_list = bind_receive(kDomainGetLanguages, list_address, 16);
+    domain_list[9] = other_root;
+    if (!context->write(context->state, list_address, languages.data(), sizeof(languages)) ||
+        !send(settings, domain_list) || !domain_response(0x20a0a) ||
+        !read_languages() || languages[0] != UINT64_MAX) {
+        return Failure("A request for another domain's root must leave the receive buffer untouched");
+    }
+    domain_list[9] = root;
+    if (!send(settings, domain_list) || !domain_response(0, 11) || reply[12] != 2 ||
+        !read_languages() || languages[0] != 0x616a || languages[1] != english_us || languages[2] != UINT64_MAX) {
+        return Failure("Receive descriptors must align and route a CMIF domain command correctly");
     }
 
     auto copy_from_domain = kCopyFromDomain;
