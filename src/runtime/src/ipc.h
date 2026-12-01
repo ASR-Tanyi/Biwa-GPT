@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <optional>
 
 namespace biwa::runtime {
 
@@ -34,16 +35,21 @@ class Ipc {
         Service service = Service::kManager;
         bool registered = false;
         bool closed = false;
+        // An empty optional denotes a plain session. Zero denotes a closed root in a converted session.
+        std::optional<std::uint32_t> domain_root{};
     };
 
     [[nodiscard]] Session* Find(std::uint32_t handle);
     [[nodiscard]] Connection Open(Service service);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(const Session& session, const IpcRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchControl(
+        const Session& session, const IpcRequest& request);
 
     std::array<Session, 64> sessions_{};
     std::array<std::uint32_t, 2> language_code_{};
     std::uint32_t bootstrap_thread_handle_;
     std::uint32_t next_handle_ = 0x10000;
+    std::uint32_t next_domain_id_ = 1;
 };
 
 }  // namespace biwa::runtime

@@ -29,6 +29,10 @@ constexpr std::array<std::uint32_t, 5> kTipcRegister{0x10, 0x80000000, 1, 0xfeed
 constexpr std::array<std::uint32_t, 4> kTipcGetSet{0x11, 2, 0x00746573, 0};
 constexpr std::array<std::uint32_t, 5> kTipcDetach{0x14, 0x80000000, 1, 0, 0};
 constexpr std::array<std::uint32_t, 2> kTipcClose{0xf, 0};
+constexpr std::array<std::uint32_t, 10> kConvertToDomain{5, 8, 0, 0, kSfci, 0, 0, 0, 0, 0};
+constexpr std::array<std::uint32_t, 11> kCopyFromDomain{5, 9, 0, 0, kSfci, 0, 1, 0, 1, 0, 0};
+constexpr std::array<std::uint32_t, 14> kDomainGetLanguage{4, 12, 0, 0, 0x00100001, 0, 0, 0, kSfci, 0, 0, 0, 0, 0};
+constexpr std::array<std::uint32_t, 10> kDomainCloseObject{4, 8, 0, 0, 2, 0, 0, 0, 0, 0};
 
 BiwaNsoResult Failure(std::string_view message) {
     std::cerr << message << '\n';
@@ -68,6 +72,10 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
             return reply[0] == tag && reply[1] == 0x80000001 && reply[2] == 0x20 && reply[3] != 0 && reply[4] == result;
         }
         return reply[0] == tag && reply[1] == 1 && reply[2] == result;
+    };
+    const auto domain_response = [&](std::uint32_t result, std::uint32_t raw_words = 10) {
+        return reply[0] == 0 && reply[1] == raw_words && reply[4] == 0 && reply[5] == 0 && reply[6] == 0 &&
+               reply[7] == 0 && reply[8] == kSfco && reply[9] == 0 && reply[10] == result && reply[11] == 0;
     };
     const auto rejected = [&](std::uint32_t handle, std::span<const std::uint32_t> words, std::uint32_t status) {
         return send(handle, words, status) && std::equal(words.begin(), words.end(), reply.begin());
@@ -159,10 +167,59 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !send(UINT64_C(0xabcd00000000) | settings, kGetLanguage) || !response(0, 8) ||
         reply[8] != 0x442d6564 || reply[9] != 0x45 ||  // de-DE, zero-padded.
         !rejected(tipc_settings, kTipcClose, 0xfe01) ||
-        !send(tipc_settings, kGetLanguage) || !response(0, 8) ||
-        reply[8] != 0x442d6564 || reply[9] != 0x45 || !with_handle(kCloseHandle, tipc_settings, 0)) {
+        !send(tipc_settings, kGetLanguage) || !response(0, 8) || reply[8] != 0x442d6564 || reply[9] != 0x45) {
         return Failure("A moved settings session must survive the manager handle and return the configured language");
     }
+
+    if (!send(settings, kCopyFromDomain) || !response(0x3d60b) ||
+        !send(settings, kConvertToDomain) || !response(0, 7) || reply[8] == 0) {
+        return Failure("CMIF conversion must return a nonzero root ID in a plain control reply");
+    }
+    const auto root = reply[8];
+    if (!send(tipc_settings, kConvertToDomain) || !response(0, 7) || reply[8] == 0 || reply[8] == root) {
+        return Failure("Separate domain sessions must have distinct root object IDs");
+    }
+    const auto other_root = reply[8];
+    auto domain_language = kDomainGetLanguage;
+    domain_language[5] = root;
+    auto invalid_domain = domain_language;
+    invalid_domain[4] = 0x00140001;  // The declared CMIF data extends past the HIPC data.
+    auto objects = domain_language;
+    objects[4] |= 0x100;
+    auto close_object = kDomainCloseObject;
+    close_object[5] = other_root;
+    if (!rejected(settings, kGetLanguage, 0x1c01) || !rejected(settings, invalid_domain, 0x1c01) ||
+        !rejected(settings, objects, 0xfe01) ||
+        !send(settings, kConvertToDomain) || !response(0x60a) ||
+        !send(settings, close_object) || !domain_response(0x20a0a) ||
+        !send(tipc_settings, domain_language) || !domain_response(0x20a0a) ||
+        !send(settings, domain_language) || !domain_response(0, 12) || reply[12] != 0x442d6564 || reply[13] != 0x45) {
+        return Failure("The CMIF domain envelope must bound the command and route only the selected root");
+    }
+
+    auto copy_from_domain = kCopyFromDomain;
+    copy_from_domain[8] = root;
+    if (!send(settings, copy_from_domain) || !response(0, 0x80000004) || reply[2] != 0x20 || reply[3] == 0 ||
+        reply[3] == settings || reply[3] == tipc_settings) {
+        return Failure("CopyFromCurrentDomain must transfer a separate plain settings session");
+    }
+    const auto copy = reply[3];
+    close_object[5] = root;
+    if (!send(settings, close_object) || !domain_response(0) ||
+        !send(settings, domain_language) || !domain_response(0x20a0a) ||
+        !send(settings, copy_from_domain) || !response(0x3d80b) ||
+        !send(settings, kConvertToDomain) || !response(0x60a) ||
+        !send(settings, kQueryBuffer) || !response(0, 7) ||
+        !send(copy, kGetLanguage) || !response(0, 8) || reply[8] != 0x442d6564 || reply[9] != 0x45 ||
+        !with_handle(kCloseHandle, copy, 0)) {
+        return Failure("Closing the root must leave the session controls and a copied handle usable");
+    }
+    domain_language[5] = other_root;
+    if (!send(tipc_settings, domain_language) || !domain_response(0, 12) ||
+        reply[12] != 0x442d6564 || reply[13] != 0x45 || !with_handle(kCloseHandle, tipc_settings, 0)) {
+        return Failure("Closing one domain root must leave the other session's root usable");
+    }
+
     if (!rejected(settings, kCmifClose, 0xf601) || !rejected(settings, kGetLanguage, 0xf601) ||
         !with_handle(kCloseHandle, settings, 0) || !with_handle(kCloseHandle, settings, 0xe401) ||
         !rejected(settings, kGetLanguage, 0xe401) ||

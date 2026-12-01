@@ -16,7 +16,7 @@
 namespace biwa::runtime {
 
 enum class IpcProtocol { kCmif, kTipc };
-enum class IpcRequestType { kClose, kRequest, kControl };
+enum class IpcRequestType { kClose, kRequest, kControl, kCloseObject };
 
 struct IpcRequest {
     IpcProtocol protocol;
@@ -24,13 +24,16 @@ struct IpcRequest {
     std::uint32_t command = 0;
     bool sends_pid = false;
     std::span<const std::uint32_t> payload{};
+    std::optional<std::uint32_t> domain_object{};
 };
 
 struct IpcReply {
     std::uint32_t result = 0;
     std::uint32_t move_handle = 0;
-    std::span<const std::uint32_t> payload{};
+    std::array<std::uint32_t, 2> payload{};
+    std::size_t payload_words = 0;
     std::optional<bool> registration{};
+    std::optional<std::uint32_t> domain_root{};
 };
 
 namespace {
@@ -44,7 +47,12 @@ constexpr auto kUnsupported = KernelResult(127);
 constexpr auto kInvalidClient = HorizonResult(21, 2);
 constexpr auto kInvalidServiceName = HorizonResult(21, 6);
 constexpr auto kServiceNotRegistered = HorizonResult(21, 7);
+constexpr auto kPreconditionViolation = HorizonResult(10, 3);
 constexpr auto kUnknownCommand = HorizonResult(10, 221);
+constexpr auto kTargetNotFound = HorizonResult(10, 261);
+constexpr auto kOutOfDomains = HorizonResult(11, 200);
+constexpr auto kTargetNotDomain = HorizonResult(11, 491);
+constexpr auto kDomainObjectNotFound = HorizonResult(11, 492);
 constexpr auto kTipcInvalidMethod = HorizonResult(35, 10);
 
 constexpr std::uint16_t kCmifClose = 2;
@@ -61,12 +69,17 @@ constexpr std::uint32_t kCmifOutMagic = 0x4f434653;  // SFCO
 constexpr std::size_t kHipcHeaderWords = 2;
 constexpr std::size_t kCmifHeaderWords = 4;
 constexpr std::size_t kCmifPaddingWords = 4;
+constexpr std::size_t kDomainHeaderWords = 4;
+constexpr std::uint32_t kDomainSendMessage = 1;
+constexpr std::uint32_t kDomainCloseObject = 2;
+constexpr std::uint32_t kConvertCurrentObjectToDomain = 0;
+constexpr std::uint32_t kCopyFromCurrentDomain = 1;
 constexpr std::uint32_t kQueryPointerBufferSize = 3;
 
 // The first 0x100 bytes of the TLR contain the HIPC command buffer.
 using CommandBuffer = std::array<std::uint32_t, 0x100 / sizeof(std::uint32_t)>;
 
-std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer) {
+std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer, bool is_domain) {
     const auto tag = static_cast<std::uint16_t>(buffer[0]);
     const auto flags = buffer[1];
     if ((buffer[0] >> 16) != 0 || (flags & ~(kHasSpecialHeader | kRawWordCountMask)) != 0) {
@@ -104,14 +117,42 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
     // The special header and PID occupy three words. CMIF begins on the next
     // 16-byte boundary and divides its 16 bytes of padding around the message.
     const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
-    const std::size_t overhead = kCmifHeaderWords + kCmifPaddingWords;
-    if (raw_words < overhead || buffer[cmif_start] != kCmifInMagic || buffer[cmif_start + 1] != 0) {
+    if (raw_words < kCmifPaddingWords) {
+        return std::unexpected(kInvalidArgument);
+    }
+    auto cmif = std::span(buffer).subspan(cmif_start, raw_words - kCmifPaddingWords);
+    std::optional<std::uint32_t> domain_object;
+    if (is_domain && tag == kCmifRequest) {
+        if (cmif.size() < kDomainHeaderWords || cmif[1] == 0) {
+            return std::unexpected(kInvalidArgument);
+        }
+        const auto header = cmif[0];
+        domain_object = cmif[1];
+        cmif = cmif.subspan(kDomainHeaderWords);
+        const auto operation = header & 0xff;
+        const auto object_count = (header >> 8) & 0xff;
+        const auto data_size = header >> 16;
+        if (object_count != 0) {
+            return std::unexpected(kUnsupported);  // Input object arrays.
+        }
+        if (data_size != cmif.size_bytes()) {
+            return std::unexpected(kInvalidArgument);
+        }
+        if (operation == kDomainCloseObject && !sends_pid && cmif.empty()) {
+            return IpcRequest{.protocol = IpcProtocol::kCmif, .type = IpcRequestType::kCloseObject,
+                              .domain_object = domain_object};
+        }
+        if (operation != kDomainSendMessage) {
+            return std::unexpected(kInvalidArgument);
+        }
+    }
+    if (cmif.size() < kCmifHeaderWords || cmif[0] != kCmifInMagic || cmif[1] != 0) {
         return std::unexpected(kInvalidArgument);
     }
     return IpcRequest{
         .protocol = IpcProtocol::kCmif, .type = tag == kCmifControl ? IpcRequestType::kControl : IpcRequestType::kRequest,
-        .command = buffer[cmif_start + 2], .sends_pid = sends_pid,
-        .payload = std::span(buffer).subspan(cmif_start + kCmifHeaderWords, raw_words - overhead),
+        .command = cmif[2], .sends_pid = sends_pid,
+        .payload = cmif.subspan(kCmifHeaderWords), .domain_object = domain_object,
     };
 }
 
@@ -131,14 +172,16 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
         buffer[raw_start] = reply.result;
         payload_start = raw_start + 1;
     } else {
-        const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
+        // The zero-initialized domain header advertises zero output objects.
+        const std::size_t aligned_start = (raw_start + 3) & ~std::size_t{3};
+        const std::size_t cmif_start = aligned_start + (request.domain_object ? kDomainHeaderWords : 0);
         buffer[cmif_start] = kCmifOutMagic;
         buffer[cmif_start + 2] = reply.result;
         payload_start = cmif_start + kCmifHeaderWords;
     }
-    const std::size_t end = payload_start + reply.payload.size();
+    const std::size_t end = payload_start + reply.payload_words;
     buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
-    std::ranges::copy(reply.payload, buffer.begin() + payload_start);
+    std::ranges::copy(std::span(reply.payload).first(reply.payload_words), buffer.begin() + payload_start);
     return memory.Write(address, std::as_bytes(std::span(buffer).first(end)));
 }
 
@@ -186,16 +229,57 @@ bool Ipc::CloseHandle(std::uint32_t handle) {
     return false;
 }
 
-std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request) {
-    if (request.type == IpcRequestType::kControl) {
-        if (request.command != kQueryPointerBufferSize) {
-            return IpcReply{.result = kUnknownCommand};
-        }
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(const Session& session, const IpcRequest& request) {
+    if (request.command == kQueryPointerBufferSize) {
         if (request.sends_pid || !request.payload.empty()) {
             return std::unexpected(kInvalidArgument);
         }
-        static constexpr std::array<std::uint32_t, 1> kPointerBufferSize{0};
-        return IpcReply{.payload = kPointerBufferSize};
+        return IpcReply{.payload_words = 1};
+    }
+    if (session.service != Service::kSettings) {
+        return IpcReply{.result = kUnknownCommand};
+    }
+    switch (request.command) {
+        case kConvertCurrentObjectToDomain:
+            if (request.sends_pid || !request.payload.empty()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (session.domain_root) {
+                return IpcReply{.result = kPreconditionViolation};
+            }
+            if (next_domain_id_ == 0) {
+                return IpcReply{.result = kOutOfDomains};
+            }
+            return IpcReply{.payload = {next_domain_id_}, .payload_words = 1, .domain_root = next_domain_id_};
+        case kCopyFromCurrentDomain: {
+            if (request.sends_pid || request.payload.size() != 1) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (!session.domain_root) {
+                return IpcReply{.result = kTargetNotDomain};
+            }
+            if (request.payload[0] == 0 || request.payload[0] != *session.domain_root) {
+                return IpcReply{.result = kDomainObjectNotFound};
+            }
+            const auto copy = Open(session.service);
+            return IpcReply{.result = copy.result, .move_handle = copy.handle};
+        }
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request) {
+    if (request.type == IpcRequestType::kControl) {
+        return DispatchControl(session, request);
+    }
+    if (request.domain_object) {
+        if (request.domain_object != session.domain_root) {
+            return IpcReply{.result = kTargetNotFound};
+        }
+        if (request.type == IpcRequestType::kCloseObject) {
+            return IpcReply{.domain_root = 0};
+        }
     }
     if (session.service == Service::kSettings) {
         if (request.command != 0) {  // GetLanguageCode
@@ -204,7 +288,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         if (request.sends_pid || !request.payload.empty()) {
             return std::unexpected(kInvalidArgument);
         }
-        return IpcReply{.payload = language_code_};
+        return IpcReply{.payload = language_code_, .payload_words = language_code_.size()};
     }
     switch (request.command) {
         case 0:  // RegisterClient
@@ -254,7 +338,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         !memory.Read(address, std::as_writable_bytes(std::span(buffer)))) {
         return kResultInvalidPointer;
     }
-    const auto request = ParseRequest(buffer);
+    const auto request = ParseRequest(buffer, session->domain_root.has_value());
     if (!request) {
         return request.error();
     }
@@ -276,6 +360,12 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         return kResultInvalidPointer;
     }
     session->registered = reply->registration.value_or(session->registered);
+    if (reply->domain_root) {
+        if (!session->domain_root) {
+            ++next_domain_id_;
+        }
+        session->domain_root = reply->domain_root;
+    }
     return 0;
 }
 

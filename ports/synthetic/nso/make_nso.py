@@ -172,7 +172,7 @@ def build_boot_nso():
 
 
 def add_peer_ipc(instructions, rodata_base):
-    """Connect to sm:, look up set, and return its LanguageCode in X19."""
+    """Connect to sm:, convert set to a CMIF domain, and return LanguageCode in X19."""
     cursor, failure = 0x12C, 0x124
     rodata = bytearray(b"sm:\0".ljust(16, b"\0"))
 
@@ -193,7 +193,7 @@ def add_peer_ipc(instructions, rodata_base):
         emit(0xD4000001 | (number << 5))
         check_result()
 
-    def send(handle, packet, result_offset):
+    def send(handle, packet, result_offset=None, *, domain=False):
         adr(11, rodata_base + len(rodata))
         raw = struct.pack(f"<{len(packet)}I", *packet)
         raw = raw.ljust((len(raw) + 15) & ~15, b"\0")
@@ -202,10 +202,13 @@ def add_peer_ipc(instructions, rodata_base):
             scaled = (offset // 8) << 15
             emit(0xA9401965 | scaled)  # ldp x5, x6, [x11, #offset]
             emit(0xA9001B45 | scaled)  # stp x5, x6, [x26, #offset]
+        if domain:
+            emit(0xB9001743)  # str w3, [x26, #0x14] (domain object ID)
         emit(0x2A0003E0 | (handle << 16))  # mov w0, whandle
         svc(0x21)
-        emit(0xB9400340 | ((result_offset // 4) << 10))  # ldr w0, [x26, #result_offset]
-        check_result()
+        if result_offset is not None:
+            emit(0xB9400340 | ((result_offset // 4) << 10))  # ldr w0, [x26, #result_offset]
+            check_result()
 
     def close(handle):
         emit(0x2A0003E0 | (handle << 16))
@@ -221,8 +224,11 @@ def add_peer_ipc(instructions, rodata_base):
     emit(0xB9400F47)  # ldr w7, [x26, #0xc] (moved handle)
     send(19, (0x14, 0x80000000, 1, 0, 0), 0x8)  # TIPC DetachClient
     close(19)
-    send(7, (4, 8, 0, 0, sfci, 0, 0, 0, 0, 0), 0x18)  # CMIF GetLanguageCode
-    emit(0xF9401353)  # ldr x19, [x26, #0x20] (LanguageCode)
+    send(7, (5, 8, 0, 0, sfci, 0, 0, 0, 0, 0), 0x18)  # CMIF ConvertCurrentObjectToDomain
+    emit(0xB9402343)  # ldr w3, [x26, #0x20] (root object ID)
+    send(7, (4, 12, 0, 0, 0x00100001, 0, 0, 0, sfci, 0, 0, 0, 0, 0), 0x28, domain=True)  # GetLanguageCode
+    emit(0xF9401B53)  # ldr x19, [x26, #0x30] (LanguageCode)
+    send(7, (4, 8, 0, 0, 2, 0, 0, 0, 0, 0), domain=True)  # Close domain object
     close(7)
     emit(0xAA0F03E0)  # mov x0, x15
     emit(0xAA1003E1)  # mov x1, x16
