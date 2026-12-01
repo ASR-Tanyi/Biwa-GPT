@@ -60,20 +60,24 @@ std::array<std::uint8_t, Size> ReadHex(const Json& object, std::string_view fiel
     return value;
 }
 
-std::uint64_t ReadOffset(const Json& binding) {
-    if (ReadString(binding, "module") != "main") {
-        Invalid("this lifter accepts the 'main' module");
-    }
-    const auto text = ReadString(binding, "offset");
+std::uint64_t ReadAddress(const Json& object, std::string_view field) {
+    const auto text = ReadString(object, field);
     if (!text.starts_with("0x")) {
-        Invalid("'offset' must use 0x-prefixed hexadecimal");
+        Invalid(std::format("'{}' must use 0x-prefixed hexadecimal", field));
     }
     std::uint64_t address = 0;
     const auto [end, error] = std::from_chars(text.data() + 2, text.data() + text.size(), address, 16);
     if (error != std::errc{} || end != text.data() + text.size() || address % 4 != 0) {
-        Invalid("'offset' must be an aligned 64-bit hexadecimal address");
+        Invalid(std::format("'{}' must be an aligned 64-bit hexadecimal address", field));
     }
     return address;
+}
+
+std::uint64_t ReadOffset(const Json& binding) {
+    if (ReadString(binding, "module") != "main") {
+        Invalid("this lifter accepts the 'main' module");
+    }
+    return ReadAddress(binding, "offset");
 }
 
 const Json& ReadArray(const Json& value, std::string_view field) {
@@ -113,7 +117,7 @@ PortRevision ParseRevision(const Json& revision) {
     const auto& modules = Required(revision, "modules");
     CheckFields(modules, {"main"}, "modules");
     const auto& main = Required(modules, "main");
-    CheckFields(main, {"build_id", "sha256"}, "modules.main");
+    CheckFields(main, {"build_id", "sha256", "entry"}, "modules.main");
 
     PortRevision port{
         .build_id = ReadHex<32>(main, "build_id"),
@@ -121,6 +125,7 @@ PortRevision ParseRevision(const Json& revision) {
         .entries = {},
         .hooks = ReadBindings(revision, "hooks"),
         .takeovers = ReadBindings(revision, "takeovers"),
+        .entry = main.contains("entry") ? std::optional{ReadAddress(main, "entry")} : std::nullopt,
     };
     if (const auto list = revision.find("entries"); list != revision.end()) {
         std::set<std::uint64_t> seen;

@@ -170,8 +170,10 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                 "{}if (access_{:x} != BIWA_NSO_OK) return access_{:x};\n",
                 kIndent, GuestPc(pc), kIndent, pc, word, kIndent, pc, pc);
         } else if (word != 0xd503201f) {  // NOP
-            if (!op || (!a64::IsImmediateIntegerOp(*op) && *op != Op::ADR && *op != Op::ADRP)) {
-                throw std::runtime_error(std::format("unsupported instruction {:#010x} at main+{:#x}", word, pc));
+            if (!op || (!a64::IsSharedIntegerOp(*op) && *op != Op::ADR && *op != Op::ADRP)) {
+                const auto name = op ? a64::Info(*op).name : "unknown encoding";
+                throw std::runtime_error(
+                    std::format("unsupported instruction {:#010x} at main+{:#x} ({})", word, pc, name));
             }
             const auto code = EmitInteger(*op, word, pc, kIndent, "ctx->base");
             if (!code) {
@@ -191,10 +193,17 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
 }  // namespace
 
 std::string EmitModule(const Module& module, const Analysis& analysis, const PortRevision& port) {
-    const Plan plan = MakePlan(module, analysis);
-    if (!plan.owners.contains(module.text.begin)) {
-        throw std::runtime_error("no compiled entry for main");
+    const auto entry = port.entry.value_or(module.text.begin);
+    if (std::ranges::none_of(analysis.functions, [entry](const Function& function) {
+            return function.entry == entry && !function.blocks.empty();
+        })) {
+        auto message = std::format("no compiled entry at main+{:#x}", entry);
+        if (!port.entry) {
+            message += "; set modules.main.entry if startup is at a different offset";
+        }
+        throw std::runtime_error(message);
     }
+    const Plan plan = MakePlan(module, analysis);
 
     std::map<std::string, bool> callbacks;
     const auto register_callback = [&](const PortBinding& binding) {
@@ -252,7 +261,7 @@ std::string EmitModule(const Module& module, const Analysis& analysis, const Por
         "    .block_count = sizeof(blocks) / sizeof(blocks[0]),\n"
         "    .build_id = {{{}}},\n"
         "    .sha256 = {{{}}},\n"
-        "}};\n", Address(module.text.begin), Address(module.text.end), Bytes(port.build_id), Bytes(port.sha256));
+        "}};\n", Address(entry), Address(module.text.end), Bytes(port.build_id), Bytes(port.sha256));
     return source;
 }
 

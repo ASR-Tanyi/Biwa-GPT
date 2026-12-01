@@ -48,6 +48,7 @@ struct VulkanLibrary {
 #define BIWA_VK_INSTANCE(F)                \
     F(DestroyInstance)                    \
     F(EnumeratePhysicalDevices)            \
+    F(GetPhysicalDeviceFeatures2)          \
     F(GetPhysicalDeviceProperties)         \
     F(GetPhysicalDeviceMemoryProperties)   \
     F(GetPhysicalDeviceQueueFamilyProperties) \
@@ -85,7 +86,22 @@ struct VulkanLibrary {
     F(InvalidateMappedMemoryRanges) \
     F(CmdPipelineBarrier)        \
     F(CmdClearColorImage)        \
-    F(CmdCopyImageToBuffer)
+    F(CmdCopyImageToBuffer)       \
+    F(CreateImageView)            \
+    F(DestroyImageView)           \
+    F(CreateShaderModule)        \
+    F(DestroyShaderModule)       \
+    F(CreatePipelineLayout)      \
+    F(DestroyPipelineLayout)     \
+    F(CreateGraphicsPipelines)   \
+    F(DestroyPipeline)           \
+    F(CmdBeginRendering)         \
+    F(CmdEndRendering)           \
+    F(CmdBindPipeline)           \
+    F(CmdSetViewport)            \
+    F(CmdSetScissor)             \
+    F(CmdPushConstants)          \
+    F(CmdDraw)
 
 #ifdef _WIN32
 #define BIWA_VK_SURFACE(F)                \

@@ -117,9 +117,14 @@ def build_frame_nso():
     device_builder, queue_builder, pool_builder = 0x2100, 0x2140, 0x2180
     texture_builder, window_builder = 0x21C0, 0x2240
     targets, index, handles = 0x2280, 0x2288, 0x2290
-    first_color, second_color = 0x22A0, 0x22B0
+    first_color, second_color, buffer_builder = 0x22A0, 0x22B0, 0x2300
     device, queue, window, command, texture, pool = 0x3000, 0x6000, 0x8000, 0x8180, 0x8220, 0x8300
+    buffer = 0x8400
     pool_storage, pool_bytes = 0x9000, 0x4000
+    vertex_offset = 0x3000
+    positions = [(-0.75, -0.75), (0.75, -0.75), (0, 0.75)]
+    stride = struct.calcsize('<ff4B')
+    vertex_bytes = len(positions) * stride
     bootstrap, fail = 0xF00, 0xEF0
 
     code = {0: 0x14000010, bootstrap: 0xD65F03C0, fail: 0xD4000021, fail + 4: 0xD65F03C0}
@@ -211,6 +216,13 @@ def build_frame_nso():
     cbz(0, fail)
     emit(0xF900001F)  # str xzr, [x0]
 
+    configure("Buffer", buffer_builder)
+    call("nvnBufferBuilderSetStorage", ((0, buffer_builder), (1, pool)), ((2, vertex_offset), (3, vertex_bytes)))
+    initialize("Buffer", buffer, buffer_builder)
+    call("nvnBufferGetAddress", ((0, buffer),))
+    cbz(0, fail)
+    move(24, 0)
+
     configure("Texture", texture_builder, device_first=True)
     call("nvnTextureBuilderSetTarget", ((0, texture_builder),), ((1, 1),))
     call("nvnTextureBuilderSetFormat", ((0, texture_builder),), ((1, 0x25),))
@@ -246,12 +258,24 @@ def build_frame_nso():
         adr(0, command)
         immediate(1, 0)
         adr(2, color)
-        immediate(3, mask)
+        emit(0x321F03E3 if mask == 2 else 0x32000FE3)  # orr w3, wzr, #mask
         blr(17)
 
         # The snapshot must survive changing guest memory before the queue submits.
         adr(2, color + (4 if mask == 2 else 0))
         emit(0xB900005F)  # str wzr, [x2]
+
+        if mask == 2:
+            lookup("nvnCommandBufferBindVertexBuffer")
+            adr(0, command)
+            immediate(1, 0)
+            move(2, 24)
+            immediate(3, vertex_bytes)
+            blr(17)
+            call("nvnCommandBufferDrawArrays", ((0, command),), ((1, 4), (2, 0), (3, len(positions))))
+            for i in range(len(positions)):
+                adr(2, pool_storage + vertex_offset + i * stride)
+                emit(0xB900005F)  # str wzr, [x2] (collapse the triangle onto its vertical axis)
 
         lookup("nvnCommandBufferEndRecording")
         adr(0, command)
@@ -279,7 +303,7 @@ def build_frame_nso():
         emit(0xF9400021)  # ldr x1, [x1]
         blr(17)
     for prefix, obj in (("CommandBuffer", command), ("Window", window), ("Texture", texture),
-                        ("MemoryPool", pool), ("Queue", queue), ("Device", device)):
+                        ("Buffer", buffer), ("MemoryPool", pool), ("Queue", queue), ("Device", device)):
         call(f"nvn{prefix}Finalize", ((0, obj),))
 
     emit(0xD40000E1)  # svc #7
@@ -292,6 +316,9 @@ def build_frame_nso():
     struct.pack_into("<i", extra_data, index - extra_base, -1)
     struct.pack_into("<4f", extra_data, first_color - extra_base, 32 / 255, 0, 192 / 255, 1)
     struct.pack_into("<4f", extra_data, second_color - extra_base, 0, 128 / 255, 0, 0)
+    for i, (x, y) in enumerate(positions):
+        struct.pack_into("<ff4B", extra_data, pool_storage + vertex_offset - extra_base + i * stride,
+                         x, y, 224, 48, 16, 255)
     return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base)
 
 

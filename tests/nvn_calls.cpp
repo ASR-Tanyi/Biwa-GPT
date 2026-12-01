@@ -26,6 +26,7 @@ constexpr std::uint64_t kWindow = kMemory + 0x6000;
 constexpr std::uint64_t kCommand = kMemory + 0x6180;
 constexpr std::uint64_t kTexture = kMemory + 0x6220;
 constexpr std::uint64_t kPool = kMemory + 0x6300;
+constexpr std::uint64_t kBuffer = kMemory + 0x6400;
 constexpr std::uint64_t kPoolStorage = kMemory + 0x9000;
 constexpr std::uint64_t kPoolSize = 0x4000;
 
@@ -82,6 +83,7 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
     constexpr std::uint64_t texture_builder = kMemory + 0x200;
     constexpr std::uint64_t window_builder = kMemory + 0x280;
     constexpr std::uint64_t target_pointer = kMemory + 0x2c0;
+    constexpr std::uint64_t buffer_builder = kMemory + 0x300;
     constexpr std::uint64_t short_builder = kPoolStorage + kPoolSize - 56;
 
     if (call("nvnDeviceBuilderSetDefaults", {short_builder}) != BIWA_NSO_MEMORY_FAULT ||
@@ -133,6 +135,20 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         return false;
     }
 
+    constexpr auto triangle_bytes = sizeof(biwa::graphics::DrawTriangle);
+    constexpr std::uint64_t vertex_offset = 0x3000;
+    constexpr auto vertices = kPoolStorage + vertex_offset;
+    if (call("nvnBufferBuilderSetDefaults", {buffer_builder}) != BIWA_NSO_OK ||
+        call("nvnBufferBuilderSetDevice", {buffer_builder, kDevice}) != BIWA_NSO_OK ||
+        call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, kPoolSize, triangle_bytes}) != BIWA_NSO_OK ||
+        call("nvnBufferInitialize", {kBuffer, buffer_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, vertex_offset, triangle_bytes}) != BIWA_NSO_OK ||
+        call("nvnBufferInitialize", {kBuffer, buffer_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnBufferGetAddress", {kBuffer}) != BIWA_NSO_OK || cpu.x[0] != vertices) {
+        std::cerr << "The vertex buffer must fit its pool and resolve to a guest address\n";
+        return false;
+    }
+
     const std::uint64_t empty = 0;
     if (call("nvnWindowBuilderSetDefaults", {window_builder}) != BIWA_NSO_OK ||
         call("nvnWindowBuilderSetDevice", {window_builder, kDevice}) != BIWA_NSO_OK ||
@@ -146,6 +162,21 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         std::cerr << "Window builders should copy the selected texture and finalized storage should be reusable\n";
         return false;
     }
+
+    if (call("nvnCommandBufferBeginRecording", {kCommand}) != BIWA_NSO_OK ||
+        !Write(&memory, target_pointer, &kTexture, sizeof(kTexture)) ||
+        call("nvnCommandBufferSetRenderTargets", {kCommand, 1, target_pointer}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices + 4, triangle_bytes}) !=
+            BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, triangle_bytes}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferDrawArrays", {kCommand, 4, 1, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferEndRecording", {kCommand}) != BIWA_NSO_OK ||
+        call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_OK) {
+        std::cerr << "Drawing must stay within stream zero and recording must hold the bound buffer live\n";
+        return false;
+    }
     return true;
 }
 
@@ -157,7 +188,7 @@ int main() {
         !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead)) {
         return 1;
     }
-    NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen);
+    NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen, biwa::graphics::FramePipeline::kPositionColor);
     const auto slots = NvnFrame::Thunks();
     BiwaNsoContext context{
         .state = &memory, .read = Read, .write = Write, .port_data = &nvn, .thunk_base = kSlots,

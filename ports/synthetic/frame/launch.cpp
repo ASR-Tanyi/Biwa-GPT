@@ -13,6 +13,7 @@ extern "C" const BiwaNsoProgram biwa_nso_program;
 namespace {
 
 using biwa::graphics::FrameMode;
+using biwa::graphics::FramePipeline;
 using biwa::graphics::NvnFrame;
 
 #ifdef _WIN32
@@ -35,7 +36,7 @@ int main(int argc, char** argv) {
     try {
         const auto mode = argc == 3 ? FrameMode::kOffscreen : kDefaultMode;
         biwa::runtime::BootOptions options;
-        NvnFrame port(mode);
+        NvnFrame port(mode, FramePipeline::kPositionColor);
         options.port_data = &port;
         options.thunk_base = UINT64_C(0x7fff100000);
         options.thunks = NvnFrame::Thunks();
@@ -60,9 +61,10 @@ int main(int argc, char** argv) {
                                      static_cast<int>(report->result), report->svc, report->cpu.pc, port.frames());
             return 1;
         }
-        if (const auto& pixel = port.pixel()) {
-            std::cout << std::format("ExitProcess frames=1 rgba={},{},{},{}\n",
-                                     (*pixel)[0], (*pixel)[1], (*pixel)[2], (*pixel)[3]);
+        if (const auto& pixels = port.pixels()) {
+            const auto& [center, corner] = *pixels;
+            std::cout << std::format("ExitProcess frames=1 center={},{},{},{} corner={},{},{},{}\n",
+                                     center[0], center[1], center[2], center[3], corner[0], corner[1], corner[2], corner[3]);
         } else {
             std::cout << "ExitProcess frames=1 presented=1" << std::endl;
             port.WaitForClose();

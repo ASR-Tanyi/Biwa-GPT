@@ -41,7 +41,7 @@ struct OpInfo {
 const OpInfo& Info(Op op);
 
 // Integer instructions shared by the flat lifter and headless boot.
-bool IsImmediateIntegerOp(Op op);
+bool IsSharedIntegerOp(Op op);
 
 // The instruction form `word` encodes; nullopt if it is unallocated or not an instruction Biwa
 // handles (extensions after ARMv8.0). More specific patterns win over general ones.

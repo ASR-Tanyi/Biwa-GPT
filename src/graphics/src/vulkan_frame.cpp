@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "position_color_spirv.h"
 #include "vulkan_dispatch.h"
 
 namespace biwa::graphics {
@@ -40,6 +41,18 @@ Result<std::vector<T>> List(Enumerate enumerate, std::string_view operation) {
         }
     }
 }
+
+struct FrameAttachment {
+    VkImage image;
+    VkImageView view;
+    VkExtent2D extent;
+};
+
+struct TrianglePushConstants {
+    std::array<std::array<float, 4>, 3> positions;
+    std::array<std::array<float, 4>, 3> colors;
+};
+static_assert(sizeof(TrianglePushConstants) == 96);
 
 struct DeviceChoice {
     VkPhysicalDevice device = VK_NULL_HANDLE;
@@ -86,22 +99,29 @@ Result<HWND> OpenWindow(HINSTANCE module) {
 }  // namespace
 
 struct VulkanFrame::Impl {
-    explicit Impl(FrameMode target, FrameExtent size) : mode(target), offscreen_extent(size) {}
+    explicit Impl(FrameMode target, FrameExtent size, FramePipeline requested)
+        : mode(target), offscreen_extent(size), draw_enabled(requested == FramePipeline::kPositionColor) {}
     ~Impl();
 
     Status Initialize();
     Status ChooseDevice();
     Status CreateDevice();
     Status CreateOffscreen();
+    Result<VkImageView> View(VkImage target, VkFormat format);
+    Status CreateDrawPipeline(VkFormat format);
+    Result<VkShaderModule> Shader(std::span<const std::uint32_t> words);
+    void RecordDraw(const FrameAttachment& target, VkClearColorValue clear,
+                    std::span<const DrawTriangle> triangles) const;
+    VkImageUsageFlags ColorUsage() const;
     Result<std::uint32_t> MemoryType(std::uint32_t bits, VkMemoryPropertyFlags required,
                                       VkMemoryPropertyFlags preferred) const;
     void Transition(VkImage target, VkImageLayout before, VkImageLayout after,
                     VkPipelineStageFlags before_stage, VkPipelineStageFlags after_stage,
                     VkAccessFlags before_access, VkAccessFlags after_access) const;
-    Status Record(VkImage target, const Rgba8& color);
-    Result<std::optional<Rgba8>> RenderClear(const Rgba8& color);
+    Status Record(const FrameAttachment& target, const Rgba8& color, std::span<const DrawTriangle> triangles);
+    Result<std::optional<FramePixels>> Render(const Rgba8& color, std::span<const DrawTriangle> triangles);
     Status Submit();
-    Result<Rgba8> ReadPixel() const;
+    Result<FramePixels> ReadPixels() const;
 #ifdef _WIN32
     Status CreateSurface();
     Status CreateSwapchain();
@@ -111,6 +131,7 @@ struct VulkanFrame::Impl {
 
     const FrameMode mode;
     const FrameExtent offscreen_extent;
+    const bool draw_enabled;
     VulkanLibrary library;
     VulkanDispatch vk;
     VkInstance instance = VK_NULL_HANDLE;
@@ -122,22 +143,36 @@ struct VulkanFrame::Impl {
     VkFence fence = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory{};
     VkImage image = VK_NULL_HANDLE;
+    VkImageView image_view = VK_NULL_HANDLE;
     VkDeviceMemory image_memory = VK_NULL_HANDLE;
     VkBuffer readback = VK_NULL_HANDLE;
     VkDeviceMemory readback_memory = VK_NULL_HANDLE;
     bool coherent = false;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
 #ifdef _WIN32
     HWND window = nullptr;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     std::vector<VkImage> swapchain_images;
+    std::vector<VkImageView> swapchain_views;
+    VkExtent2D swapchain_extent{};
 #endif
 };
 
 VulkanFrame::Impl::~Impl() {
     if (device) {
         vk.DeviceWaitIdle(device);
+        if (pipeline) {
+            vk.DestroyPipeline(device, pipeline, nullptr);
+        }
+        if (pipeline_layout) {
+            vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
+        }
 #ifdef _WIN32
+        for (const auto view : swapchain_views) {
+            vk.DestroyImageView(device, view, nullptr);
+        }
         if (swapchain) {
             vk.DestroySwapchainKHR(device, swapchain, nullptr);
         }
@@ -153,6 +188,9 @@ VulkanFrame::Impl::~Impl() {
         }
         if (readback_memory) {
             vk.FreeMemory(device, readback_memory, nullptr);
+        }
+        if (image_view) {
+            vk.DestroyImageView(device, image_view, nullptr);
         }
         if (image) {
             vk.DestroyImage(device, image, nullptr);
@@ -247,6 +285,17 @@ Status VulkanFrame::Impl::ChooseDevice() {
              offscreen_extent.height > properties.limits.maxImageDimension2D)) {
             continue;
         }
+        if (draw_enabled) {
+            VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
+            dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+            VkPhysicalDeviceFeatures2 features{};
+            features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            features.pNext = &dynamic;
+            vk.GetPhysicalDeviceFeatures2(candidate, &features);
+            if (!dynamic.dynamicRendering) {
+                continue;
+            }
+        }
         const bool discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         if (choice.device && (choice.discrete || !discrete)) {
             continue;
@@ -268,7 +317,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             VkSurfaceCapabilitiesKHR capabilities{};
             BIWA_RETURN_IF_ERROR(VkCheck(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(candidate, surface, &capabilities),
                                          "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-            if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            if ((capabilities.supportedUsageFlags & ColorUsage()) != ColorUsage()) {
                 continue;
             }
         }
@@ -312,6 +361,12 @@ Status VulkanFrame::Impl::CreateDevice() {
     info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &family;
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
+    if (draw_enabled) {
+        dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        dynamic.dynamicRendering = VK_TRUE;
+        info.pNext = &dynamic;
+    }
 #ifdef _WIN32
     const char* extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     if (surface) {
@@ -368,7 +423,7 @@ Status VulkanFrame::Impl::CreateOffscreen() {
     target.arrayLayers = 1;
     target.samples = VK_SAMPLE_COUNT_1_BIT;
     target.tiling = VK_IMAGE_TILING_OPTIMAL;
-    target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    target.usage = ColorUsage() | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     target.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     target.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateImage(device, &target, nullptr, &image), "vkCreateImage"));
@@ -388,7 +443,7 @@ Status VulkanFrame::Impl::CreateOffscreen() {
 
     VkBufferCreateInfo buffer{};
     buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buffer.size = sizeof(Rgba8);
+    buffer.size = 2 * sizeof(Rgba8);
     buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateBuffer(device, &buffer, nullptr, &readback), "vkCreateBuffer"));
@@ -403,7 +458,158 @@ Status VulkanFrame::Impl::CreateOffscreen() {
     allocate.memoryTypeIndex = *host_type;
     BIWA_RETURN_IF_ERROR(
         VkCheck(vk.AllocateMemory(device, &allocate, nullptr, &readback_memory), "allocate readback memory"));
-    return VkCheck(vk.BindBufferMemory(device, readback, readback_memory, 0), "vkBindBufferMemory");
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.BindBufferMemory(device, readback, readback_memory, 0), "vkBindBufferMemory"));
+    if (draw_enabled) {
+        const auto view = View(image, target.format);
+        if (!view) {
+            return std::unexpected(view.error());
+        }
+        image_view = *view;
+        return CreateDrawPipeline(target.format);
+    }
+    return {};
+}
+
+VkImageUsageFlags VulkanFrame::Impl::ColorUsage() const {
+    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | (draw_enabled ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+}
+
+Result<VkImageView> VulkanFrame::Impl::View(VkImage target, VkFormat format) {
+    VkImageViewCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    info.image = target;
+    info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    info.format = format;
+    info.subresourceRange = kColorRange;
+    VkImageView view = VK_NULL_HANDLE;
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateImageView(device, &info, nullptr, &view), "vkCreateImageView"));
+    return view;
+}
+
+Result<VkShaderModule> VulkanFrame::Impl::Shader(std::span<const std::uint32_t> words) {
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = words.size_bytes();
+    info.pCode = words.data();
+    VkShaderModule shader = VK_NULL_HANDLE;
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateShaderModule(device, &info, nullptr, &shader), "vkCreateShaderModule"));
+    return shader;
+}
+
+Status VulkanFrame::Impl::CreateDrawPipeline(VkFormat format) {
+    constexpr VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(TrianglePushConstants)};
+    VkPipelineLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &push;
+    BIWA_RETURN_IF_ERROR(
+        VkCheck(vk.CreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout"));
+
+    const auto vert = Shader(kPositionColorVertex);
+    if (!vert) {
+        return std::unexpected(vert.error());
+    }
+    const auto frag = Shader(kPositionColorFragment);
+    if (!frag) {
+        vk.DestroyShaderModule(device, *vert, nullptr);
+        return std::unexpected(frag.error());
+    }
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = *vert;
+    stages[0].pName = "main";
+    stages[1] = stages[0];
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = *frag;
+
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo samples{};
+    samples.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+    constexpr VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = states;
+    VkPipelineRenderingCreateInfo rendering{};
+    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &format;
+
+    VkGraphicsPipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    info.pNext = &rendering;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertex_input;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &samples;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = pipeline_layout;
+    const auto result = vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    vk.DestroyShaderModule(device, *frag, nullptr);
+    vk.DestroyShaderModule(device, *vert, nullptr);
+    return VkCheck(result, "vkCreateGraphicsPipelines");
+}
+
+void VulkanFrame::Impl::RecordDraw(const FrameAttachment& target, VkClearColorValue clear,
+                                   std::span<const DrawTriangle> triangles) const {
+    VkRenderingAttachmentInfo attachment{};
+    attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    attachment.imageView = target.view;
+    attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.clearValue.color = clear;
+    VkRenderingInfo render{};
+    render.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    render.renderArea.extent = target.extent;
+    render.layerCount = 1;
+    render.colorAttachmentCount = 1;
+    render.pColorAttachments = &attachment;
+    vk.CmdBeginRendering(commands, &render);
+    vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+    const auto width = static_cast<float>(target.extent.width);
+    const auto height = static_cast<float>(target.extent.height);
+    const VkViewport viewport{0, height, width, -height, 0, 1};
+    const VkRect2D scissor{{0, 0}, target.extent};
+    vk.CmdSetViewport(commands, 0, 1, &viewport);
+    vk.CmdSetScissor(commands, 0, 1, &scissor);
+    for (const auto& triangle : triangles) {
+        TrianglePushConstants push{};
+        for (std::size_t i = 0; i < triangle.size(); ++i) {
+            push.positions[i] = {triangle[i].x, triangle[i].y, 0.0f, 1.0f};
+            std::ranges::transform(triangle[i].color, push.colors[i].begin(), [](auto value) { return value / 255.0f; });
+        }
+        vk.CmdPushConstants(commands, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+        vk.CmdDraw(commands, 3, 1, 0, 0);
+    }
+    vk.CmdEndRendering(commands);
 }
 
 void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImageLayout after,
@@ -422,33 +628,43 @@ void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImage
     vk.CmdPipelineBarrier(commands, before_stage, after_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
-Status VulkanFrame::Impl::Record(VkImage target, const Rgba8& color) {
+Status VulkanFrame::Impl::Record(const FrameAttachment& target, const Rgba8& color,
+                                  std::span<const DrawTriangle> triangles) {
     BIWA_RETURN_IF_ERROR(VkCheck(vk.ResetCommandPool(device, pool, 0), "vkResetCommandPool"));
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.BeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer"));
 
-    Transition(target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    const bool draw = !triangles.empty();
+    const auto layout = draw ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const auto stage = draw ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const auto access = draw ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+    Transition(target.image, VK_IMAGE_LAYOUT_UNDEFINED, layout, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stage, 0, access);
     VkClearColorValue value{};
     for (std::size_t i = 0; i < color.size(); ++i) {
         value.float32[i] = color[i] / 255.0f;
     }
-    vk.CmdClearColorImage(commands, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &kColorRange);
-    if (mode == FrameMode::kWindow) {
-        Transition(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    if (draw) {
+        RecordDraw(target, value, triangles);
     } else {
-        Transition(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageOffset = {static_cast<std::int32_t>(offscreen_extent.width / 2),
-                            static_cast<std::int32_t>(offscreen_extent.height / 2), 0};
-        copy.imageExtent = {1, 1, 1};
-        vk.CmdCopyImageToBuffer(commands, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+        vk.CmdClearColorImage(commands, target.image, layout, &value, 1, &kColorRange);
+    }
+    if (mode == FrameMode::kWindow) {
+        Transition(target.image, layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                   stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, access, 0);
+    } else {
+        Transition(target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   stage, VK_PIPELINE_STAGE_TRANSFER_BIT, access, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy copies[2]{};
+        copies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copies[0].imageOffset = {static_cast<std::int32_t>(target.extent.width / 2),
+                                 static_cast<std::int32_t>(target.extent.height / 2), 0};
+        copies[0].imageExtent = {1, 1, 1};
+        copies[1] = copies[0];
+        copies[1].bufferOffset = sizeof(Rgba8);
+        copies[1].imageOffset = {0, 0, 0};
+        vk.CmdCopyImageToBuffer(commands, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 2, copies);
         VkBufferMemoryBarrier host{};
         host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -470,10 +686,10 @@ Status VulkanFrame::Impl::Submit() {
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commands;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.QueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit"));
-    return VkCheck(vk.WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "wait for the Vulkan clear");
+    return VkCheck(vk.WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "wait for the Vulkan frame");
 }
 
-Result<Rgba8> VulkanFrame::Impl::ReadPixel() const {
+Result<FramePixels> VulkanFrame::Impl::ReadPixels() const {
     void* mapped = nullptr;
     BIWA_RETURN_IF_ERROR(
         VkCheck(vk.MapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory"));
@@ -489,10 +705,11 @@ Result<Rgba8> VulkanFrame::Impl::ReadPixel() const {
             return std::unexpected(invalidate.error());
         }
     }
-    Rgba8 pixel{};
-    std::memcpy(pixel.data(), mapped, pixel.size());
+    FramePixels pixels{};
+    static_assert(sizeof(pixels) == 2 * sizeof(Rgba8));
+    std::memcpy(&pixels, mapped, sizeof(pixels));
     vk.UnmapMemory(device, readback_memory);
-    return pixel;
+    return pixels;
 }
 
 #ifdef _WIN32
@@ -536,8 +753,8 @@ Status VulkanFrame::Impl::CreateSwapchain() {
     VkSurfaceCapabilitiesKHR caps{};
     BIWA_RETURN_IF_ERROR(VkCheck(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(choice.device, surface, &caps),
                                  "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        return Fail(Errc::kUnsupported, "the Win32 surface cannot receive a Vulkan clear");
+    if ((caps.supportedUsageFlags & ColorUsage()) != ColorUsage()) {
+        return Fail(Errc::kUnsupported, "the Win32 surface does not support the requested color usage");
     }
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {
@@ -569,7 +786,7 @@ Status VulkanFrame::Impl::CreateSwapchain() {
     info.imageColorSpace = selected->colorSpace;
     info.imageExtent = extent;
     info.imageArrayLayers = 1;
-    info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.imageUsage = ColorUsage();
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = *alpha;
@@ -586,6 +803,18 @@ Status VulkanFrame::Impl::CreateSwapchain() {
         return Fail(Errc::kIo, "vkGetSwapchainImagesKHR returned no images");
     }
     swapchain_images = std::move(*images);
+    swapchain_extent = extent;
+    if (draw_enabled) {
+        swapchain_views.reserve(swapchain_images.size());
+        for (const auto image : swapchain_images) {
+            const auto view = View(image, selected->format);
+            if (!view) {
+                return std::unexpected(view.error());
+            }
+            swapchain_views.push_back(*view);
+        }
+        return CreateDrawPipeline(selected->format);
+    }
     return {};
 }
 
@@ -621,38 +850,52 @@ VulkanFrame::VulkanFrame(VulkanFrame&&) noexcept = default;
 VulkanFrame& VulkanFrame::operator=(VulkanFrame&&) noexcept = default;
 VulkanFrame::~VulkanFrame() = default;
 
-Result<VulkanFrame> VulkanFrame::Create(FrameMode mode, FrameExtent extent) {
+Result<VulkanFrame> VulkanFrame::Create(FrameMode mode, FrameExtent extent, FramePipeline pipeline) {
     if (extent.width == 0 || extent.height == 0) {
         return Fail(Errc::kInvalidArgument, "a Vulkan frame must have a nonzero extent");
     }
-    auto impl = std::make_unique<Impl>(mode, extent);
+    auto impl = std::make_unique<Impl>(mode, extent, pipeline);
     BIWA_RETURN_IF_ERROR(impl->Initialize());
     return VulkanFrame(std::move(impl));
 }
 
-Result<std::optional<Rgba8>> VulkanFrame::Impl::RenderClear(const Rgba8& color) {
+Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(const Rgba8& color,
+                                                            std::span<const DrawTriangle> triangles) {
+    if (!triangles.empty() && !draw_enabled) {
+        return Fail(Errc::kUnsupported, "the Vulkan frame target has no draw pipeline");
+    }
 #ifdef _WIN32
     if (mode == FrameMode::kWindow) {
         const auto index = Acquire();
         if (!index) {
             return std::unexpected(index.error());
         }
-        BIWA_RETURN_IF_ERROR(Record(swapchain_images[*index], color));
+        const FrameAttachment attachment{swapchain_images[*index],
+                                          draw_enabled ? swapchain_views[*index] : VK_NULL_HANDLE, swapchain_extent};
+        BIWA_RETURN_IF_ERROR(Record(attachment, color, triangles));
         BIWA_RETURN_IF_ERROR(Submit());
         BIWA_RETURN_IF_ERROR(Present(*index));
         return std::nullopt;
     }
 #endif
-    BIWA_RETURN_IF_ERROR(Record(image, color));
+    const FrameAttachment attachment{image, image_view, {offscreen_extent.width, offscreen_extent.height}};
+    BIWA_RETURN_IF_ERROR(Record(attachment, color, triangles));
     BIWA_RETURN_IF_ERROR(Submit());
-    return ReadPixel().transform([](const Rgba8& pixel) { return std::optional(pixel); });
+    return ReadPixels().transform([](FramePixels pixels) { return std::optional(pixels); });
 }
 
 Result<std::optional<Rgba8>> VulkanFrame::Clear(const Rgba8& color) {
+    return Render(color, {}).transform([](const std::optional<FramePixels>& pixels) -> std::optional<Rgba8> {
+        return pixels ? std::optional(pixels->center) : std::nullopt;
+    });
+}
+
+Result<std::optional<FramePixels>> VulkanFrame::Render(const Rgba8& background,
+                                                       std::span<const DrawTriangle> triangles) {
     if (!impl_) {
         return Fail(Errc::kInvalidArgument, "the Vulkan frame target is closed");
     }
-    auto result = impl_->RenderClear(color);
+    auto result = impl_->Render(background, triangles);
     if (!result) {
         // A failed acquisition or submit may leave an image owned by the device.
         impl_.reset();

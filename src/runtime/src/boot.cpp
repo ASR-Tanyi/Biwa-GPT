@@ -57,7 +57,7 @@ bool IsRegisterStep(Op op) {
         case Op::NOP:
             return true;
         default:
-            return a64::IsImmediateIntegerOp(op);
+            return a64::IsSharedIntegerOp(op);
     }
 }
 

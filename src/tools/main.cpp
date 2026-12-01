@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -78,7 +80,7 @@ std::string Emit(const std::vector<std::uint32_t>& words, std::uint64_t image_id
     for (std::size_t i = 0; i + 1 < words.size(); ++i) {
         const std::size_t offset = 4 * i;
         const auto op = biwa::a64::Decode(words[i]);
-        if (!op || !biwa::a64::IsImmediateIntegerOp(*op)) {
+        if (!op || !biwa::a64::IsSharedIntegerOp(*op)) {
             throw std::runtime_error(std::format("unsupported instruction {:#010x} at offset {:#x}", words[i], offset));
         }
         const auto statements = biwa::lift::EmitInteger(*op, words[i], offset, "    ");
@@ -129,6 +131,36 @@ void LiftWords(const std::filesystem::path& input, const std::filesystem::path& 
     std::cout << std::format("image id {:#018x}\n", image_id);
 }
 
+void InspectNso(const std::filesystem::path& input, bool analyze) {
+    const auto file = Checked(biwa::nx::OpenFileStorage(input));
+    auto nso = Checked(biwa::nx::ReadNso(*file));
+    constexpr std::array<std::string_view, 3> names{"text", "rodata", "data"};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto& seg = nso.segments[i];
+        std::cout << std::format("{}: offset {:#x}, {} bytes{}\n", names[i], seg.memory_offset,
+                                 seg.size, seg.compressed ? " (compressed)" : "");
+    }
+    const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
+    const auto imports = std::ranges::count_if(module.symbols, [](const biwa::lift::Symbol& symbol) {
+        return !symbol.defined && !symbol.name.empty();
+    });
+    std::cout << std::format("MOD0: {} symbols, {} imports, {} relocations, {} unwind entries\n",
+                             module.symbols.size(), imports, module.relocations.size(), module.fdes.size());
+    if (analyze) {
+        const auto report = biwa::lift::Analyze(module, biwa::lift::SeedEntries(module));
+        std::cout << std::format("main: {} functions, {} rejected entries\n",
+                                 report.functions.size(), report.rejected.size());
+        if (std::ranges::find(report.entries, module.text.begin, &biwa::lift::Entry::address) == report.entries.end()) {
+            std::cout << "main: .text start was rejected as an entry\n";
+        }
+        if (!report.entries.empty()) {
+            std::cout << std::format("main: first discovered entry at {:#x} ({})\n",
+                                     report.entries.front().address,
+                                     biwa::lift::EntrySourceName(report.entries.front().source));
+        }
+    }
+}
+
 void LiftNso(const std::filesystem::path& profile, std::string_view version, const std::filesystem::path& input,
              const std::filesystem::path& output, const std::filesystem::path& coverage = {}) {
     CheckDestination(profile, output);
@@ -156,6 +188,9 @@ void LiftNso(const std::filesystem::path& profile, std::string_view version, con
             add_seed(offset, biwa::lift::EntrySource::kCoverage);
         }
     }
+    if (port.entry) {
+        add_seed(*port.entry, biwa::lift::EntrySource::kProfile);
+    }
     for (const auto offset : port.entries) {
         add_seed(offset, biwa::lift::EntrySource::kProfile);
     }
@@ -174,6 +209,10 @@ int main(int argc, char** argv) {
             LiftWords(argv[2], argv[3]);
             return 0;
         }
+        if (command == "inspect-nso" && (argc == 3 || (argc == 4 && std::string_view(argv[3]) == "--analyze"))) {
+            InspectNso(argv[2], argc == 4);
+            return 0;
+        }
         if (command == "lift-nso" && (argc == 6 || (argc == 8 && std::string_view(argv[6]) == "--coverage"))) {
             if (argc == 8 && std::string_view(argv[7]).empty()) {
                 throw std::runtime_error("--coverage requires a path");
@@ -187,6 +226,7 @@ int main(int argc, char** argv) {
     }
 
     std::cerr << "Usage: biwa lift-words <input.hex> <output.c>\n"
+                 "       biwa inspect-nso <main.nso> [--analyze]\n"
                  "       biwa lift-nso <port.json> <revision> <main.nso> <output.c> [--coverage <coverage.json>]\n";
     return 2;
 }

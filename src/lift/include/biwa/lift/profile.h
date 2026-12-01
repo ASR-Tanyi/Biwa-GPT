@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,7 @@ struct PortRevision {
     std::vector<std::uint64_t> entries;
     std::map<std::uint64_t, PortBinding> hooks;
     std::map<std::uint64_t, PortBinding> takeovers;
+    std::optional<std::uint64_t> entry;
 };
 
 PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version);

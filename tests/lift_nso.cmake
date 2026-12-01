@@ -56,3 +56,23 @@ check_rejection("${changed}" fixture-1 "${NSO}" "with_context' must be a boolean
 string(JSON changed SET "${original}" revisions 0 hooks 0 callback "\"biwa_port_replace_function\"")
 string(JSON changed SET "${changed}" revisions 0 hooks 0 with_context true)
 check_rejection("${changed}" fixture-1 "${NSO}" "conflicting signatures")
+
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" inspect-nso "${NSO}" --analyze
+    RESULT_VARIABLE status OUTPUT_VARIABLE info ERROR_VARIABLE err)
+if(NOT status STREQUAL "0" OR NOT info MATCHES "MOD0:" OR NOT info MATCHES "main: 2 functions" OR
+   NOT info MATCHES "first discovered entry at 0x0")
+    message(FATAL_ERROR "Unexpected NSO analysis (exit ${status}): ${info} ${err}")
+endif()
+
+string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x200\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "outside .text")
+string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x4\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "does not decode")
+string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x90\"")
+file(WRITE "${profile}" "${changed}")
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${profile}" fixture-1 "${NSO}" "${output}"
+    RESULT_VARIABLE status ERROR_VARIABLE err)
+file(READ "${output}" overridden)
+if(NOT status STREQUAL "0" OR NOT overridden MATCHES [[\.entry = UINT64_C\(0x90\)]])
+    message(FATAL_ERROR "Expected main entry override to reach the program descriptor (exit ${status}): ${err}")
+endif()

@@ -149,12 +149,20 @@ std::uint32_t Field(Op op, std::uint32_t word, char letter) {
     return value;
 }
 
-bool IsImmediateIntegerOp(Op op) {
+bool IsSharedIntegerOp(Op op) {
     switch (op) {
         case Op::ADD_imm:
         case Op::ADDS_imm:
         case Op::SUB_imm:
         case Op::SUBS_imm:
+        case Op::ADD_shift:
+        case Op::ADDS_shift:
+        case Op::SUB_shift:
+        case Op::SUBS_shift:
+        case Op::AND_imm:
+        case Op::ORR_imm:
+        case Op::EOR_imm:
+        case Op::ANDS_imm:
         case Op::MOVN:
         case Op::MOVZ:
         case Op::MOVK:

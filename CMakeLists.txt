@@ -149,7 +149,7 @@ add_custom_command(OUTPUT "${biwa_frame_fixture}"
     DEPENDS "${biwa_nso_port_dir}/make_nso.py"
     VERBATIM)
 add_custom_command(OUTPUT "${biwa_frame_source}"
-    COMMAND "${biwa_lifter}" lift-nso "${biwa_frame_profile}" frame-3 "${biwa_frame_fixture}" "${biwa_frame_source}"
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_frame_profile}" frame-4 "${biwa_frame_fixture}" "${biwa_frame_source}"
     DEPENDS "${biwa_frame_profile}" "${biwa_frame_fixture}" ${biwa_lifter_dependency}
     VERBATIM)
 add_executable(biwa-demo-frame "${biwa_frame_source}" "${biwa_frame_port_dir}/launch.cpp")

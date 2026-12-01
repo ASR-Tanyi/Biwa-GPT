@@ -10,7 +10,7 @@ Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN com
 
 | Executable | Configured behavior | Output |
 | --- | --- | --- |
-| `biwa-demo-frame` | Initialize guest NVN objects, submit two clear command handles, present, and finalize | Win32 presentation or offscreen pixel `32,128,192,255` |
+| `biwa-demo-frame` | Initialize guest NVN objects, submit two command handles with clears and a draw, present, and finalize | Win32 presentation or offscreen readback of the triangle and background |
 | `biwa-demo-boot` | Boot the relocated NSO and report one missed guest function | `ExitProcess x0=42 interpreted=3` |
 | `biwa-demo-boot-covered` | Boot with the missed function lifted | `ExitProcess x0=42 interpreted=0` |
 | `biwa-demo-nso` | Execute direct and indirect guest calls with a JSON-selected hook | `x0=23` |
@@ -18,7 +18,7 @@ Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN com
 | `biwa-demo-hook` | Change an input to the flat fixture's addition | `x0=122` |
 | `biwa-demo-takeover` | Replace the flat fixture's guest function | `x0=7` |
 
-The tests replay a boot coverage snapshot through the lifter, verify that the rebuilt fixture executes without fallback, and check that invalid memory accesses stop at the guest PC. The graphics fixture initializes one device, queue, cached memory pool, RGBA8 texture, window, and command buffer. Retail bring-up still needs a selected revision, the full loader, Horizon services, additional NVN configurations, texture formats, and draw commands.
+The tests replay a boot coverage snapshot through the lifter, verify that the rebuilt fixture executes without fallback, and check that invalid memory accesses stop at the guest PC. The graphics fixture initializes one device, queue, cached memory pool, vertex buffer, RGBA8 texture, window, and command buffer. Retail bring-up needs the full loader, broader AArch64 lowering, Horizon services, and support for guest shaders and more NVN state.
 
 ## Build and test
 
@@ -48,17 +48,23 @@ To regenerate the NSO fixture's C after building on Linux:
 ./build/linux/biwa lift-nso ports/synthetic/nso/port.json fixture-1 build/linux/synthetic-main.nso build/linux/synthetic-module.c
 ```
 
-The lifter takes a profile, a revision name, and one prepared `main` NSO. It emits C for the discovered functions and a dispatch table. The original `biwa lift-words <input.hex> <output.c>` demonstration remains available.
+The lifter takes a profile, a revision name, and one prepared `main` NSO. It emits C for the discovered functions and a dispatch table. If startup is at a known offset after a module header, set `modules.main.entry` in that revision to the aligned hexadecimal offset. Without an override, startup defaults to the beginning of `.text`. The original `biwa lift-words <input.hex> <output.c>` demonstration remains available.
+
+Inspect a local NSO before configuring a port. The command reports the segment layout and counts of symbols, imports, relocations, and unwind entries. With `--analyze`, it also reports entry and function discovery. The first discovered entry is ordered by address.
+
+```sh
+./build/linux/biwa inspect-nso /path/to/main.nso --analyze
+```
 
 ## Run the first-frame fixture
 
-The frame demo opens the Vulkan loader at runtime and requires a Vulkan 1.3 device. Windows opens a fixed-size Win32 window, clears its swapchain image, and keeps the frame visible until the window closes.
+The frame demo opens the Vulkan loader at runtime and requires a Vulkan 1.3 device. The draw pipeline uses Vulkan dynamic rendering. On Windows, the fixture opens a fixed-size window and keeps the frame visible until the window closes.
 
 ```powershell
 .\build\win\biwa-demo-frame.exe .\build\win\frame-main.nso
 ```
 
-The offscreen path runs on Windows and Linux with `--offscreen`. It clears an RGBA image at the guest texture's extent, copies one pixel to a staging buffer, and prints the bytes after GPU completion. The fixture modifies its color buffers after recording and submits two handles in one call. The `frame_readback` test checks that the recorded colors and channel masks produced the expected pixel. A Linux software ICD such as Mesa lavapipe can run this test without a GPU.
+The offscreen path renders at the guest texture's extent and reads back the center and corner pixels. The fixture draws a triangle from guest vertex data with a built-in position/color shader. It modifies both the clear-color data and the vertex data after recording, then submits two handles in one call. The `frame_readback` test expects center RGBA `224,48,16,255` and corner RGBA `32,128,192,255`. Mesa lavapipe can run it without a GPU.
 
 ```sh
 ./build/linux/biwa-demo-frame build/linux/frame-main.nso --offscreen
