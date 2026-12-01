@@ -9,8 +9,8 @@
 namespace biwa::runtime {
 
 class GuestMemory;
-struct CmifRequest;
-struct CmifReply;
+struct IpcRequest;
+struct IpcReply;
 
 // Sessions belong to one headless process and are shared by all its loaded modules.
 class Ipc {
@@ -38,7 +38,7 @@ class Ipc {
 
     [[nodiscard]] Session* Find(std::uint32_t handle);
     [[nodiscard]] Connection Open(Service service);
-    [[nodiscard]] std::expected<CmifReply, std::uint32_t> Dispatch(const Session& session, const CmifRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(const Session& session, const IpcRequest& request);
 
     std::array<Session, 64> sessions_{};
     std::array<std::uint32_t, 2> language_code_{};

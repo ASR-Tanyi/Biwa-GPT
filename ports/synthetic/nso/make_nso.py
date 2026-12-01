@@ -193,7 +193,7 @@ def add_peer_ipc(instructions, rodata_base):
         emit(0xD4000001 | (number << 5))
         check_result()
 
-    def send(handle, packet):
+    def send(handle, packet, result_offset):
         adr(11, rodata_base + len(rodata))
         raw = struct.pack(f"<{len(packet)}I", *packet)
         raw = raw.ljust((len(raw) + 15) & ~15, b"\0")
@@ -204,7 +204,7 @@ def add_peer_ipc(instructions, rodata_base):
             emit(0xA9001B45 | scaled)  # stp x5, x6, [x26, #offset]
         emit(0x2A0003E0 | (handle << 16))  # mov w0, whandle
         svc(0x21)
-        emit(0xB9401B40)  # ldr w0, [x26, #0x18] (SFCO result)
+        emit(0xB9400340 | ((result_offset // 4) << 10))  # ldr w0, [x26, #result_offset]
         check_result()
 
     def close(handle):
@@ -215,12 +215,13 @@ def add_peer_ipc(instructions, rodata_base):
     adr(1, rodata_base)
     svc(0x1F)
     emit(0x2A0103F3)  # mov w19, w1 (sm: handle)
-    send(19, (5, 8, 0, 0, sfci, 0, 3, 0, 0, 0))  # QueryPointerBufferSize
-    send(19, (4, 0x8000000A, 1, 0, 0, 0, 0, 0, sfci, 0, 0, 0, 0, 0, 0))  # RegisterClient
-    send(19, (4, 10, 0, 0, sfci, 0, 1, 0, 0x00746573, 0, 0, 0))  # GetServiceHandle("set")
+    send(19, (5, 8, 0, 0, sfci, 0, 3, 0, 0, 0), 0x18)  # CMIF QueryPointerBufferSize
+    send(19, (0x10, 0x80000000, 1, 0, 0), 0x8)  # TIPC RegisterClient
+    send(19, (0x11, 2, 0x00746573, 0), 0x10)  # TIPC GetServiceHandle("set")
     emit(0xB9400F47)  # ldr w7, [x26, #0xc] (moved handle)
+    send(19, (0x14, 0x80000000, 1, 0, 0), 0x8)  # TIPC DetachClient
     close(19)
-    send(7, (4, 8, 0, 0, sfci, 0, 0, 0, 0, 0))  # GetLanguageCode
+    send(7, (4, 8, 0, 0, sfci, 0, 0, 0, 0, 0), 0x18)  # CMIF GetLanguageCode
     emit(0xF9401353)  # ldr x19, [x26, #0x20] (LanguageCode)
     close(7)
     emit(0xAA0F03E0)  # mov x0, x15

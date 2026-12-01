@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -14,20 +15,22 @@
 
 namespace biwa::runtime {
 
-enum class CmifType : std::uint16_t { kClose = 2, kRequest = 4, kControl = 5 };
+enum class IpcProtocol { kCmif, kTipc };
+enum class IpcRequestType { kClose, kRequest, kControl };
 
-struct CmifRequest {
-    CmifType type;
+struct IpcRequest {
+    IpcProtocol protocol;
+    IpcRequestType type;
     std::uint32_t command = 0;
     bool sends_pid = false;
     std::span<const std::uint32_t> payload{};
 };
 
-struct CmifReply {
+struct IpcReply {
     std::uint32_t result = 0;
     std::uint32_t move_handle = 0;
     std::span<const std::uint32_t> payload{};
-    bool register_client = false;
+    std::optional<bool> registration{};
 };
 
 namespace {
@@ -42,7 +45,13 @@ constexpr auto kInvalidClient = HorizonResult(21, 2);
 constexpr auto kInvalidServiceName = HorizonResult(21, 6);
 constexpr auto kServiceNotRegistered = HorizonResult(21, 7);
 constexpr auto kUnknownCommand = HorizonResult(10, 221);
+constexpr auto kTipcInvalidMethod = HorizonResult(35, 10);
 
+constexpr std::uint16_t kCmifClose = 2;
+constexpr std::uint16_t kCmifRequest = 4;
+constexpr std::uint16_t kCmifControl = 5;
+constexpr std::uint16_t kTipcClose = 0xf;
+constexpr std::uint16_t kTipcCommandBase = 0x10;
 constexpr std::uint32_t kHasSpecialHeader = 1u << 31;
 constexpr std::uint32_t kRawWordCountMask = 0x3ff;
 constexpr std::uint32_t kSendPid = 1;
@@ -57,8 +66,8 @@ constexpr std::uint32_t kQueryPointerBufferSize = 3;
 // The first 0x100 bytes of the TLR contain the HIPC command buffer.
 using CommandBuffer = std::array<std::uint32_t, 0x100 / sizeof(std::uint32_t)>;
 
-std::expected<CmifRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer) {
-    const auto type = static_cast<CmifType>(buffer[0]);
+std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer) {
+    const auto tag = static_cast<std::uint16_t>(buffer[0]);
     const auto flags = buffer[1];
     if ((buffer[0] >> 16) != 0 || (flags & ~(kHasSpecialHeader | kRawWordCountMask)) != 0) {
         return std::unexpected(kUnsupported);  // Buffer descriptors and receive lists.
@@ -68,32 +77,45 @@ std::expected<CmifRequest, std::uint32_t> ParseRequest(const CommandBuffer& buff
         return std::unexpected(kUnsupported);  // The only supported input descriptor is a PID.
     }
     const std::size_t raw_words = flags & kRawWordCountMask;
-    if (type == CmifType::kClose) {
+    const std::size_t raw_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
+    if (raw_words > buffer.size() - raw_start) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (tag == kCmifClose || tag == kTipcClose) {
         if (sends_pid || raw_words != 0) {
             return std::unexpected(kInvalidArgument);
         }
-        return CmifRequest{.type = type};
+        return IpcRequest{
+            .protocol = tag == kTipcClose ? IpcProtocol::kTipc : IpcProtocol::kCmif,
+            .type = IpcRequestType::kClose,
+        };
     }
-    if (type != CmifType::kRequest && type != CmifType::kControl) {
+    if (tag >= kTipcCommandBase) {
+        return IpcRequest{
+            .protocol = IpcProtocol::kTipc, .type = IpcRequestType::kRequest,
+            .command = static_cast<std::uint32_t>(tag - kTipcCommandBase), .sends_pid = sends_pid,
+            .payload = std::span(buffer).subspan(raw_start, raw_words),
+        };
+    }
+    if (tag != kCmifRequest && tag != kCmifControl) {
         return std::unexpected(kUnsupported);
     }
 
     // The special header and PID occupy three words. CMIF begins on the next
     // 16-byte boundary and divides its 16 bytes of padding around the message.
-    const std::size_t raw_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
     const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
     const std::size_t overhead = kCmifHeaderWords + kCmifPaddingWords;
-    if (raw_words < overhead || raw_words > buffer.size() - raw_start ||
-        buffer[cmif_start] != kCmifInMagic || buffer[cmif_start + 1] != 0) {
+    if (raw_words < overhead || buffer[cmif_start] != kCmifInMagic || buffer[cmif_start + 1] != 0) {
         return std::unexpected(kInvalidArgument);
     }
-    return CmifRequest{
-        .type = type, .command = buffer[cmif_start + 2], .sends_pid = sends_pid,
+    return IpcRequest{
+        .protocol = IpcProtocol::kCmif, .type = tag == kCmifControl ? IpcRequestType::kControl : IpcRequestType::kRequest,
+        .command = buffer[cmif_start + 2], .sends_pid = sends_pid,
         .payload = std::span(buffer).subspan(cmif_start + kCmifHeaderWords, raw_words - overhead),
     };
 }
 
-bool WriteReply(GuestMemory& memory, std::uint64_t address, const CmifReply& reply) {
+bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& request, const IpcReply& reply) {
     CommandBuffer buffer{};
     std::size_t raw_start = kHipcHeaderWords;
     if (reply.move_handle != 0) {
@@ -102,12 +124,20 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const CmifReply& rep
         buffer[3] = reply.move_handle;
         raw_start += 2;
     }
-    const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
-    const std::size_t payload_start = cmif_start + kCmifHeaderWords;
+    std::size_t payload_start;
+    if (request.protocol == IpcProtocol::kTipc) {
+        // TIPC replies echo the method tag and put the result in the first raw word.
+        buffer[0] = kTipcCommandBase + request.command;
+        buffer[raw_start] = reply.result;
+        payload_start = raw_start + 1;
+    } else {
+        const std::size_t cmif_start = (raw_start + 3) & ~std::size_t{3};
+        buffer[cmif_start] = kCmifOutMagic;
+        buffer[cmif_start + 2] = reply.result;
+        payload_start = cmif_start + kCmifHeaderWords;
+    }
     const std::size_t end = payload_start + reply.payload.size();
     buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
-    buffer[cmif_start] = kCmifOutMagic;
-    buffer[cmif_start + 2] = reply.result;
     std::ranges::copy(reply.payload, buffer.begin() + payload_start);
     return memory.Write(address, std::as_bytes(std::span(buffer).first(end)));
 }
@@ -156,53 +186,58 @@ bool Ipc::CloseHandle(std::uint32_t handle) {
     return false;
 }
 
-std::expected<CmifReply, std::uint32_t> Ipc::Dispatch(const Session& session, const CmifRequest& request) {
-    if (request.type == CmifType::kControl) {
+std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request) {
+    if (request.type == IpcRequestType::kControl) {
         if (request.command != kQueryPointerBufferSize) {
-            return CmifReply{.result = kUnknownCommand};
+            return IpcReply{.result = kUnknownCommand};
         }
         if (request.sends_pid || !request.payload.empty()) {
             return std::unexpected(kInvalidArgument);
         }
         static constexpr std::array<std::uint32_t, 1> kPointerBufferSize{0};
-        return CmifReply{.payload = kPointerBufferSize};
+        return IpcReply{.payload = kPointerBufferSize};
     }
     if (session.service == Service::kSettings) {
         if (request.command != 0) {  // GetLanguageCode
-            return CmifReply{.result = kUnknownCommand};
+            return IpcReply{.result = kUnknownCommand};
         }
         if (request.sends_pid || !request.payload.empty()) {
             return std::unexpected(kInvalidArgument);
         }
-        return CmifReply{.payload = language_code_};
+        return IpcReply{.payload = language_code_};
     }
     switch (request.command) {
         case 0:  // RegisterClient
-            if (request.payload.size() != 2) {
+        case 4: {  // DetachClient
+            // CMIF carries an extra u64 PID placeholder in the inline arguments.
+            const std::size_t payload_words = request.protocol == IpcProtocol::kCmif ? 2 : 0;
+            if (request.payload.size() != payload_words) {
                 return std::unexpected(kInvalidArgument);
             }
             // The session already belongs to this process. Only the PID descriptor
             // matters here. The caller's placeholder PID is never used as identity.
-            return request.sends_pid ? CmifReply{.register_client = true} : CmifReply{.result = kInvalidClient};
+            return request.sends_pid ? IpcReply{.registration = request.command == 0}
+                                     : IpcReply{.result = kInvalidClient};
+        }
         case 1: {  // GetServiceHandle
             if (request.sends_pid || request.payload.size() != 2) {
                 return std::unexpected(kInvalidArgument);
             }
             if (!session.registered) {
-                return CmifReply{.result = kInvalidClient};
+                return IpcReply{.result = kInvalidClient};
             }
             if (request.payload[0] == 0 && request.payload[1] == 0) {
-                return CmifReply{.result = kInvalidServiceName};
+                return IpcReply{.result = kInvalidServiceName};
             }
             constexpr std::uint32_t kSettingsName = 0x00746573;  // "set" and zero padding.
             if (request.payload[0] != kSettingsName || request.payload[1] != 0) {
-                return CmifReply{.result = kServiceNotRegistered};
+                return IpcReply{.result = kServiceNotRegistered};
             }
             const auto settings = Open(Service::kSettings);
-            return CmifReply{.result = settings.result, .move_handle = settings.handle};
+            return IpcReply{.result = settings.result, .move_handle = settings.handle};
         }
         default:
-            return CmifReply{.result = kUnknownCommand};
+            return IpcReply{.result = request.protocol == IpcProtocol::kTipc ? kTipcInvalidMethod : kUnknownCommand};
     }
 }
 
@@ -223,7 +258,10 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
     if (!request) {
         return request.error();
     }
-    if (request->type == CmifType::kClose) {
+    if (request->protocol == IpcProtocol::kTipc && session->service != Service::kManager) {
+        return kUnsupported;
+    }
+    if (request->type == IpcRequestType::kClose) {
         session->closed = true;
         return kSessionClosed;
     }
@@ -231,13 +269,13 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
     if (!reply) {
         return reply.error();
     }
-    if (!WriteReply(memory, address, *reply)) {
+    if (!WriteReply(memory, address, *request, *reply)) {
         if (reply->move_handle != 0) {
             (void)CloseHandle(reply->move_handle);
         }
         return kResultInvalidPointer;
     }
-    session->registered |= reply->register_client;
+    session->registered = reply->registration.value_or(session->registered);
     return 0;
 }
 

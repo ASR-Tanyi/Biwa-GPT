@@ -25,6 +25,10 @@ constexpr std::array<std::uint32_t, 12> kGetSet{4, 10, 0, 0, kSfci, 0, 1, 0, 0x0
 constexpr std::array<std::uint32_t, 10> kQueryBuffer{5, 8, 0, 0, kSfci, 0, 3, 0, 0, 0};
 constexpr std::array<std::uint32_t, 10> kGetLanguage{4, 8, 0, 0, kSfci, 0, 0, 0, 0, 0};
 constexpr std::array<std::uint32_t, 2> kCmifClose{2, 0};
+constexpr std::array<std::uint32_t, 5> kTipcRegister{0x10, 0x80000000, 1, 0xfeedface, 0};
+constexpr std::array<std::uint32_t, 4> kTipcGetSet{0x11, 2, 0x00746573, 0};
+constexpr std::array<std::uint32_t, 5> kTipcDetach{0x14, 0x80000000, 1, 0, 0};
+constexpr std::array<std::uint32_t, 2> kTipcClose{0xf, 0};
 
 BiwaNsoResult Failure(std::string_view message) {
     std::cerr << message << '\n';
@@ -59,6 +63,12 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto response = [&](std::uint32_t result, std::uint32_t flags = 6) {
         return reply[0] == 0 && reply[1] == flags && reply[4] == kSfco && reply[5] == 0 && reply[6] == result && reply[7] == 0;
     };
+    const auto tipc_response = [&](std::uint32_t tag, std::uint32_t result, bool moved = false) {
+        if (moved) {
+            return reply[0] == tag && reply[1] == 0x80000001 && reply[2] == 0x20 && reply[3] != 0 && reply[4] == result;
+        }
+        return reply[0] == tag && reply[1] == 1 && reply[2] == result;
+    };
     const auto rejected = [&](std::uint32_t handle, std::span<const std::uint32_t> words, std::uint32_t status) {
         return send(handle, words, status) && std::equal(words.begin(), words.end(), reply.begin());
     };
@@ -74,7 +84,8 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     }
     const auto manager = static_cast<std::uint32_t>(cpu->x[1]);
     if (manager == bootstrap_handle || !send(manager, kQueryBuffer) || !response(0, 7) || reply[8] != 0 ||
-        !send(manager, kGetSet) || !response(0x415)) {
+        !send(manager, kGetSet) || !response(0x415) ||
+        !send(manager, kTipcGetSet) || !tipc_response(0x11, 0x415)) {
         return Failure("The SM session needs registration and advertises a zero-length pointer buffer");
     }
 
@@ -91,6 +102,20 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     incoming_handle[2] |= 0x20;
     if (!rejected(manager, incoming_handle, 0xfe01)) {
         return Failure("Unsupported input handle descriptors must be rejected intact");
+    }
+    auto truncated_tipc = kTipcGetSet;
+    truncated_tipc[1] = 1;
+    auto oversized_tipc = kTipcRegister;
+    oversized_tipc[1] |= 0x3ff;
+    auto malformed_close = kTipcClose;
+    malformed_close[1] = 1;
+    constexpr std::array<std::uint32_t, 2> no_pid{0x10, 0};
+    constexpr std::array<std::uint32_t, 2> unknown_tipc{0xffff, 0};
+    if (!rejected(manager, truncated_tipc, 0x1c01) || !rejected(manager, oversized_tipc, 0x1c01) ||
+        !rejected(manager, malformed_close, 0x1c01) ||
+        !send(manager, no_pid) || !tipc_response(0x10, 0x415) ||
+        !send(manager, unknown_tipc) || !tipc_response(0xffff, 0x1423)) {
+        return Failure("TIPC must bound inline arguments and frame method errors as TIPC replies");
     }
     cpu->tpidrro_el0 = context->base;
     const auto read_only = with_handle(kSendSyncRequest, manager, 0xe601);
@@ -109,12 +134,33 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("SM must return a service result and move the handle only for a registered service");
     }
     const auto settings = reply[3];
+    if (!send(manager, kTipcGetSet) || !tipc_response(0x11, 0, true)) {
+        return Failure("TIPC GetServiceHandle must use the existing CMIF registration and return a moved handle");
+    }
+    const auto tipc_settings = reply[3];
+    auto cmif_detach = kRegister;
+    cmif_detach[10] = 4;
+    auto tipc_missing = kTipcGetSet;
+    tipc_missing[2] = missing_service[8];
+    if (!send(manager, kTipcDetach) || !tipc_response(0x14, 0) ||
+        !send(manager, kGetSet) || !response(0x415) ||
+        !send(manager, kTipcRegister) || !tipc_response(0x10, 0) ||
+        !send(manager, tipc_missing) || !tipc_response(0x11, 0xe15) ||
+        !send(manager, cmif_detach) || !response(0) ||
+        !send(manager, kTipcGetSet) || !tipc_response(0x11, 0x415)) {
+        return Failure("CMIF and TIPC must share registration and detach state on the manager session");
+    }
     auto unknown_command = kGetLanguage;
     unknown_command[6] = 99;
-    if (settings == manager || !with_handle(kCloseHandle, manager, 0) ||
+    if (settings == manager || tipc_settings == manager || settings == tipc_settings ||
+        !rejected(manager, kTipcClose, 0xf601) || !rejected(manager, kGetSet, 0xf601) ||
+        !with_handle(kCloseHandle, manager, 0) ||
         !rejected(manager, kGetSet, 0xe401) || !send(settings, unknown_command) || !response(0x1ba0a) ||
         !send(UINT64_C(0xabcd00000000) | settings, kGetLanguage) || !response(0, 8) ||
-        reply[8] != 0x442d6564 || reply[9] != 0x45) {  // de-DE, zero-padded.
+        reply[8] != 0x442d6564 || reply[9] != 0x45 ||  // de-DE, zero-padded.
+        !rejected(tipc_settings, kTipcClose, 0xfe01) ||
+        !send(tipc_settings, kGetLanguage) || !response(0, 8) ||
+        reply[8] != 0x442d6564 || reply[9] != 0x45 || !with_handle(kCloseHandle, tipc_settings, 0)) {
         return Failure("A moved settings session must survive the manager handle and return the configured language");
     }
     if (!rejected(settings, kCmifClose, 0xf601) || !rejected(settings, kGetLanguage, 0xf601) ||
@@ -143,7 +189,7 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto registered = sessions.front();
     std::uint32_t preserved = 0;
     if (!connect(name_address, 0xd201) || !send(registered, kRegister) || !response(0) ||
-        !send(registered, kGetSet) || !response(0xd201) ||
+        !send(registered, kTipcGetSet) || !tipc_response(0x11, 0xd201) ||
         !with_handle(kCloseHandle, sessions.back(), 0) ||
         !send(registered, kGetSet) || !response(0, 0x80000004) || reply[3] <= sessions.back() ||
         !rejected(sessions.back(), kGetSet, 0xe401) ||

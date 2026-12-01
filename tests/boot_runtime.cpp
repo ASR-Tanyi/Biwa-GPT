@@ -412,7 +412,7 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         interpreted->cpu.x[17] != 42 || interpreted->initializers_completed != 4 ||
         interpreted->cpu.x[21] != identity.thread_id || interpreted->cpu.x[22] != 0x5a || interpreted->cpu.x[24] != 0xe401 ||
         interpreted->cpu.x[19] != language_code || interpreted->cpu.x[28] != 0x200000 || interpreted->cpu.x[29] != 5 ||
-        interpreted->interpreted_instructions != 119 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->interpreted_instructions != 121 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
         interpreted->companion_coverage !=
             decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0, 0xc0, 0x12c}}}) {
         std::cerr << "Fallback must execute the companion and record its offsets separately\n";
