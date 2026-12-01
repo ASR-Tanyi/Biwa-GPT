@@ -12,11 +12,16 @@
 namespace biwa::graphics {
 
 enum class FrameMode { kOffscreen, kWindow };
+struct FrameExtent {
+    std::uint32_t width = 64;
+    std::uint32_t height = 64;
+    bool operator==(const FrameExtent&) const = default;
+};
 using Rgba8 = std::array<std::uint8_t, 4>;
 
 class VulkanFrame {
    public:
-    static Result<VulkanFrame> Create(FrameMode mode);
+    static Result<VulkanFrame> Create(FrameMode mode, FrameExtent extent = {});
 
     VulkanFrame(VulkanFrame&&) noexcept;
     VulkanFrame& operator=(VulkanFrame&&) noexcept;

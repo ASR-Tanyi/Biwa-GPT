@@ -38,6 +38,8 @@ struct BiwaNsoContext {
     uint64_t thunk_base;
     const BiwaGuestThunk* thunks; /* Four-byte guest slots. Host pointers stay in this table. */
     size_t thunk_count;
+    /* Probe a whole readable or writable guest range without copying it. */
+    bool (*probe)(void* state, uint64_t address, size_t size, bool writable);
 };
 
 typedef struct BiwaNsoBlock {

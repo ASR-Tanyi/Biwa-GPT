@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <span>
 #include <string_view>
@@ -16,6 +19,20 @@ using biwa::runtime::GuestMemory;
 
 constexpr std::uint64_t kMemory = 0x10000;
 constexpr std::uint64_t kSlots = 0x20000;
+constexpr std::uint64_t kReadOnly = 0x30000;
+constexpr std::uint64_t kDevice = kMemory + 0x1000;
+constexpr std::uint64_t kQueue = kMemory + 0x4000;
+constexpr std::uint64_t kWindow = kMemory + 0x6000;
+constexpr std::uint64_t kCommand = kMemory + 0x6180;
+constexpr std::uint64_t kTexture = kMemory + 0x6220;
+constexpr std::uint64_t kPool = kMemory + 0x6300;
+constexpr std::uint64_t kPoolStorage = kMemory + 0x9000;
+constexpr std::uint64_t kPoolSize = 0x4000;
+
+bool Probe(void* state, std::uint64_t address, std::size_t size, bool writable) {
+    return static_cast<GuestMemory*>(state)->CanAccess(address, size,
+                                                       writable ? GuestAccess::kWrite : GuestAccess::kRead);
+}
 
 bool Read(void* state, std::uint64_t address, void* output, std::size_t size) {
     return static_cast<GuestMemory*>(state)->Read(address, {static_cast<std::byte*>(output), size});
@@ -46,20 +63,105 @@ BiwaGuestThunk Find(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk
     return Slot(context, cpu.x[0]);
 }
 
+bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup) {
+    BiwaCpu cpu{};
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
+        const auto invoke = Find(memory, context, lookup, name);
+        if (!invoke) {
+            return BIWA_NSO_MISSING_BLOCK;
+        }
+        cpu = {};
+        std::ranges::copy(args, cpu.x);
+        return invoke(&cpu, &context);
+    };
+
+    constexpr std::uint64_t dev_builder = kMemory + 0x100;
+    constexpr std::uint64_t queue_builder = kMemory + 0x140;
+    constexpr std::uint64_t copied_builder = kMemory + 0x180;
+    constexpr std::uint64_t pool_builder = kMemory + 0x1c0;
+    constexpr std::uint64_t texture_builder = kMemory + 0x200;
+    constexpr std::uint64_t window_builder = kMemory + 0x280;
+    constexpr std::uint64_t target_pointer = kMemory + 0x2c0;
+    constexpr std::uint64_t short_builder = kPoolStorage + kPoolSize - 56;
+
+    if (call("nvnDeviceBuilderSetDefaults", {short_builder}) != BIWA_NSO_MEMORY_FAULT ||
+        context.fault_address != short_builder ||
+        call("nvnDeviceBuilderSetDefaults", {kReadOnly}) != BIWA_NSO_MEMORY_FAULT ||
+        context.fault_address != kReadOnly ||
+        call("nvnDeviceBuilderSetDefaults", {dev_builder}) != BIWA_NSO_OK ||
+        call("nvnDeviceInitialize", {kReadOnly, dev_builder}) != BIWA_NSO_MEMORY_FAULT ||
+        context.fault_address != kReadOnly ||
+        call("nvnDeviceInitialize", {kDevice, dev_builder}) != BIWA_NSO_OK || cpu.x[0] != 1) {
+        std::cerr << "The device must validate the whole builder and writable object spans\n";
+        return false;
+    }
+
+    std::array<std::byte, 0x40> queue_bytes{};
+    if (call("nvnQueueBuilderSetDevice", {queue_builder, kDevice}) != BIWA_NSO_OK ||
+        call("nvnQueueBuilderSetDefaults", {queue_builder}) != BIWA_NSO_OK ||
+        !memory.Read(queue_builder, queue_bytes) || !memory.Write(copied_builder, queue_bytes) ||
+        call("nvnQueueInitialize", {kDevice + 8, copied_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnQueueInitialize", {kQueue, copied_builder}) != BIWA_NSO_OK || cpu.x[0] != 1) {
+        std::cerr << "Queue builders should copy by value, preserve their device, and reject overlapping objects\n";
+        return false;
+    }
+
+    if (call("nvnMemoryPoolBuilderSetDefaults", {pool_builder}) != BIWA_NSO_OK ||
+        call("nvnMemoryPoolBuilderSetDevice", {pool_builder, kDevice}) != BIWA_NSO_OK ||
+        call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x24}) != BIWA_NSO_OK ||
+        call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kReadOnly, kPoolSize}) != BIWA_NSO_OK ||
+        call("nvnMemoryPoolInitialize", {kPool, pool_builder}) != BIWA_NSO_MEMORY_FAULT ||
+        context.fault_address != kReadOnly ||
+        call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kPoolStorage, kPoolSize}) != BIWA_NSO_OK ||
+        call("nvnMemoryPoolInitialize", {kPool, pool_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnMemoryPoolMap", {kPool}) != BIWA_NSO_OK || cpu.x[0] != kPoolStorage ||
+        call("nvnMemoryPoolGetSize", {kPool}) != BIWA_NSO_OK || cpu.x[0] != kPoolSize) {
+        std::cerr << "A cached pool must validate guest storage and return its guest address and size\n";
+        return false;
+    }
+
+    if (call("nvnTextureBuilderSetDefaults", {texture_builder}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 32}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - 4}) != BIWA_NSO_OK ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x1000}) != BIWA_NSO_OK ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnMemoryPoolFinalize", {kPool}) != BIWA_NSO_HOST_CALLBACK_FAILED) {
+        std::cerr << "Texture creation must fit its pool and keep that pool live\n";
+        return false;
+    }
+
+    const std::uint64_t empty = 0;
+    if (call("nvnWindowBuilderSetDefaults", {window_builder}) != BIWA_NSO_OK ||
+        call("nvnWindowBuilderSetDevice", {window_builder, kDevice}) != BIWA_NSO_OK ||
+        !Write(&memory, target_pointer, &kTexture, sizeof(kTexture)) ||
+        call("nvnWindowBuilderSetTextures", {window_builder, 1, target_pointer}) != BIWA_NSO_OK ||
+        !Write(&memory, target_pointer, &empty, sizeof(empty)) ||
+        call("nvnWindowInitialize", {kWindow, window_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnCommandBufferInitialize", {kCommand, kDevice}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnCommandBufferFinalize", {kCommand}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferInitialize", {kCommand, kDevice}) != BIWA_NSO_OK || cpu.x[0] != 1) {
+        std::cerr << "Window builders should copy the selected texture and finalized storage should be reusable\n";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
     GuestMemory memory;
-    if (!memory.Map(kMemory, 0x300, GuestAccess::kRead | GuestAccess::kWrite)) {
+    if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
+        !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead)) {
         return 1;
     }
-    constexpr biwa::graphics::NvnObjects objects{kMemory + 0x100, kMemory + 0x108, kMemory + 0x110,
-                                                 kMemory + 0x118, kMemory + 0x120};
-    NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen, objects);
+    NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen);
     const auto slots = NvnFrame::Thunks();
     BiwaNsoContext context{
         .state = &memory, .read = Read, .write = Write, .port_data = &nvn, .thunk_base = kSlots,
-        .thunks = slots.data(), .thunk_count = slots.size(),
+        .thunks = slots.data(), .thunk_count = slots.size(), .probe = Probe,
     };
 
     BiwaCpu cpu{};
@@ -78,7 +180,7 @@ int main() {
         return 1;
     }
     const auto lookup = Slot(context, cpu.x[0]);
-    if (!lookup) {
+    if (!lookup || !InitializeObjects(memory, context, lookup)) {
         return 1;
     }
     const auto acquire = Find(memory, context, lookup, "nvnQueueAcquireTexture");
@@ -89,8 +191,8 @@ int main() {
         return 1;
     }
 
-    cpu.x[0] = objects.queue;
-    cpu.x[1] = objects.window;
+    cpu.x[0] = kQueue;
+    cpu.x[1] = kWindow;
     cpu.x[2] = kMemory - 4;
     if (acquire(&cpu, &context) != BIWA_NSO_MEMORY_FAULT || context.fault_address != kMemory - 4) {
         std::cerr << "Acquire should validate the guest index destination before changing state\n";
@@ -104,20 +206,20 @@ int main() {
         std::cerr << "A valid destination should acquire texture zero after a failed acquire\n";
         return 1;
     }
-    cpu.x[0] = objects.queue;
+    cpu.x[0] = kQueue;
     if (acquire(&cpu, &context) != BIWA_NSO_OK || cpu.x[0] != 1) {
         std::cerr << "A texture already acquired should report a busy result\n";
         return 1;
     }
-    cpu.x[0] = objects.queue;
+    cpu.x[0] = kQueue;
     cpu.x[1] = 1;
     cpu.x[2] = kMemory - 8;
     if (submit(&cpu, &context) != BIWA_NSO_MEMORY_FAULT || context.fault_address != kMemory - 8) {
         std::cerr << "Submission should check guest command handle addresses\n";
         return 1;
     }
-    cpu.x[0] = objects.queue;
-    cpu.x[1] = objects.window;
+    cpu.x[0] = kQueue;
+    cpu.x[1] = kWindow;
     cpu.x[2] = 0;
     if (present(&cpu, &context) != BIWA_NSO_HOST_CALLBACK_FAILED || !nvn.failure() ||
         !nvn.failure()->message().starts_with("nvnQueuePresentTexture") || nvn.frames() != 0) {

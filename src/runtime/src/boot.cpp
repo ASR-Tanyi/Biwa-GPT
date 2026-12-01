@@ -35,6 +35,11 @@ bool WriteGuest(void* state, std::uint64_t address, const void* data, std::size_
     return static_cast<Execution*>(state)->memory.Write(address, {static_cast<const std::byte*>(data), size});
 }
 
+bool ProbeGuest(void* state, std::uint64_t address, std::size_t size, bool writable) {
+    const auto access = writable ? GuestAccess::kWrite : GuestAccess::kRead;
+    return static_cast<Execution*>(state)->memory.CanAccess(address, size, access);
+}
+
 bool IsRegisterStep(Op op) {
     switch (op) {
         case Op::ADR:
@@ -191,6 +196,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
         .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
+        .probe = ProbeGuest,
     };
     report.result = biwa_nso_execute(&program, &report.cpu, &context, UINT64_MAX - 3, options.max_blocks);
     report.fault_address = context.fault_address;

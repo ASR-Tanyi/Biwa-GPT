@@ -14,7 +14,6 @@
 namespace biwa::graphics {
 namespace {
 
-constexpr VkExtent2D kOffscreenSize{64, 64};
 constexpr VkImageSubresourceRange kColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
 Status VkCheck(VkResult result, std::string_view operation) {
@@ -87,7 +86,7 @@ Result<HWND> OpenWindow(HINSTANCE module) {
 }  // namespace
 
 struct VulkanFrame::Impl {
-    explicit Impl(FrameMode target) : mode(target) {}
+    explicit Impl(FrameMode target, FrameExtent size) : mode(target), offscreen_extent(size) {}
     ~Impl();
 
     Status Initialize();
@@ -111,6 +110,7 @@ struct VulkanFrame::Impl {
 #endif
 
     const FrameMode mode;
+    const FrameExtent offscreen_extent;
     VulkanLibrary library;
     VulkanDispatch vk;
     VkInstance instance = VK_NULL_HANDLE;
@@ -242,6 +242,11 @@ Status VulkanFrame::Impl::ChooseDevice() {
         if (properties.apiVersion < VK_API_VERSION_1_3) {
             continue;
         }
+        if (mode == FrameMode::kOffscreen &&
+            (offscreen_extent.width > properties.limits.maxImageDimension2D ||
+             offscreen_extent.height > properties.limits.maxImageDimension2D)) {
+            continue;
+        }
         const bool discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         if (choice.device && (choice.discrete || !discrete)) {
             continue;
@@ -358,7 +363,7 @@ Status VulkanFrame::Impl::CreateOffscreen() {
     target.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     target.imageType = VK_IMAGE_TYPE_2D;
     target.format = VK_FORMAT_R8G8B8A8_UNORM;
-    target.extent = {kOffscreenSize.width, kOffscreenSize.height, 1};
+    target.extent = {offscreen_extent.width, offscreen_extent.height, 1};
     target.mipLevels = 1;
     target.arrayLayers = 1;
     target.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -440,8 +445,8 @@ Status VulkanFrame::Impl::Record(VkImage target, const Rgba8& color) {
                    VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageOffset = {static_cast<std::int32_t>(kOffscreenSize.width / 2),
-                            static_cast<std::int32_t>(kOffscreenSize.height / 2), 0};
+        copy.imageOffset = {static_cast<std::int32_t>(offscreen_extent.width / 2),
+                            static_cast<std::int32_t>(offscreen_extent.height / 2), 0};
         copy.imageExtent = {1, 1, 1};
         vk.CmdCopyImageToBuffer(commands, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
         VkBufferMemoryBarrier host{};
@@ -616,8 +621,11 @@ VulkanFrame::VulkanFrame(VulkanFrame&&) noexcept = default;
 VulkanFrame& VulkanFrame::operator=(VulkanFrame&&) noexcept = default;
 VulkanFrame::~VulkanFrame() = default;
 
-Result<VulkanFrame> VulkanFrame::Create(FrameMode mode) {
-    auto impl = std::make_unique<Impl>(mode);
+Result<VulkanFrame> VulkanFrame::Create(FrameMode mode, FrameExtent extent) {
+    if (extent.width == 0 || extent.height == 0) {
+        return Fail(Errc::kInvalidArgument, "a Vulkan frame must have a nonzero extent");
+    }
+    auto impl = std::make_unique<Impl>(mode, extent);
     BIWA_RETURN_IF_ERROR(impl->Initialize());
     return VulkanFrame(std::move(impl));
 }

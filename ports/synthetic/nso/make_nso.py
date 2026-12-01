@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b""):
+def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b"", rodata_base=0x800, data_base=0x1000):
     text = bytearray(text_size)
     if instructions is None:
         instructions = {
@@ -33,9 +33,8 @@ def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b""):
 
     # .dynamic describes a null symbol and its empty string. A SysV hash
     # supplies the symbol count. .bss and the unwind range are empty.
-    data_base = 0x1000
     data = bytearray(0x90)
-    dynamic = [(4, 0x1080), (5, 0x1078), (6, 0x1060), (10, 1), (11, 24), (0, 0)]
+    dynamic = [(4, data_base + 0x80), (5, data_base + 0x78), (6, data_base + 0x60), (10, 1), (11, 24), (0, 0)]
     for index, (tag, value) in enumerate(dynamic):
         struct.pack_into("<QQ", data, index * 16, tag, value)
     struct.pack_into("<4I", data, 0x80, 1, 1, 0, 0)
@@ -47,7 +46,7 @@ def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b""):
         "<4s6i", text, mod0, b"MOD0", data_base - mod0, data_end - mod0,
         data_end - mod0, data_base - mod0, data_base - mod0, data_end - mod0
     )
-    return pack_nso(text, rodata, data, 0x800 if rodata else data_base, data_base, 0)
+    return pack_nso(text, rodata, data, rodata_base if rodata else data_base, data_base, 0)
 
 
 def pack_nso(text, rodata, data, rodata_base, data_base, bss_size):
@@ -114,15 +113,20 @@ def build_boot_nso():
 
 
 def build_frame_nso():
-    # The launcher binds one opaque device, queue, window, command buffer, and texture.
-    device, queue, window, command, texture = 0x1100, 0x1108, 0x1110, 0x1118, 0x1120
-    targets, index, handles = 0x1128, 0x1130, 0x1138
-    first_color, second_color = 0x1150, 0x1160
-    bootstrap, fail = 0x600, 0x5F0
+    rodata_base, data_base = 0x1000, 0x2000
+    device_builder, queue_builder, pool_builder = 0x2100, 0x2140, 0x2180
+    texture_builder, window_builder = 0x21C0, 0x2240
+    targets, index, handles = 0x2280, 0x2288, 0x2290
+    first_color, second_color = 0x22A0, 0x22B0
+    device, queue, window, command, texture, pool = 0x3000, 0x6000, 0x8000, 0x8180, 0x8220, 0x8300
+    pool_storage, pool_bytes = 0x9000, 0x4000
+    bootstrap, fail = 0xF00, 0xEF0
 
     code = {0: 0x14000010, bootstrap: 0xD65F03C0, fail: 0xD4000021, fail + 4: 0xD65F03C0}
     rodata = bytearray()
+    names = {}
     cursor = 0x40
+    device_ready = False
 
     def emit(word):
         nonlocal cursor
@@ -134,8 +138,10 @@ def build_frame_nso():
         emit(0x10000000 | ((immediate & 3) << 29) | ((immediate >> 2) << 5) | rd)
 
     def name(rd, text):
-        adr(rd, 0x800 + len(rodata))
-        rodata.extend(text.encode("ascii") + b"\0")
+        if text not in names:
+            names[text] = rodata_base + len(rodata)
+            rodata.extend(text.encode("ascii") + b"\0")
+        adr(rd, names[text])
 
     def move(rd, rn):
         emit(0x91000000 | (rn << 5) | rd)  # add xd, xn, #0
@@ -151,32 +157,77 @@ def build_frame_nso():
         emit(0xD63F0000 | (rn << 5))
 
     def lookup(procedure):
-        adr(0, device)
+        if device_ready:
+            adr(0, device)
+        else:
+            immediate(0, 0)
         name(1, procedure)
         blr(19)
         cbz(0, fail)
         move(17, 0)
+
+    def call(procedure, addresses=(), values=()):
+        lookup(procedure)
+        for reg, address in addresses:
+            adr(reg, address)
+        for reg, value in values:
+            immediate(reg, value)
+        blr(17)
+
+    def configure(prefix, builder, device_first=False):
+        steps = (
+            (f"nvn{prefix}BuilderSetDefaults", ((0, builder),)),
+            (f"nvn{prefix}BuilderSetDevice", ((0, builder), (1, device))),
+        )
+        for name, addresses in (reversed(steps) if device_first else steps):
+            call(name, addresses)
+
+    def initialize(prefix, obj, source):
+        call(f"nvn{prefix}Initialize", ((0, obj), (1, source)))
+        cbz(0, fail)
 
     name(0, "nvnDeviceGetProcAddress")
     emit(0x94000000 | (((bootstrap - cursor) // 4) & 0x3FFFFFF))
     cbz(0, fail)
     move(19, 0)
 
-    adr(0, device)
+    immediate(0, 0)
     name(1, "nvnBiwaUnsupported")
     blr(19)
     cbz(0, fail, nonzero=True)
 
-    lookup("nvnQueueAcquireTexture")
-    adr(0, queue)
-    adr(1, window)
-    adr(2, index)
-    blr(17)
-    cbz(0, fail, nonzero=True)
+    call("nvnDeviceBuilderSetDefaults", ((0, device_builder),))
+    initialize("Device", device, device_builder)
+    device_ready = True
+
+    configure("Queue", queue_builder)
+    initialize("Queue", queue, queue_builder)
+
+    configure("MemoryPool", pool_builder)
+    call("nvnMemoryPoolBuilderSetStorage", ((0, pool_builder), (1, pool_storage)), ((2, pool_bytes),))
+    call("nvnMemoryPoolBuilderSetFlags", ((0, pool_builder),), ((1, 0x24),))
+    initialize("MemoryPool", pool, pool_builder)
+    call("nvnMemoryPoolMap", ((0, pool),))
+    cbz(0, fail)
+    emit(0xF900001F)  # str xzr, [x0]
+
+    configure("Texture", texture_builder, device_first=True)
+    call("nvnTextureBuilderSetTarget", ((0, texture_builder),), ((1, 1),))
+    call("nvnTextureBuilderSetFormat", ((0, texture_builder),), ((1, 0x25),))
+    call("nvnTextureBuilderSetSize2D", ((0, texture_builder),), ((1, 48), (2, 32)))
+    call("nvnTextureBuilderSetStorage", ((0, texture_builder), (1, pool)), ((2, 0x1000),))
+    initialize("Texture", texture, texture_builder)
 
     adr(3, texture)
     adr(2, targets)
     emit(0xF9000043)  # str x3, [x2]
+    configure("Window", window_builder)
+    call("nvnWindowBuilderSetTextures", ((0, window_builder), (2, targets)), ((1, 1),))
+    initialize("Window", window, window_builder)
+
+    initialize("CommandBuffer", command, device)
+    call("nvnQueueAcquireTexture", ((0, queue), (1, window), (2, index)))
+    cbz(0, fail, nonzero=True)
 
     for color, mask, handle in ((first_color, 15, handles), (second_color, 2, handles + 8)):
         lookup("nvnCommandBufferBeginRecording")
@@ -220,14 +271,28 @@ def build_frame_nso():
     adr(2, index)
     emit(0xB9400042)  # ldr w2, [x2]
     blr(17)
+
+    for handle in (handles, handles + 8):
+        lookup("nvnDeviceFinalizeCommandHandle")
+        adr(0, device)
+        adr(1, handle)
+        emit(0xF9400021)  # ldr x1, [x1]
+        blr(17)
+    for prefix, obj in (("CommandBuffer", command), ("Window", window), ("Texture", texture),
+                        ("MemoryPool", pool), ("Queue", queue), ("Device", device)):
+        call(f"nvn{prefix}Finalize", ((0, obj),))
+
     emit(0xD40000E1)  # svc #7
     emit(0xD65F03C0)  # ret
 
-    extra_data = bytearray(0x180 - 0x90)
-    struct.pack_into("<i", extra_data, index - 0x1090, -1)
-    struct.pack_into("<4f", extra_data, first_color - 0x1090, 32 / 255, 0, 192 / 255, 1)
-    struct.pack_into("<4f", extra_data, second_color - 0x1090, 0, 128 / 255, 0, 0)
-    return build_nso(code, 0x604, rodata, extra_data)
+    if cursor > fail or rodata_base + len(rodata) > data_base:
+        raise ValueError("NVN fixture sections overlap")
+    extra_base = data_base + 0x90
+    extra_data = bytearray(pool_storage + pool_bytes - extra_base)
+    struct.pack_into("<i", extra_data, index - extra_base, -1)
+    struct.pack_into("<4f", extra_data, first_color - extra_base, 32 / 255, 0, 192 / 255, 1)
+    struct.pack_into("<4f", extra_data, second_color - extra_base, 0, 128 / 255, 0, 0)
+    return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base)
 
 
 if __name__ == "__main__":

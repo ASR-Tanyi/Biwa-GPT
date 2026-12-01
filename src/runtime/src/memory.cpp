@@ -37,7 +37,7 @@ GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, st
     const auto region = std::prev(after);
     const auto& info = region->second;
     if (address >= info.end || size > info.end - address ||
-        (static_cast<unsigned>(info.access) & static_cast<unsigned>(access)) == 0) {
+        (static_cast<unsigned>(info.access) & static_cast<unsigned>(access)) != static_cast<unsigned>(access)) {
         return regions_.end();
     }
     return region;
@@ -64,6 +64,10 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
         std::memcpy(bytes.data() + (address - region->first), data.data(), data.size());
     }
     return true;
+}
+
+bool GuestMemory::CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const {
+    return access != GuestAccess::kNone && Find(address, size, access) != regions_.end();
 }
 
 bool GuestMemory::Fetch(std::uint64_t pc, std::uint32_t& word) const {

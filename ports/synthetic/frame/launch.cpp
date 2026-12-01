@@ -35,10 +35,7 @@ int main(int argc, char** argv) {
     try {
         const auto mode = argc == 3 ? FrameMode::kOffscreen : kDefaultMode;
         biwa::runtime::BootOptions options;
-        NvnFrame port(mode, {
-            .device = options.base + 0x1100, .queue = options.base + 0x1108, .window = options.base + 0x1110,
-            .command_buffer = options.base + 0x1118, .texture = options.base + 0x1120,
-        });
+        NvnFrame port(mode);
         options.port_data = &port;
         options.thunk_base = UINT64_C(0x7fff100000);
         options.thunks = NvnFrame::Thunks();

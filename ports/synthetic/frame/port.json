@@ -3,17 +3,17 @@
   "title_id": "0000000000000000",
   "revisions": [
     {
-      "version": "frame-2",
+      "version": "frame-3",
       "modules": {
         "main": {
           "build_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-          "sha256": "2fa6a210e875cf70cca0b0c9bde493b9f2df933d687e922bd8df2cbb29e72bf2"
+          "sha256": "44fb626f04cb19e742e45c83e96e1785d33d7b36317f20079661434f5287b702"
         }
       },
       "takeovers": [
         {
           "module": "main",
-          "offset": "0x600",
+          "offset": "0xf00",
           "callback": "biwa_port_nvn_bootstrap",
           "with_context": true
         }
