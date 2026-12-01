@@ -1,0 +1,77 @@
+# Biwa architecture
+
+Biwa builds native Windows x64 executables from Nintendo Switch AArch64 programs. A shared recompiler and runtime support ports for multiple games. Each port supplies version-specific analysis hints, patches, hooks, and host replacements for its own game. The player builds one executable per game from locally supplied inputs.
+
+## Layout and dependencies
+
+| Component | Responsibility |
+| --- | --- |
+| Input and workspace | Read prepared ExeFS modules and local RomFS data. Produce a versioned manifest of title identity, module identities, layout, and content digests. Keep extraction behind this boundary so a module-only build can use the same pipeline. |
+| AArch64 core | Decode ARMv8-A EL0 instructions and define their effects on registers, memory, flags, and the FP environment. Share typed lowering between the interpreter and the C emitter. |
+| Analysis and lifter | Parse NSO and NRO modules. Discover functions from symbols, unwind data, relocations, direct branches, coverage, and port hints. Emit C and a guest-address-to-native-entry table. |
+| Build driver | Validate a workspace against a selected port revision, generate binding tables, and compile C, runtime libraries, and port code into one Windows x64 PE with llvm-mingw. |
+| Runtime | Own guest address space, loading, relocation, TLS, execution, dispatch, threads, handles, SVCs, and IPC. Supply the ABI used by generated C and ports. |
+| Windows backends | Implement NVN on Vulkan, presentation in Win32, audio through WASAPI, and input through XInput and keyboard. Keep platform headers behind the backend boundary. |
+| Ports | Own title and revision selection, versioned metadata, C or C++ hooks, and per-title bring-up tests. A port can live in its own repository and pin the Biwa revision it builds with. |
+
+```mermaid
+flowchart TD
+  Input["Local ExeFS and RomFS"] --> Workspace["Workspace manifest"]
+  Workspace --> Lift["Analyze and emit C"]
+  Port["Port profile and hooks"] --> Lift
+  Port --> Build["Compile and link"]
+  Lift --> Build
+  Runtime["Shared runtime and Windows backends"] --> Build
+  Build --> Game["Native Windows x64 executable"]
+  Workspace --> Game
+```
+
+Generated C depends on C17 ABI headers. The analysis and CLI use C++23. The runtime depends on the shared CPU definitions and host backend interfaces. Title, revision, and offset checks belong to the port loader. Shared SVC, service, and graphics behavior belongs to the core when it models console behavior.
+
+## CPU, loader, and dispatch
+
+- Keep an explicit CPU state per guest thread. It holds the GPRs, SP, PC, NZCV, FP/SIMD state, TLS registers, and exclusive monitor. Materialize the state at hook, dispatch, interpreter, and SVC boundaries. Keep guest call/return semantics, including `X30`, independent of the host stack.
+- Use module-relative offsets for analysis and metadata. At runtime map them through the loaded module table to guest virtual addresses. Represent guest addresses as integers and route memory access through the runtime's checked address space. Publish executable mappings and their dispatch entries together, and invalidate both when an NRO unloads.
+- Read NSO/NRO segment layout, MOD0, dynamic symbols and relocations, and unwind info. Validate ranges before analysis or mapping. Prefer explicit, traceable entry evidence. Preserve uncertain indirect branches for runtime dispatch and record where analysis inferred a jump table.
+- Emit one C entry per guest function initially. Same-module calls can link directly when the target is stable across loading, hooks and replacement dispatch. Imports and indirect transfers resolve against the active module table. Carry the expected guest return PC across host calls so non-local guest control flow can resume at the correct dispatch boundary.
+- Use an interpreter for valid executable guest addresses that lack compiled coverage. Record module identity and offset so a later build can add those entries. Trap invalid addresses, undefined encodings, and unsupported behavior with a reason, guest PC, and module offset. The loader owns relocation or delegates a specific relocation to guest `rtld`; each relocation must have one owner.
+
+## Port contract
+
+The production profile is a versioned JSON file. A port declares the title ID and supported revisions by module name and exact build ID. The workspace manifest records digests of the specific inputs used for generation, and the launcher checks them before loading code or data. A revision selects its own hints, patches and bindings. The build rejects missing modules, mismatched revisions, duplicate bindings, unknown fields, and out-of-range or unaligned instruction offsets. An instruction patch declares the original words it expects and applies to the same private image for both the emitter and interpreter.
+
+| Profile field | Role |
+| --- | --- |
+| `schema_version`, `title_id`, `revisions` | Select compatible revisions and bind them to concrete module identities. |
+| `entries`, `data_ranges`, `jump_tables`, `nros` | Guide analysis and enumerate optional code modules stored in RomFS. |
+| `hooks` | Run a named C ABI callback before the guest instruction at a module-relative offset in both execution paths. |
+| `takeovers` | Replace a guest function at a validated entry or a uniquely resolved symbol. Dispatch resolves the replacement before entering its body. |
+| `patches`, `runtime` | Apply checked instruction edits and declared runtime options for the selected revision. |
+
+For example, a port can bind a frame-pacing hook to one instruction in `main` and replace an internal movie decoder at a known entry. Hooks can inspect and modify CPU state and access guest memory through runtime helpers. A pre-instruction hook continues at the bound instruction. A takeover observes the AArch64 calling convention and returns through the same guest return path as emitted code. Keep host callbacks trusted and link them with the port. Publish a versioned C ABI when the first real port needs it. Keep compatibility explicit in generated module descriptors and port bindings.
+
+## Runtime and backends
+
+Start with a headless runtime so loader, CPU, and SVC failures are reproducible before graphics enters the picture. Add address mapping, basic process and thread state, and handles first. Parse HIPC/CMIF/TIPC once and route requests to services. Start with filesystem, settings, time, applet and HID behavior that the first port reaches. At an unsupported call, report the SVC number or service and command ID, the guest caller, and the selected revision.
+
+Translate the NVN API at its guest ABI and keep Vulkan resources in the graphics backend. Retain a guest-visible model for queues, memory pools, resource lifetime and synchronization. Where a port reaches a Maxwell shader, translate it to SPIR-V and version local caches by the shader, behavior-affecting state, backend version and device. Grow audio, input, movies, saves and DLC from observed title requirements.
+
+## Implementation order
+
+| Milestone | Acceptance |
+| --- | --- |
+| M0. Native synthetic function | Reuse Biwa's decoder and typed lowering to emit C for one integer-only synthetic function. Link the same output against two compiled port configurations and prove both a pre-instruction hook and an entry takeover work. Reject a stale fixture identifier and unsupported instructions. |
+| M1. Module-aware lift and build | Bring over NSO, MOD0, and CFG analysis from Biwa. Load a synthetic NSO, validate a JSON revision, compile direct and indirect guest calls, and match interpreter results on synthetic tests. |
+| M2. Headless module boot | Add checked mappings and fallback dispatch. Boot a small homebrew program through module load, relocation, and an observable SVC. Record missed offsets and show they are compiled on rebuild. |
+| M3. First title and first frame | Choose one title and exact revision. Reach its main entry and then present one Vulkan frame on Windows. Use a Win32 surface and add services and NVN calls as the title reaches them. |
+| M4. Compatibility | Reach title screen and gameplay, then verify input, audio and saves. Bring up a second title with its own port, and use it to verify the core boundary. Measure AOT coverage, compile time and frame time before optimizing. |
+
+M0 uses hex-encoded instruction words, a single zero-based guest function, and a compiled C port descriptor with a fixture content fingerprint. JSON, NSO loading, guest memory, and interpreter fallback enter with later milestones. Linux x64 can build and test portable components. Windows x64 is the release target.
+
+## Reuse and verification
+
+The original Biwa already has extraction, an NSO parser and module analysis, a table-driven decoder, a tested interpreter, and typed operand lowering. Its `lift` command reports analysis. This repository starts at the boundary between lowering and executable code, then adopts module analysis and the interpreter with their tests as the loader and emitter can use them. When importing code, keep its notices and record its source revision. The original semantics include direct host-pointer memory access. Bring memory instructions into the checked address space before enabling them in either execution path. Preserve differential tests against the interpreter and Unicorn as coverage grows. [Original Biwa design and implementation](https://github.com/ASR-Tanyi/Biwa/tree/dbc15bb86e83720f61a0eb0dc0ef5ef8f85cc90e)
+
+N64Recomp and XenonRecomp show how literal translation, address-driven dispatch, and per-port analysis metadata can work in an ahead-of-time pipeline. Biwa targets AArch64 and owns the Switch-facing runtime as part of its shared core. [N64Recomp](https://github.com/N64Recomp/N64Recomp) · [XenonRecomp](https://github.com/hedge-dev/XenonRecomp)
+
+Keep retail binaries, assets, keys, firmware, lifted retail C, shader records, and generated game executables local. Use synthetic or redistributable homebrew fixtures in CI.
