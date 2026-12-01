@@ -25,7 +25,7 @@ std::vector<Entry> SeedEntries(const Module& module) {
     add(module.text.begin, EntrySource::kModuleEntry, module.text.begin);
     for (std::size_t i = 0; i < module.symbols.size(); ++i) {
         const Symbol& symbol = module.symbols[i];
-        if (symbol.defined && symbol.type == kSymbolFunction) {
+        if (symbol.defined && symbol.section < kFirstSpecialSection && symbol.type == kSymbolFunction) {
             add(symbol.value, EntrySource::kSymbol, i);
         }
     }
@@ -38,7 +38,8 @@ std::vector<Entry> SeedEntries(const Module& module) {
             add(target, EntrySource::kRelocation, relocation.offset);
         } else if ((relocation.type == kRelocAbs64 || relocation.type == kRelocGlobDat ||
                     relocation.type == kRelocJumpSlot) &&
-                   relocation.symbol < module.symbols.size() && module.symbols[relocation.symbol].defined) {
+                   relocation.symbol < module.symbols.size() && module.symbols[relocation.symbol].defined &&
+                   module.symbols[relocation.symbol].section < kFirstSpecialSection) {
             add(module.symbols[relocation.symbol].value + target, EntrySource::kRelocation, relocation.offset);
         }
     }

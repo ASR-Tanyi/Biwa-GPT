@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -29,16 +30,13 @@
 //     Value ReadXsp(unsigned n);    // SP for 31
 //     Value ReadFlags();            // NZCV in bits 31..28
 //     template <class R, class... P, class... A> Value Call(Semantic<R (*)(P...)>, A... args);
-//     template <class... P, class... A> void Do(Semantic<void (*)(P...)>, A... args);  // a store
 //     void WriteX(unsigned d, Value value);    // discarded for 31
 //     void WriteXsp(unsigned d, Value value);  // SP for 31
 //     void WriteFlags(Value value);
 //     void Commit();                // the end of the instruction
-// A call's arguments are Values or decode-time constants (register-independent: immediates,
-// field values). Every read comes before the instruction's first write, so a destination that
-// is also a source is read before it changes in every backend. Calls have no effect but their
-// value, apart from reading memory; Do is for calls made for their effect (stores), and no form
-// both reads and writes memory, so a backend may read memory when it writes the value read.
+// A call's arguments are Values or decode-time constants. Calls compute values without side
+// effects. Memory backends also provide Load, Store, LoadPair and StorePair. Memory operations
+// run before the register writes so a checked backend can suppress writeback after a fault.
 
 namespace biwa::a64 {
 
@@ -57,8 +55,8 @@ enum class Lowered : std::uint8_t {
     kOther,      // a form this layer does not lower (yet): control flow, system, exclusives, SIMD&FP
 };
 
-// A backend that carries the operations out on a BiwaCpu.
-struct CpuBackend {
+// Evaluates register operations on a BiwaCpu.
+struct RegisterBackend {
     struct Value {
         std::uint64_t bits;
     };
@@ -76,11 +74,6 @@ struct CpuBackend {
         return Value{static_cast<std::uint64_t>(semantic.fn(static_cast<Params>(Unwrap(args))...))};
     }
 
-    template <class... Params, class... Args>
-    void Do(Semantic<void (*)(Params...)> semantic, Args... args) {
-        semantic.fn(static_cast<Params>(Unwrap(args))...);
-    }
-
     void WriteX(unsigned d, Value value) const { sem_set_x(cpu, d, value.bits); }
     void WriteXsp(unsigned d, Value value) const { sem_set_xsp(cpu, d, value.bits); }
     void WriteFlags(Value value) const { cpu->nzcv = static_cast<std::uint32_t>(value.bits); }
@@ -91,6 +84,26 @@ struct CpuBackend {
     template <class T>
     static T Unwrap(T constant) {
         return constant;
+    }
+};
+
+// The original interpreter operates on an identity-mapped guest address space.
+struct CpuBackend : RegisterBackend {
+    Value Load(Value address, unsigned size, unsigned opc) const {
+        return {sem_load(address.bits, size, opc)};
+    }
+
+    void Store(Value address, unsigned size, Value value) const {
+        sem_store(address.bits, size, value.bits);
+    }
+
+    std::array<Value, 2> LoadPair(Value address, unsigned size, unsigned opc) const {
+        return {Load(address, size, opc), Load({address.bits + (1u << size)}, size, opc)};
+    }
+
+    void StorePair(Value address, unsigned size, Value low, Value high) const {
+        Store(address, size, low);
+        Store({address.bits + (1u << size)}, size, high);
     }
 };
 
@@ -132,17 +145,6 @@ struct CallWriter {
         ((call.text += separator, call.text += Argument(args, call.reads), separator = ", "), ...);
         call.text += ')';
         return call;
-    }
-
-    template <class... Params, class... Args>
-    void Do(Semantic<void (*)(Params...)> semantic, const Args&... args) {
-        static_assert(sizeof...(Params) == sizeof...(Args));
-        std::uint64_t reads = 0;
-        text += semantic.name;
-        text += '(';
-        std::string_view separator;
-        ((text += separator, text += Argument(args, reads), separator = ", "), ...);
-        text += ");\n";
     }
 
     void WriteX(unsigned d, Value value) {
@@ -640,9 +642,9 @@ typename B::Value Offset(B& b, const typename B::Value& base, std::int64_t offse
 template <class B>
 void GeneralAccess(B& b, unsigned size, unsigned opc, unsigned t, const typename B::Value& address) {
     if (opc == 0) {
-        b.Do(BIWA_SEM(sem_store), address, size, b.ReadX(t));
+        b.Store(address, size, b.ReadX(t));
     } else {
-        b.WriteX(t, b.Call(BIWA_SEM(sem_load), address, size, opc));
+        b.WriteX(t, b.Load(address, size, opc));
     }
 }
 
@@ -652,17 +654,14 @@ inline bool GeneralUnallocated(unsigned size, unsigned opc, bool has_prefetch) {
     return (size >= 2 && opc == 3) || (size == 3 && opc == 2 && !has_prefetch);
 }
 
-// LDR, LDRSW and PRFM (literal), from the instruction's address.
+// LDR and LDRSW (literal), from the instruction's address.
 template <class B>
 Lowered LoadLiteral(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     const Fields f{op, word};
-    const std::uint64_t address = pc + (SignExtend(f('i'), 19) << 2);
-    if (op == Op::LDR_lit_gen) {
-        b.WriteX(f('t'), b.Call(BIWA_SEM(sem_load), address, (word >> 30) == 0 ? 2u : 3u, 1u));
-    } else if (op == Op::LDRSW_lit) {
-        b.WriteX(f('t'), b.Call(BIWA_SEM(sem_load), address, 2u, 2u));
-    }
-    return Lowered::kDone;  // PRFM: a hint, nothing to do
+    const auto address = b.PcAddress(pc + (SignExtend(f('i'), 19) << 2));
+    const unsigned size = (word >> 30) == 1 ? 3 : 2;
+    b.WriteX(f('t'), b.Load(address, size, op == Op::LDRSW_lit ? 2u : 1u));
+    return Lowered::kDone;
 }
 
 // STR / LDR (immediate) on a general register: the unsigned offset (`scaled`), unscaled,
@@ -729,21 +728,15 @@ Lowered GeneralPair(B& b, Op op, std::uint32_t word) {
     const bool postindex = !no_allocate && mode == 1;
     const unsigned size = opc == 2 ? 3 : 2;
     const auto offset = static_cast<std::int64_t>(SignExtend(f('i'), 7) << size);
-    const std::int64_t first = postindex ? 0 : offset;
-    const std::int64_t second = first + (std::int64_t{1} << size);
     const auto base = b.ReadXsp(f('n'));
+    const auto address = Offset(b, base, postindex ? 0 : offset);
     if (load) {
-        const unsigned extend = opc == 1 ? 2 : 1;  // LDPSW sign-extends
-        const auto low = b.Call(BIWA_SEM(sem_load), Offset(b, base, first), size, extend);
-        const auto high = b.Call(BIWA_SEM(sem_load), Offset(b, base, second), size, extend);
-        // Rt is written last: LDP with Rt == Rt2 is CONSTRAINED UNPREDICTABLE, and this matches Unicorn.
+        const auto [low, high] = b.LoadPair(address, size, opc == 1 ? 2u : 1u);
+        // Match the original interpreter's order for constrained-unpredictable register overlap.
         b.WriteX(f('u'), high);
         b.WriteX(f('t'), low);
     } else {
-        const auto low = b.ReadX(f('t'));
-        const auto high = b.ReadX(f('u'));
-        b.Do(BIWA_SEM(sem_store), Offset(b, base, first), size, low);
-        b.Do(BIWA_SEM(sem_store), Offset(b, base, second), size, high);
+        b.StorePair(address, size, b.ReadX(f('t')), b.ReadX(f('u')));
     }
     if (writeback) {
         b.WriteXsp(f('n'), Offset(b, base, offset));
@@ -752,34 +745,27 @@ Lowered GeneralPair(B& b, Op op, std::uint32_t word) {
 }
 
 template <class B>
-Lowered LowerForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
-    switch (op) {
-        case Op::LDR_lit_gen:
-        case Op::LDRSW_lit:
-        case Op::PRFM_lit:
+Lowered LowerMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+    switch (ClassifyGeneralMemory(op)) {
+        case GeneralMemoryForm::kHint:
+            return Lowered::kDone;
+        case GeneralMemoryForm::kLiteral:
             return LoadLiteral(b, op, word, pc);
-        case Op::PRFM_imm:
-        case Op::PRFM_unscaled_imm:
-            return Lowered::kDone;  // hints
-        case Op::STURx_LDURx:
-        case Op::STTRB:
-        case Op::LDTRB:
-        case Op::LDTRSB:
-        case Op::STTRH:
-        case Op::LDTRH:
-        case Op::LDTRSH:
-        case Op::STTR:
-        case Op::LDTR:
-        case Op::LDTRSW:
-        case Op::STRx_LDRx_imm_1:
-        case Op::STRx_LDRx_imm_2:
+        case GeneralMemoryForm::kImmediate:
             return GeneralImmediate(b, op, word);
-        case Op::STRx_reg:
-        case Op::LDRx_reg:
+        case GeneralMemoryForm::kRegisterOffset:
             return GeneralRegisterOffset(b, op, word);
-        case Op::STNP_LDNP_gen:
-        case Op::STP_LDP_gen:
+        case GeneralMemoryForm::kPair:
             return GeneralPair(b, op, word);
+        case GeneralMemoryForm::kOther:
+            return Lowered::kOther;
+    }
+    return Lowered::kOther;
+}
+
+template <class B>
+Lowered LowerRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+    switch (op) {
         case Op::ADR:
         case Op::ADRP:
             return PcRelative(b, op, word, pc);
@@ -877,10 +863,19 @@ Lowered LowerForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
 
 }  // namespace lowering_detail
 
-// Lowers `word`, of form `op`, at guest address `pc`.
+// Lowers register forms without instantiating any memory operations.
 template <class B>
-Lowered Lower(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
-    const Lowered lowered = lowering_detail::LowerForm(b, op, word, pc);
+Lowered LowerRegisters(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+    const auto lowered = lowering_detail::LowerRegisterForm(b, op, word, pc);
+    if (lowered == Lowered::kDone) {
+        b.Commit();
+    }
+    return lowered;
+}
+
+template <class B>
+Lowered LowerMemory(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+    const auto lowered = lowering_detail::LowerMemoryForm(b, op, word, pc);
     if (lowered == Lowered::kDone) {
         b.Commit();
     }

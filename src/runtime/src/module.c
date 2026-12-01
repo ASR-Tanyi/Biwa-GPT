@@ -100,31 +100,6 @@ BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t
     return biwa_nso_execute(program, cpu, &context, return_pc, max_blocks);
 }
 
-BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, uint32_t word) {
-    if (!biwa_nso_is_load_store(word)) {
-        return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
-    }
-    const unsigned size = word >> 30;
-    const unsigned bytes = 1u << size;
-    const unsigned reg = word & 31;
-    const uint64_t offset = ((word >> 10) & 0xfff) << size;
-    const uint64_t address = sem_xsp(cpu, (word >> 5) & 31) + offset;
-    if ((word >> 22) & 1) {
-        uint64_t value = 0;
-        if (context->read && context->read(context->state, address, &value, bytes)) {
-            sem_set_x(cpu, reg, value);
-            return BIWA_NSO_OK;
-        }
-    } else {
-        const uint64_t value = sem_x(cpu, reg);
-        if (context->write && context->write(context->state, address, &value, bytes)) {
-            return BIWA_NSO_OK;
-        }
-    }
-    context->fault_address = address;
-    return BIWA_NSO_MEMORY_FAULT;
-}
-
 BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number) {
     sem_clrex(cpu);
     context->svc = number;

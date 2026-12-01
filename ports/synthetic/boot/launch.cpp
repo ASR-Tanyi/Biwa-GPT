@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -8,6 +9,18 @@
 #include "biwa/runtime/boot.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
+
+namespace {
+
+BiwaNsoResult Tick(BiwaCpu* cpu, BiwaNsoContext*) {
+    cpu->x[9] = 1;
+    return BIWA_NSO_OK;
+}
+
+constexpr std::array<BiwaGuestThunk, 1> kThunks{Tick};
+constexpr std::array kImports{biwa::runtime::BootImport{"biwa_fixture_tick", 0}};
+
+}  // namespace
 
 int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) {
@@ -22,7 +35,9 @@ int main(int argc, char** argv) {
             std::cerr << "The coverage output must differ from the input NSO\n";
             return 2;
         }
-        const auto report = biwa::runtime::BootNso(input, biwa_nso_program);
+        const auto report = biwa::runtime::BootNso(input, biwa_nso_program, {
+            .thunk_base = UINT64_C(0x7fff100000), .thunks = kThunks, .imports = kImports,
+        });
         if (!report) {
             std::cerr << report.error() << '\n';
             return 1;
@@ -38,6 +53,10 @@ int main(int argc, char** argv) {
         const auto pc = report->cpu.pc;
         if (report->result == BIWA_NSO_SUPERVISOR_CALL) {
             if (report->svc == biwa::runtime::kSvcExitProcess) {
+                if (report->cpu.x[9] != 1) {
+                    std::cerr << "The guest did not call its imported function\n";
+                    return 1;
+                }
                 std::cout << std::format("ExitProcess x0={} interpreted={}\n", report->cpu.x[0],
                                          report->interpreted_instructions);
                 return 0;

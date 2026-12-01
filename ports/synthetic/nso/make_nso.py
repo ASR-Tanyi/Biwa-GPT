@@ -70,20 +70,23 @@ def build_boot_nso():
         0x48: 0xF9400060,  # ldr x0, [x3]
         0x4C: 0xF9400443,  # ldr x3, [x2, #8]
         0x50: 0xF9400064,  # ldr x4, [x3]
-        0x54: 0xB50001A4,  # cbnz x4, 0x88
-        0x58: 0xF940C044,  # ldr x4, [x2, #0x180]
-        0x5C: 0xB5000164,  # cbnz x4, 0x88
-        0x60: 0xD10043FF,  # sub sp, sp, #16
-        0x64: 0xF90003E0,  # str x0, [sp]
-        0x68: 0xF94003E0,  # ldr x0, [sp]
-        0x6C: 0x910043FF,  # add sp, sp, #16
+        0x54: 0xB50001E4,  # cbnz x4, 0x90
+        0x58: 0xF9414044,  # ldr x4, [x2, #0x280]
+        0x5C: 0xB50001A4,  # cbnz x4, 0x90
+        0x60: 0xA9BF0FE0,  # stp x0, x3, [sp, #-16]!
+        0x64: 0xA8C11FE0,  # ldp x0, x7, [sp], #16
+        0x68: 0x98003D45,  # ldrsw x5, 0x810
+        0x6C: 0x9345FCA5,  # asr x5, x5, #5
         0x70: 0xD13D8041,  # sub x1, x2, #0xf60
         0x74: 0xD63F0020,  # blr x1
-        0x78: 0xD40000E1,  # svc #7
-        0x7C: 0xD65F03C0,  # ret
-        0x88: 0xD4000021,  # svc #1 (reported if a BSS or relocated load differs)
-        0x8C: 0xD65F03C0,  # ret
-        0xA0: 0xF940C044,  # ldr x4, [x2, #0x180]
+        0x78: 0xF9400841,  # ldr x1, [x2, #0x10] (import slot)
+        0x7C: 0xB4000041,  # cbz x1, 0x84
+        0x80: 0xD63F0020,  # blr x1
+        0x84: 0xD40000E1,  # svc #7
+        0x88: 0xD65F03C0,  # ret
+        0x90: 0xD4000021,  # svc #1 (reported if a BSS or relocated load differs)
+        0x94: 0xD65F03C0,  # ret
+        0xA0: 0xF8657864,  # ldr x4, [x3, x5, lsl #3]
         0xA4: 0xB1000800,  # adds x0, x0, #2
         0xA8: 0xD65F03C0,  # ret
     }
@@ -93,24 +96,34 @@ def build_boot_nso():
     mod0 = 8
     struct.pack_into("<I", text, 4, mod0)
     struct.pack_into(
-        "<4s6i", text, mod0, b"MOD0", 0x1020 - mod0, 0x1180 - mod0,
-        0x1190 - mod0, 0x1100 - mod0, 0x1100 - mod0, 0x1180 - mod0
+        "<4s6i", text, mod0, b"MOD0", 0x1020 - mod0, 0x1290 - mod0,
+        0x12A0 - mod0, 0x1100 - mod0, 0x1100 - mod0, 0x1280 - mod0
     )
 
-    data = bytearray(0x180)
+    data = bytearray(0x280)
+    names = b"\0biwa_fixture_tick\0fixture_data\0fixture_absolute\0"
+    data[0x180:0x180 + len(names)] = names
+    # Symbol 1 is a weak function import. Symbols 2 and 3 are local and absolute data definitions.
+    struct.pack_into("<IBBHQQ", data, 0x138, names.index(b"biwa_fixture_tick"), 0x22, 0, 0, 0, 0)
+    struct.pack_into("<IBBHQQ", data, 0x150, names.index(b"fixture_data"), 0x11, 0, 1, 0x800, 8)
+    struct.pack_into("<IBBHQQ", data, 0x168, names.index(b"fixture_absolute"), 0x11, 0, 0xFFF1, 0x40, 0)
+
     # RELA names its addend. RELR uses the initial word at the relocation target.
     struct.pack_into("<Q", data, 0x08, 0x808)
-    struct.pack_into("<QQq", data, 0x110, 0x1000, 1027, 0x800)
-    struct.pack_into("<Q", data, 0x128, 0x1008)
+    struct.pack_into("<QQq", data, 0x1E0, 0x1000, 1027, 0x800)
+    struct.pack_into("<QQq", data, 0x1F8, 0x1018, (2 << 32) | 1025, 8)
+    struct.pack_into("<QQq", data, 0x210, 0x1278, (3 << 32) | 257, -8)
+    struct.pack_into("<Q", data, 0x230, 0x1008)
+    struct.pack_into("<QQq", data, 0x240, 0x1010, (1 << 32) | 1026, 0)
     dynamic = [
-        (4, 0x1100), (5, 0x10F8), (6, 0x10E0), (10, 1), (11, 24),
-        (7, 0x1110), (8, 24), (9, 24), (36, 0x1128), (35, 8), (37, 8), (0, 0),
+        (4, 0x11C0), (5, 0x1180), (6, 0x1120), (10, len(names)), (11, 24),
+        (7, 0x11E0), (8, 72), (9, 24), (36, 0x1230), (35, 8), (37, 8),
+        (23, 0x1240), (2, 24), (20, 7), (0, 0),
     ]
     for index, (tag, value) in enumerate(dynamic):
         struct.pack_into("<QQ", data, 0x20 + index * 16, tag, value)
-    struct.pack_into("<4I", data, 0x100, 1, 1, 0, 0)
-    return pack_nso(text, struct.pack("<QQ", 40, 0), data, 0x800, 0x1000, 0x10)
-
+    struct.pack_into("<2I", data, 0x1C0, 1, 4)  # DT_HASH supplies the dynamic symbol count.
+    return pack_nso(text, struct.pack("<QQi", 40, 0, -32), data, 0x800, 0x1000, 0x40)
 
 def build_frame_nso():
     rodata_base, data_base = 0x1000, 0x2000

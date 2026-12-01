@@ -3,11 +3,11 @@
   "title_id": "0000000000000000",
   "revisions": [
     {
-      "version": "boot-1",
+      "version": "boot-2",
       "modules": {
         "main": {
           "build_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-          "sha256": "8f363e2c52184e51ffae4be90d7808dce1f39d8f6042de13d6a7045a9e33011a"
+          "sha256": "4a1ad08ba689756d26f6c4fde47070c30e8dda6614dcb10ce35c77fbb36ad84f"
         }
       }
     }

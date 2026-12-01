@@ -163,21 +163,20 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                                   kIndent, GuestPc(pc), kIndent, a64::Field(*op, word, 'i'));
             return source;
         }
-        if (biwa_nso_is_load_store(word)) {
+        if (op && a64::ClassifyGeneralMemory(*op) != a64::GeneralMemoryForm::kOther) {
             source += std::format(
                 "{}c->pc = {};\n"
                 "{}const BiwaNsoResult access_{:x} = biwa_nso_load_store(c, ctx, UINT32_C({:#x}));\n"
                 "{}if (access_{:x} != BIWA_NSO_OK) return access_{:x};\n",
                 kIndent, GuestPc(pc), kIndent, pc, word, kIndent, pc, pc);
         } else if (word != 0xd503201f) {  // NOP
-            if (!op || (!a64::IsSharedIntegerOp(*op) && *op != Op::ADR && *op != Op::ADRP)) {
-                const auto name = op ? a64::Info(*op).name : "unknown encoding";
-                throw std::runtime_error(
-                    std::format("unsupported instruction {:#010x} at main+{:#x} ({})", word, pc, name));
-            }
-            const auto code = EmitInteger(*op, word, pc, kIndent, "ctx->base");
+            const auto code = op ? EmitInteger(*op, word, pc, kIndent, "ctx->base")
+                                 : std::unexpected(IntegerEmitError::kUnsupported);
             if (!code) {
-                throw std::runtime_error(std::format("invalid instruction encoding {:#010x} at main+{:#x}", word, pc));
+                const auto kind = code.error() == IntegerEmitError::kInvalidEncoding
+                                      ? "invalid instruction encoding" : "unsupported instruction";
+                const auto name = op ? a64::Info(*op).name : "unknown encoding";
+                throw std::runtime_error(std::format("{} {:#010x} at main+{:#x} ({})", kind, word, pc, name));
             }
             source += *code;
         }

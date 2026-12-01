@@ -40,8 +40,9 @@ struct OpInfo {
 
 const OpInfo& Info(Op op);
 
-// Integer instructions shared by the flat lifter and headless boot.
-bool IsSharedIntegerOp(Op op);
+// The scalar memory forms implemented by the shared lowering layer.
+enum class GeneralMemoryForm { kOther, kHint, kLiteral, kImmediate, kRegisterOffset, kPair };
+GeneralMemoryForm ClassifyGeneralMemory(Op op);
 
 // The instruction form `word` encodes; nullopt if it is unallocated or not an instruction Biwa
 // handles (extensions after ARMv8.0). More specific patterns win over general ones.

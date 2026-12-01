@@ -26,6 +26,10 @@ bool ReadGuest(void* state, std::uint64_t address, void* dest, std::size_t size)
     return static_cast<GuestMemory*>(state)->Read(address, {static_cast<std::byte*>(dest), size});
 }
 
+bool WriteGuest(void* state, std::uint64_t address, const void* data, std::size_t size) {
+    return static_cast<GuestMemory*>(state)->Write(address, {static_cast<const std::byte*>(data), size});
+}
+
 bool TestPermissions() {
     GuestMemory guest;
     const std::array data{std::byte{3}, std::byte{4}};
@@ -39,19 +43,55 @@ bool TestPermissions() {
     return true;
 }
 
+bool TestPairFaults() {
+    constexpr std::uint64_t base = 0x5000;
+    constexpr std::uint32_t store = 0xa9bf0fe0;  // stp x0, x3, [sp, #-16]!
+    constexpr std::uint32_t load = 0xa8c11fe0;   // ldp x0, x7, [sp], #16
+    const std::array<std::uint64_t, 2> initial{1, 2};
+    GuestMemory guest;
+    if (!guest.Map(base, sizeof(initial), kReadWrite, std::as_bytes(std::span(initial)))) {
+        return false;
+    }
+    BiwaNsoContext context{.state = &guest, .read = ReadGuest, .write = WriteGuest};
+    BiwaCpu cpu{};
+    cpu.x[0] = 11;
+    cpu.x[3] = 22;
+    cpu.x[7] = 33;
+    cpu.sp = base + 24;
+    std::array<std::uint64_t, 2> saved{};
+    if (biwa_nso_load_store(&cpu, &context, store) != BIWA_NSO_MEMORY_FAULT || cpu.sp != base + 24 ||
+        context.fault_address != base + 8 ||
+        !guest.Read(base, std::as_writable_bytes(std::span(saved))) || saved != initial) {
+        std::cerr << "A pair store that crosses a mapping must leave memory and SP intact\n";
+        return false;
+    }
+    cpu.sp = base + 8;
+    if (biwa_nso_load_store(&cpu, &context, load) != BIWA_NSO_MEMORY_FAULT || cpu.sp != base + 8 ||
+        context.fault_address != base + 8 || cpu.x[0] != 11 || cpu.x[7] != 33) {
+        std::cerr << "A pair load that crosses a mapping must leave both destinations and SP intact\n";
+        return false;
+    }
+    return true;
+}
+
 bool TestImage(const std::filesystem::path& path) {
     auto image = biwa::runtime::LoadBootImage(path, biwa_nso_program, kBase);
     if (!image) {
         std::cerr << image.error() << '\n';
         return false;
     }
-    std::array<std::uint64_t, 2> words;
+    std::array<std::uint64_t, 4> words;
+    std::array<std::uint64_t, 2> data_tail{};
     std::uint64_t bss = 1;
     std::uint32_t instruction = 0;
     const std::array write_data{std::byte{0x01}};
     if (!image->Read(kBase + 0x1000, std::as_writable_bytes(std::span(words))) ||
-        words != std::array<std::uint64_t, 2>{kBase + 0x800, kBase + 0x808} ||
-        !image->Read(kBase + 0x1180, std::as_writable_bytes(std::span(&bss, 1))) || bss != 0 ||
+        words != std::array<std::uint64_t, 4>{kBase + 0x800, kBase + 0x808, 0, kBase + 0x808} ||
+        !image->Read(kBase + 0x1278, std::as_writable_bytes(std::span(data_tail))) ||
+        data_tail != std::array<std::uint64_t, 2>{0x38, 0} ||
+        !image->Read(kBase + 0x1290, std::as_writable_bytes(std::span(&bss, 1))) || bss != 0 ||
+        !image->CanAccess(kBase + 0x12bf, 1, GuestAccess::kWrite) ||
+        image->CanAccess(kBase + 0x12c0, 1, GuestAccess::kWrite) ||
         image->Read(kBase + 0x600, std::as_writable_bytes(std::span(&bss, 1))) ||
         image->Write(kBase, write_data) || image->Write(kBase + 0x800, write_data) ||
         !image->Fetch(kBase, instruction) || instruction != 0x14000010 ||
@@ -83,9 +123,12 @@ bool TestBoot(const std::filesystem::path& path) {
         return false;
     }
     if (normal->result != BIWA_NSO_SUPERVISOR_CALL || normal->svc != biwa::runtime::kSvcExitProcess ||
-        normal->cpu.pc != kBase + 0x7c || normal->cpu.x[0] != 42 || normal->cpu.x[2] != kBase + 0x1000 ||
-        normal->interpreted_instructions != 3 || normal->coverage != std::vector<std::uint64_t>{0xa0}) {
-        std::cerr << "Relocating the boot fixture should preserve calls, memory loads, coverage, and the SVC\n";
+        normal->cpu.pc != kBase + 0x88 || normal->cpu.x[0] != 42 || normal->cpu.x[1] != 0 ||
+        normal->cpu.x[2] != kBase + 0x1000 || normal->cpu.x[9] != 0 ||
+        normal->cpu.x[4] != 40 || normal->cpu.x[5] != UINT64_MAX || normal->cpu.x[7] != kBase + 0x808 ||
+        normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 3 ||
+        normal->coverage != std::vector<std::uint64_t>{0xa0}) {
+        std::cerr << "The relocated fixture should preserve pair writeback, signed loads, shifts, coverage, and the SVC\n";
         return false;
     }
     const std::array<BiwaGuestThunk, 1> slots{nullptr};
@@ -104,6 +147,78 @@ bool TestBoot(const std::filesystem::path& path) {
     return true;
 }
 
+BiwaNsoResult Tick(BiwaCpu* cpu, BiwaNsoContext*) {
+    cpu->x[9] = cpu->x[0] + 1;
+    return BIWA_NSO_OK;
+}
+
+bool WriteVariant(const std::filesystem::path& path, std::span<const std::byte> image, BiwaNsoProgram& program) {
+    const auto digest = biwa::Sha256Of(image);
+    std::memcpy(program.sha256, digest.data(), digest.size());
+    return biwa::WriteFileAtomic(path, image).has_value();
+}
+
+bool TestInvalidBss(const std::filesystem::path& path, const std::filesystem::path& temporary) {
+    auto image = biwa::ReadFileBytes(path);
+    constexpr std::size_t bss_size_field = 0x3c;
+    const std::uint32_t short_tail = 0x10;
+    if (!image || image->size() < bss_size_field + sizeof(short_tail)) {
+        return false;
+    }
+    std::memcpy(image->data() + bss_size_field, &short_tail, sizeof(short_tail));
+    auto program = biwa_nso_program;
+    if (!WriteVariant(temporary, *image, program)) {
+        return false;
+    }
+    const auto boot = biwa::runtime::LoadBootImage(temporary, program, kBase);
+    if (boot || boot.error().code() != biwa::Errc::kCorrupt ||
+        !boot.error().message().contains("zero-fill range")) {
+        std::cerr << "The loader should reject MOD0 BSS beyond the header's writable tail\n";
+        return false;
+    }
+    return true;
+}
+
+bool TestImports(const std::filesystem::path& path, const std::filesystem::path& temporary) {
+    constexpr std::uint64_t thunk_base = 0x400000;
+    constexpr std::array<BiwaGuestThunk, 2> thunks{nullptr, Tick};
+    constexpr biwa::runtime::BootImport binding{"biwa_fixture_tick", 1};
+    const biwa::runtime::BootOptions options{
+        .base = kBase, .thunk_base = thunk_base, .thunks = thunks, .imports = std::span(&binding, 1),
+    };
+    auto image = biwa::ReadFileBytes(path);
+    // The uncompressed fixture lays out its header, text, rodata, then data. Change the first
+    // import's st_info to STB_GLOBAL | STT_FUNC so boot requires a binding.
+    constexpr std::size_t symbol_info = 0x100 + 0xb0 + 0x14 + 0x13c;
+    if (!image || image->size() <= symbol_info) {
+        return false;
+    }
+    (*image)[symbol_info] = std::byte{0x12};
+    BiwaNsoProgram program = biwa_nso_program;
+    if (!WriteVariant(temporary, *image, program)) {
+        return false;
+    }
+
+    const auto unbound = biwa::runtime::BootNso(temporary, program, {.base = kBase});
+    const auto bound = biwa::runtime::BootNso(temporary, program, options);
+    if (unbound || unbound.error().code() != biwa::Errc::kNotFound ||
+        !unbound.error().message().contains("biwa_fixture_tick") ||
+        !bound || bound->result != BIWA_NSO_SUPERVISOR_CALL || bound->svc != biwa::runtime::kSvcExitProcess ||
+        bound->cpu.x[1] != thunk_base + 4 || bound->cpu.x[9] != 43) {
+        std::cerr << "A strong import should require an explicit binding and dispatch to its guest slot\n";
+        return false;
+    }
+    constexpr std::array duplicates{binding, binding};
+    auto invalid = options;
+    invalid.imports = duplicates;
+    const auto duplicate = biwa::runtime::BootNso(temporary, program, invalid);
+    if (duplicate || duplicate.error().code() != biwa::Errc::kInvalidArgument) {
+        std::cerr << "Boot should reject duplicate import bindings\n";
+        return false;
+    }
+    return true;
+}
+
 bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem::path& temporary) {
     auto image = biwa::ReadFileBytes(path);
     constexpr std::size_t kFileOffset = 0x100 + 0xa0;  // .text offset plus the missed entry
@@ -111,23 +226,28 @@ bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem
         std::cerr << "Unable to read the synthetic NSO for the fallback test\n";
         return false;
     }
-    constexpr std::array words{0xf9400004u, 0xf8408444u};  // ldr x4,[x0] and ldr x4,[x2],#8
-    for (const auto word : words) {
+    struct Case {
+        std::uint32_t word;
+        BiwaNsoResult result;
+        std::uint64_t fault;
+    };
+    constexpr Case cases[] = {
+        {0xf9400004, BIWA_NSO_MEMORY_FAULT, 40},  // ldr x4, [x0]
+        {0xf8408404, BIWA_NSO_MEMORY_FAULT, 40},  // ldr x4, [x0], #8
+        {0x3dc00044, BIWA_NSO_UNSUPPORTED_INSTRUCTION, 0},  // ldr q4, [x2]
+    };
+    for (const auto& [word, result, fault] : cases) {
         std::memcpy(image->data() + kFileOffset, &word, sizeof(word));
         BiwaNsoProgram variant = biwa_nso_program;
-        const auto digest = biwa::Sha256Of(*image);
-        std::memcpy(variant.sha256, digest.data(), digest.size());
-        if (!biwa::WriteFileAtomic(temporary, *image)) {
+        if (!WriteVariant(temporary, *image, variant)) {
             std::cerr << "Unable to write the synthetic fallback test input\n";
             return false;
         }
 
         const auto report = biwa::runtime::BootNso(temporary, variant, {.base = kBase});
-        const bool checked_load = word == words.front();
-        const auto expected = checked_load ? BIWA_NSO_MEMORY_FAULT : BIWA_NSO_UNSUPPORTED_INSTRUCTION;
-        if (!report || report->result != expected || report->cpu.pc != kBase + 0xa0 ||
-            report->fault_address != (checked_load ? 40u : 0u) || !report->coverage.empty()) {
-            std::cerr << "Fallback must stop at unmapped accesses and decline unported memory forms\n";
+        if (!report || report->result != result || report->cpu.pc != kBase + 0xa0 || report->cpu.x[0] != 40 ||
+            report->fault_address != fault || !report->coverage.empty()) {
+            std::cerr << "Fallback must leave writeback pending on a fault and decline unported SIMD memory forms\n";
             return false;
         }
     }
@@ -140,5 +260,7 @@ int main(int argc, char** argv) {
     if (argc != 3) {
         return 1;
     }
-    return TestPermissions() && TestImage(argv[1]) && TestBoot(argv[1]) && TestFailedFallback(argv[1], argv[2]) ? 0 : 1;
+    return TestPermissions() && TestPairFaults() && TestImage(argv[1]) && TestBoot(argv[1]) &&
+           TestInvalidBss(argv[1], argv[2]) && TestImports(argv[1], argv[2]) &&
+           TestFailedFallback(argv[1], argv[2]) ? 0 : 1;
 }

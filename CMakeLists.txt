@@ -41,9 +41,9 @@ add_library(biwa_module STATIC src/lift/src/module.cpp)
 target_include_directories(biwa_module PUBLIC src/lift/include)
 target_link_libraries(biwa_module PUBLIC biwa_nx)
 
-add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c)
+add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c src/runtime/src/checked_memory.cpp)
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
-target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers)
+target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
 add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/memory.cpp)
 target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64)
@@ -126,7 +126,7 @@ function(biwa_add_boot suffix)
         set(coverage_args --coverage "${ARGV1}")
     endif()
     add_custom_command(OUTPUT "${generated}"
-        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-1 "${biwa_boot_fixture}"
+        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-2 "${biwa_boot_fixture}"
             "${generated}" ${coverage_args}
         DEPENDS "${biwa_boot_profile}" "${biwa_boot_fixture}" ${biwa_lifter_dependency} ${ARGN}
         VERBATIM)

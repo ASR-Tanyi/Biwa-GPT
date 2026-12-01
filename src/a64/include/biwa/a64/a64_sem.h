@@ -502,19 +502,21 @@ static inline uint64_t sem_sign_extend(uint64_t value, unsigned bits) {
 /* An address: base + offset (an immediate, or an extended and scaled index), modulo 2^64. */
 static inline uint64_t sem_address(uint64_t base, uint64_t offset) { return base + offset; }
 
-/* LDR and its byte, halfword and signed forms on Xt / Wt: the value at `address`. `size` is log2
-   of the access in bytes; `opc` as encoded: 1 zero-extended, 2 sign-extended to 64 bits, 3
-   sign-extended to 32 bits. */
-static inline uint64_t sem_load(uint64_t address, unsigned size, unsigned opc) {
-    const unsigned bytes = 1u << size;
-    uint64_t value = sem_read(address, bytes);
+/* Extend a zero-filled scalar load. `size` is log2(bytes). `opc` is 1 for a zero-extended
+   result, 2 for sign-extension to 64 bits, or 3 for sign-extension to 32 bits. */
+static inline uint64_t sem_extend_loaded(uint64_t value, unsigned size, unsigned opc) {
     if (opc >= 2 && size < 3) {
-        value = sem_sign_extend(value, 8 * bytes);
+        value = sem_sign_extend(value, 8u << size);
         if (opc == 3) {
             value = (uint32_t)value;
         }
     }
     return value;
+}
+
+/* LDR and its byte, halfword and signed forms on Xt / Wt. */
+static inline uint64_t sem_load(uint64_t address, unsigned size, unsigned opc) {
+    return sem_extend_loaded(sem_read(address, 1u << size), size, opc);
 }
 
 /* STR and its byte and halfword forms: the low 1 << size bytes of `value`. */

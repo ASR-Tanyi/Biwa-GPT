@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "biwa/runtime/memory.h"
@@ -13,12 +14,18 @@
 
 namespace biwa::runtime {
 
+struct BootImport {
+    std::string_view symbol;
+    std::size_t thunk;  // Index into BootOptions::thunks.
+};
+
 struct BootOptions {
     std::uint64_t base = UINT64_C(0x7100000000);
     std::uint64_t max_blocks = 100000;
     void* port_data = nullptr;
     std::uint64_t thunk_base = 0;
     std::span<const BiwaGuestThunk> thunks{};
+    std::span<const BootImport> imports{};
 };
 
 struct BootReport {

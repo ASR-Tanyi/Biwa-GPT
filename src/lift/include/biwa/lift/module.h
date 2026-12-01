@@ -24,17 +24,24 @@ struct Range {
 };
 
 // ELF symbol types and bindings the analysis looks at.
+inline constexpr std::uint8_t kSymbolNoType = 0;    // STT_NOTYPE
 inline constexpr std::uint8_t kSymbolFunction = 2;  // STT_FUNC
+inline constexpr std::uint8_t kSymbolTls = 6;       // STT_TLS
+inline constexpr std::uint8_t kSymbolIfunc = 10;    // STT_GNU_IFUNC
 inline constexpr std::uint8_t kBindingLocal = 0;    // STB_LOCAL
+inline constexpr std::uint8_t kBindingWeak = 2;     // STB_WEAK
+inline constexpr std::uint16_t kFirstSpecialSection = 0xff00;  // SHN_LORESERVE
+inline constexpr std::uint16_t kAbsoluteSection = 0xfff1;
 
 // A dynamic symbol (.dynsym).
 struct Symbol {
     std::string name;
-    std::uint64_t value = 0;  // offset from the module's base when defined
+    std::uint64_t value = 0;  // module-relative for ordinary definitions, literal for SHN_ABS
     std::uint64_t size = 0;
     std::uint8_t type = 0;     // STT_*
     std::uint8_t binding = 0;  // STB_*
-    bool defined = false;      // false: imported from another module
+    bool defined = false;
+    std::uint16_t section = 0;  // st_shndx
 };
 
 // AArch64 relocation types.
@@ -71,7 +78,8 @@ struct Module {
     Range text;
     Range rodata;
     Range data;
-    Range bss;
+    Range bss;        // Logical BSS from MOD0.
+    Range zero_fill;  // The NSO header reserves this writable tail after the file-backed data.
     std::uint64_t dynamic = 0;            // .dynamic
     std::vector<Symbol> symbols;          // .dynsym, the null symbol first
     std::vector<Relocation> relocations;  // DT_RELA, DT_RELR, then DT_JMPREL (the PLT's)

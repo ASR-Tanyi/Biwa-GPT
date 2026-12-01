@@ -3,7 +3,7 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
+#include <expected>
 #include <string>
 #include <string_view>
 
@@ -11,8 +11,9 @@
 
 namespace biwa::lift {
 
-// Emit a form with shared typed lowering. Nullopt means a reserved encoding.
-std::optional<std::string> EmitInteger(a64::Op op, std::uint32_t word, std::uint64_t address,
-                                       std::string_view indent, std::string_view pc_base = {});
+enum class IntegerEmitError { kUnsupported, kInvalidEncoding };
+
+std::expected<std::string, IntegerEmitError> EmitInteger(a64::Op op, std::uint32_t word, std::uint64_t address,
+                                                         std::string_view indent, std::string_view pc_base = {});
 
 }  // namespace biwa::lift

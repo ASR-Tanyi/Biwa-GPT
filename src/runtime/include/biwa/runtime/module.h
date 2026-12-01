@@ -64,11 +64,10 @@ BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, Biwa
 /* Standalone zero-based execution for existing module fixtures. */
 BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t return_pc, uint64_t max_blocks);
 
-/* Unsigned scaled immediate LDR/STR on a general register, without writeback. */
-static inline bool biwa_nso_is_load_store(uint32_t word) {
-    return (word & UINT32_C(0x3f800000)) == UINT32_C(0x39000000);
-}
-
+/* Scalar general-register loads, stores and prefetch hints. For a literal load, cpu->pc is its
+   guest instruction address. This helper leaves the PC unchanged. Memory callbacks validate
+   the complete span and leave it unchanged on failure. */
+bool biwa_nso_is_load_store(uint32_t word);
 BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, uint32_t word);
 BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
 

@@ -149,26 +149,36 @@ std::uint32_t Field(Op op, std::uint32_t word, char letter) {
     return value;
 }
 
-bool IsSharedIntegerOp(Op op) {
+GeneralMemoryForm ClassifyGeneralMemory(Op op) {
     switch (op) {
-        case Op::ADD_imm:
-        case Op::ADDS_imm:
-        case Op::SUB_imm:
-        case Op::SUBS_imm:
-        case Op::ADD_shift:
-        case Op::ADDS_shift:
-        case Op::SUB_shift:
-        case Op::SUBS_shift:
-        case Op::AND_imm:
-        case Op::ORR_imm:
-        case Op::EOR_imm:
-        case Op::ANDS_imm:
-        case Op::MOVN:
-        case Op::MOVZ:
-        case Op::MOVK:
-            return true;
+        case Op::PRFM_lit:
+        case Op::PRFM_imm:
+        case Op::PRFM_unscaled_imm:
+            return GeneralMemoryForm::kHint;
+        case Op::LDR_lit_gen:
+        case Op::LDRSW_lit:
+            return GeneralMemoryForm::kLiteral;
+        case Op::STURx_LDURx:
+        case Op::STTRB:
+        case Op::LDTRB:
+        case Op::LDTRSB:
+        case Op::STTRH:
+        case Op::LDTRH:
+        case Op::LDTRSH:
+        case Op::STTR:
+        case Op::LDTR:
+        case Op::LDTRSW:
+        case Op::STRx_LDRx_imm_1:
+        case Op::STRx_LDRx_imm_2:
+            return GeneralMemoryForm::kImmediate;
+        case Op::STRx_reg:
+        case Op::LDRx_reg:
+            return GeneralMemoryForm::kRegisterOffset;
+        case Op::STNP_LDNP_gen:
+        case Op::STP_LDP_gen:
+            return GeneralMemoryForm::kPair;
         default:
-            return false;
+            return GeneralMemoryForm::kOther;
     }
 }
 

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -80,12 +81,12 @@ std::string Emit(const std::vector<std::uint32_t>& words, std::uint64_t image_id
     for (std::size_t i = 0; i + 1 < words.size(); ++i) {
         const std::size_t offset = 4 * i;
         const auto op = biwa::a64::Decode(words[i]);
-        if (!op || !biwa::a64::IsSharedIntegerOp(*op)) {
-            throw std::runtime_error(std::format("unsupported instruction {:#010x} at offset {:#x}", words[i], offset));
-        }
-        const auto statements = biwa::lift::EmitInteger(*op, words[i], offset, "    ");
+        const auto statements = op ? biwa::lift::EmitInteger(*op, words[i], offset, "    ")
+                                   : std::unexpected(biwa::lift::IntegerEmitError::kUnsupported);
         if (!statements) {
-            throw std::runtime_error(std::format("invalid instruction encoding {:#010x} at offset {:#x}", words[i], offset));
+            const auto kind = statements.error() == biwa::lift::IntegerEmitError::kInvalidEncoding
+                                  ? "invalid instruction encoding" : "unsupported instruction";
+            throw std::runtime_error(std::format("{} {:#010x} at offset {:#x}", kind, words[i], offset));
         }
         source += std::format("    biwa_flat_before_instruction(c, port, {:#x});\n", offset);
         source += *statements;
@@ -141,11 +142,26 @@ void InspectNso(const std::filesystem::path& input, bool analyze) {
                                  seg.size, seg.compressed ? " (compressed)" : "");
     }
     const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
+    if (module.zero_fill.Size() != 0) {
+        std::cout << std::format("zero-fill: {} bytes, of which {} bytes are MOD0 BSS\n",
+                                 module.zero_fill.Size(), module.bss.Size());
+    }
     const auto imports = std::ranges::count_if(module.symbols, [](const biwa::lift::Symbol& symbol) {
         return !symbol.defined && !symbol.name.empty();
     });
     std::cout << std::format("MOD0: {} symbols, {} imports, {} relocations, {} unwind entries\n",
                              module.symbols.size(), imports, module.relocations.size(), module.fdes.size());
+    if (!module.relocations.empty()) {
+        std::map<std::uint32_t, std::size_t> counts;
+        for (const auto& relocation : module.relocations) {
+            ++counts[relocation.type];
+        }
+        std::cout << "AArch64 relocation counts";
+        for (const auto& [type, count] : counts) {
+            std::cout << std::format(" {}={}", type, count);
+        }
+        std::cout << '\n';
+    }
     if (analyze) {
         const auto report = biwa::lift::Analyze(module, biwa::lift::SeedEntries(module));
         std::cout << std::format("main: {} functions, {} rejected entries\n",

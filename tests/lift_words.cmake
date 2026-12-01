@@ -4,7 +4,7 @@ file(MAKE_DIRECTORY "${WORK}")
 set(input "${WORK}/in.hex")
 set(output "${WORK}/out.c")
 
-file(WRITE "${input}" "b100041f\n320003e0\n4b000400\nd65f03c0\n")
+file(WRITE "${input}" "b100041f\n320003e0\n4b000400\n9345fc00\nd65f03c0\n")
 execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-words "${input}" "${output}"
     RESULT_VARIABLE status ERROR_VARIABLE err)
 if(NOT status STREQUAL "0")
@@ -28,3 +28,4 @@ check_rejection("14000000\nd65f03c0\n" "unsupported instruction 0x14000000 at of
 check_rejection("d65f03c0\nd65f03c0\n" "unsupported instruction 0xd65f03c0 at offset 0x0")
 check_rejection("52c00000\nd65f03c0\n" "invalid instruction encoding 0x52c00000 at offset 0x0")
 check_rejection("324003e0\nd65f03c0\n" "invalid instruction encoding 0x324003e0 at offset 0x0")
+check_rejection("f9400004\nd65f03c0\n" "unsupported instruction 0xf9400004 at offset 0x0")

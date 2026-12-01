@@ -189,7 +189,8 @@ Result<std::vector<Symbol>> ReadSymbols(const Image& image, const Tags& tags) {
         const auto info = image.Load<std::uint8_t>(at + 4);
         symbol.type = info & 0xF;
         symbol.binding = info >> 4;
-        symbol.defined = image.Load<std::uint16_t>(at + 6) != 0;  // SHN_UNDEF
+        symbol.section = image.Load<std::uint16_t>(at + 6);
+        symbol.defined = symbol.section != 0;  // SHN_UNDEF
         symbol.value = image.Load<std::uint64_t>(at + 8);
         symbol.size = image.Load<std::uint64_t>(at + 16);
     }
@@ -572,6 +573,12 @@ Result<Module> LoadModule(nx::Nso nso) {
     module.rodata = SegmentRange(nso, nx::NsoSegmentKind::kRodata);
     module.data = SegmentRange(nso, nx::NsoSegmentKind::kData);
     module.bss = {mod0.bss_start, mod0.bss_end};
+    module.zero_fill = {module.data.end, module.data.end + nso.bss_size};
+    if (module.zero_fill.end > nx::kMaxNsoImageSize || module.bss.end > module.zero_fill.end ||
+        module.bss.begin > module.bss.end ||
+        (module.bss.Size() != 0 && module.bss.begin < module.zero_fill.begin)) {
+        return Fail(Errc::kCorrupt, "MOD0 BSS falls outside the NSO zero-fill range");
+    }
     module.dynamic = mod0.dynamic;
     module.image = std::move(nso.image);
     const Image image(module.image);
@@ -584,8 +591,7 @@ Result<Module> LoadModule(nx::Nso nso) {
         return std::unexpected(std::move(symbols).error());
     }
     module.symbols = std::move(*symbols);
-    const std::uint64_t memory_end = std::max<std::uint64_t>(module.image.size(), module.bss.end);
-    BIWA_RETURN_IF_ERROR(ReadRelocations(image, *tags, memory_end, module));
+    BIWA_RETURN_IF_ERROR(ReadRelocations(image, *tags, module.zero_fill.end, module));
     auto fdes = ReadFdes(image, {mod0.eh_frame_hdr_start, mod0.eh_frame_hdr_end}, module.text);
     if (!fdes) {
         return std::unexpected(std::move(fdes).error());

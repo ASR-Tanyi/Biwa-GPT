@@ -2031,8 +2031,9 @@ StepResult System(BiwaCpu& cpu, Op op, std::uint32_t word) {
 }
 
 StepResult Execute(BiwaCpu& cpu, Op op, std::uint32_t word, bool& branched) {
-    CpuBackend backend{&cpu};
-    switch (Lower(backend, op, word, cpu.pc)) {
+    CpuBackend backend{{&cpu}};
+    const auto memory = LowerMemory(backend, op, word, cpu.pc);
+    switch (memory == Lowered::kOther ? LowerRegisters(backend, op, word, cpu.pc) : memory) {
         case Lowered::kDone:
             return StepResult::kOk;
         case Lowered::kUndefined:
