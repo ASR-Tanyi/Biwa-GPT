@@ -6,11 +6,11 @@ The [architecture](docs/architecture.md) describes the pipeline, port contract, 
 
 ## Current milestone
 
-Biwa can boot a synthetic NSO at a nonzero guest address and run a guest call that clears a frame through the shared Vulkan backend. The [frame port profile](ports/synthetic/frame/port.json) identifies the exact NSO revision and binds its graphics function to a host takeover. The earlier boot fixtures cover relocation, guest memory permissions, and interpreter fallback.
+Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN command sequence through the shared Vulkan backend. The frame port pins its NSO revision and binds the NVN bootstrap to a host takeover. Guest code resolves the remaining procedures by name and calls their guest addresses. [Frame port profile](ports/synthetic/frame/port.json)
 
 | Executable | Configured behavior | Output |
 | --- | --- | --- |
-| `biwa-demo-frame` | Clear a frame through a guest function takeover | Win32 presentation or offscreen pixel `32,128,192,255` |
+| `biwa-demo-frame` | Resolve NVN calls, record two clear command handles, submit, and present | Win32 presentation or offscreen pixel `32,128,192,255` |
 | `biwa-demo-boot` | Boot the relocated NSO and report one missed guest function | `ExitProcess x0=42 interpreted=3` |
 | `biwa-demo-boot-covered` | Boot with the missed function lifted | `ExitProcess x0=42 interpreted=0` |
 | `biwa-demo-nso` | Execute direct and indirect guest calls with a JSON-selected hook | `x0=23` |
@@ -18,7 +18,7 @@ Biwa can boot a synthetic NSO at a nonzero guest address and run a guest call th
 | `biwa-demo-hook` | Change an input to the flat fixture's addition | `x0=122` |
 | `biwa-demo-takeover` | Replace the flat fixture's guest function | `x0=7` |
 
-The tests replay a boot coverage snapshot through the lifter, verify that the rebuilt fixture executes without fallback, and check that invalid memory accesses stop at the guest PC. Retail title bring-up still needs a selected revision, the full loader, Horizon services, and the NVN guest ABI.
+The tests replay a boot coverage snapshot through the lifter, verify that the rebuilt fixture executes without fallback, and check that invalid memory accesses stop at the guest PC. The graphics fixture supplies one opaque device, queue, window, command buffer, and texture. Retail bring-up still needs a selected revision, the full loader, Horizon services, NVN object initialization, and more graphics commands.
 
 ## Build and test
 
@@ -58,7 +58,7 @@ The frame demo opens the Vulkan loader at runtime and requires a Vulkan 1.3 devi
 .\build\win\biwa-demo-frame.exe .\build\win\frame-main.nso
 ```
 
-The offscreen path runs on Windows and Linux with `--offscreen`. It clears an RGBA image, copies one pixel to a staging buffer, and prints the bytes after GPU completion. The `frame_readback` test checks the color from the guest. A Linux software ICD such as Mesa lavapipe can run this test without a GPU.
+The offscreen path runs on Windows and Linux with `--offscreen`. It clears an RGBA image, copies one pixel to a staging buffer, and prints the bytes after GPU completion. The fixture modifies its color buffers after recording and submits two handles in one call. The `frame_readback` test checks that the recorded colors and channel masks produced the expected pixel. A Linux software ICD such as Mesa lavapipe can run this test without a GPU.
 
 ```sh
 ./build/linux/biwa-demo-frame build/linux/frame-main.nso --offscreen

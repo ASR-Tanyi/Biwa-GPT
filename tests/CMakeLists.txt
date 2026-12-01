@@ -9,6 +9,12 @@ target_link_libraries(biwa_nso_runtime_test PRIVATE biwa_synthetic_nso biwa_runt
 add_executable(biwa_boot_runtime_test boot_runtime.cpp)
 target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_boot)
 
+add_executable(biwa_guest_thunks_test guest_thunks.c)
+target_link_libraries(biwa_guest_thunks_test PRIVATE biwa_runtime)
+
+add_executable(biwa_nvn_calls_test nvn_calls.cpp)
+target_link_libraries(biwa_nvn_calls_test PRIVATE biwa_boot biwa_graphics)
+
 if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     return()
 endif()
@@ -54,6 +60,9 @@ add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
     "-DCOVERED_SOURCE=${PROJECT_BINARY_DIR}/boot-covered.c"
     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/boot_coverage"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/boot_coverage.cmake")
+
+add_test(NAME guest_thunks COMMAND biwa_guest_thunks_test)
+add_test(NAME nvn_calls COMMAND biwa_nvn_calls_test)
 
 add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
     "-DFRAME=$<TARGET_FILE:biwa-demo-frame>"

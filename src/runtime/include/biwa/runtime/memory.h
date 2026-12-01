@@ -13,6 +13,7 @@
 namespace biwa::runtime {
 
 enum class GuestAccess : unsigned {
+    kNone = 0,
     kRead = 1,
     kWrite = 2,
     kExecute = 4,

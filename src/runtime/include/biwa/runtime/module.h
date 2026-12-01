@@ -25,6 +25,7 @@ typedef enum BiwaNsoResult {
 } BiwaNsoResult;
 
 typedef struct BiwaNsoContext BiwaNsoContext;
+typedef BiwaNsoResult (*BiwaGuestThunk)(BiwaCpu* cpu, BiwaNsoContext* context);
 struct BiwaNsoContext {
     uint64_t base;
     void* state;
@@ -34,6 +35,9 @@ struct BiwaNsoContext {
     uint64_t fault_address;
     uint16_t svc;
     void* port_data; /* Trusted per-run state supplied by the launcher. */
+    uint64_t thunk_base;
+    const BiwaGuestThunk* thunks; /* Four-byte guest slots. Host pointers stay in this table. */
+    size_t thunk_count;
 };
 
 typedef struct BiwaNsoBlock {

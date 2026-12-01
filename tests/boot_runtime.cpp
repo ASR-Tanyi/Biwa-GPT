@@ -88,6 +88,13 @@ bool TestBoot(const std::filesystem::path& path) {
         std::cerr << "Relocating the boot fixture should preserve calls, memory loads, coverage, and the SVC\n";
         return false;
     }
+    const std::array<BiwaGuestThunk, 1> slots{nullptr};
+    if (biwa::runtime::BootNso(path, biwa_nso_program,
+                                {.base = kBase, .thunk_base = kBase + 0x1000, .thunks = slots})) {
+        std::cerr << "Guest thunk slots must not overlap a mapped NSO segment\n";
+        return false;
+    }
+
     BiwaNsoProgram stale = biwa_nso_program;
     stale.sha256[0] ^= 1;
     if (biwa::runtime::BootNso(path, stale) || biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase + 1})) {

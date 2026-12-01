@@ -175,6 +175,14 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         return std::unexpected(std::move(memory).error());
     }
     BIWA_RETURN_IF_ERROR(memory->Map(kStackBase, kStackSize, kReadWrite));
+    if (!options.thunks.empty()) {
+        if (options.thunk_base == 0 || options.thunk_base % 4 != 0 ||
+            options.thunks.size() > (UINT64_MAX - options.thunk_base) / 4) {
+            return Fail(Errc::kInvalidArgument, "invalid guest thunk range");
+        }
+        // Reserve the slots without guest read, write, or instruction-fetch access.
+        BIWA_RETURN_IF_ERROR(memory->Map(options.thunk_base, options.thunks.size() * 4, GuestAccess::kNone));
+    }
 
     BootReport report;
     report.cpu.sp = kStackBase + kStackSize;
@@ -182,6 +190,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     BiwaNsoContext context{
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
+        .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
     };
     report.result = biwa_nso_execute(&program, &report.cpu, &context, UINT64_MAX - 3, options.max_blocks);
     report.fault_address = context.fault_address;
