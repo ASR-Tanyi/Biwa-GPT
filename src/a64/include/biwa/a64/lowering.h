@@ -24,6 +24,7 @@
 //
 // A backend provides a `Value` type and
 //     Value Const(std::uint64_t value);
+//     Value PcAddress(std::uint64_t value);  // address calculated relative to PC
 //     Value ReadX(unsigned n);      // XZR for 31
 //     Value ReadXsp(unsigned n);    // SP for 31
 //     Value ReadFlags();            // NZCV in bits 31..28
@@ -65,6 +66,7 @@ struct CpuBackend {
     BiwaCpu* cpu;
 
     static Value Const(std::uint64_t value) { return Value{value}; }
+    static Value PcAddress(std::uint64_t value) { return Const(value); }
     [[nodiscard]] Value ReadX(unsigned n) const { return Value{sem_x(cpu, n)}; }
     [[nodiscard]] Value ReadXsp(unsigned n) const { return Value{sem_xsp(cpu, n)}; }
     [[nodiscard]] Value ReadFlags() const { return Value{cpu->nzcv}; }
@@ -104,8 +106,15 @@ struct CallWriter {
     };
 
     std::string text;
+    std::string_view pc_base;  // C expression for the base of a relocated module, if any
 
     static Value Const(std::uint64_t value) { return Value{Literal(value), "uint64_t"}; }
+    Value PcAddress(std::uint64_t value) const {
+        if (pc_base.empty()) {
+            return Const(value);
+        }
+        return Value{std::format("({} + UINT64_C({:#x}))", pc_base, value), "uint64_t"};
+    }
     Value ReadX(unsigned n) {
         if (n == 31) {
             return Value{"0", "uint64_t"};
@@ -260,7 +269,7 @@ Lowered PcRelative(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     const std::uint32_t raw = f('i');  // immlo (2 bits) then immhi (19 bits)
     const std::uint64_t imm = SignExtend(((raw & 0x7FFFF) << 2) | (raw >> 19), 21);
     const std::uint64_t value = op == Op::ADR ? pc + imm : (pc & ~std::uint64_t{0xFFF}) + (imm << 12);
-    b.WriteX(f('d'), b.Const(value));
+    b.WriteX(f('d'), b.PcAddress(value));
     return Lowered::kDone;
 }
 

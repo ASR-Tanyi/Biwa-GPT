@@ -3,6 +3,7 @@
 #ifndef BIWA_RUNTIME_MODULE_H
 #define BIWA_RUNTIME_MODULE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,9 +13,30 @@
 extern "C" {
 #endif
 
+typedef enum BiwaNsoResult {
+    BIWA_NSO_OK,
+    BIWA_NSO_INVALID_PROGRAM,
+    BIWA_NSO_MISSING_BLOCK,
+    BIWA_NSO_BLOCK_LIMIT,
+    BIWA_NSO_MEMORY_FAULT,
+    BIWA_NSO_UNSUPPORTED_INSTRUCTION,
+    BIWA_NSO_SUPERVISOR_CALL
+} BiwaNsoResult;
+
+typedef struct BiwaNsoContext BiwaNsoContext;
+struct BiwaNsoContext {
+    uint64_t base;
+    void* state;
+    bool (*read)(void* state, uint64_t address, void* out, size_t size);
+    bool (*write)(void* state, uint64_t address, const void* data, size_t size);
+    BiwaNsoResult (*fallback)(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry);
+    uint64_t fault_address;
+    uint16_t svc;
+};
+
 typedef struct BiwaNsoBlock {
     uint64_t offset;
-    void (*run)(BiwaCpu* cpu);
+    BiwaNsoResult (*run)(BiwaCpu* cpu, BiwaNsoContext* context);
 } BiwaNsoBlock;
 
 typedef struct BiwaNsoProgram {
@@ -22,18 +44,25 @@ typedef struct BiwaNsoProgram {
     uint64_t text_size;
     const BiwaNsoBlock* blocks; /* Generated table, sorted by offset. */
     size_t block_count;
+    uint8_t build_id[32];
+    uint8_t sha256[32];
 } BiwaNsoProgram;
 
-typedef enum BiwaNsoResult {
-    BIWA_NSO_OK,
-    BIWA_NSO_INVALID_PROGRAM,
-    BIWA_NSO_MISSING_BLOCK,
-    BIWA_NSO_BLOCK_LIMIT
-} BiwaNsoResult;
+/* Executes with virtual guest PCs and an aligned return_pc outside the module's text.
+   The caller owns the context and any checked memory supplied through it. */
+BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, BiwaNsoContext* context,
+                               uint64_t return_pc, uint64_t max_blocks);
 
-/* Module-relative PCs. return_pc is an aligned address outside the module's text.
-   On failure after entry, cpu->pc identifies the current guest transfer target. */
+/* Standalone zero-based execution for existing module fixtures. */
 BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t return_pc, uint64_t max_blocks);
+
+/* Unsigned scaled immediate LDR/STR on a general register, without writeback. */
+static inline bool biwa_nso_is_load_store(uint32_t word) {
+    return (word & UINT32_C(0x3f800000)) == UINT32_C(0x39000000);
+}
+
+BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, uint32_t word);
+BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
 
 #ifdef __cplusplus
 }

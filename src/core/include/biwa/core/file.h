@@ -72,7 +72,7 @@ class OutputFile {
 Result<std::vector<std::byte>> ReadFileBytes(const std::filesystem::path& path);
 Result<std::string> ReadFileText(const std::filesystem::path& path);
 
-// Writes `<path>.tmp`, then renames it over `path`, so readers see the old file or the new one,
+// Stages beside `path`, then renames over it, so readers see the old file or the new one,
 // never a partial one.
 Status WriteFileAtomic(const std::filesystem::path& path, std::span<const std::byte> data);
 

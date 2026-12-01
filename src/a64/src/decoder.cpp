@@ -149,4 +149,19 @@ std::uint32_t Field(Op op, std::uint32_t word, char letter) {
     return value;
 }
 
+bool IsImmediateIntegerOp(Op op) {
+    switch (op) {
+        case Op::ADD_imm:
+        case Op::ADDS_imm:
+        case Op::SUB_imm:
+        case Op::SUBS_imm:
+        case Op::MOVN:
+        case Op::MOVZ:
+        case Op::MOVK:
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace biwa::a64

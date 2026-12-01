@@ -6,6 +6,9 @@ target_link_libraries(biwa_runtime_test PRIVATE biwa_synthetic biwa_runtime)
 add_executable(biwa_nso_runtime_test nso_runtime.cpp)
 target_link_libraries(biwa_nso_runtime_test PRIVATE biwa_synthetic_nso biwa_runtime biwa_nx biwa_a64)
 
+add_executable(biwa_boot_runtime_test boot_runtime.cpp)
+target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_boot)
+
 if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     return()
 endif()
@@ -38,3 +41,16 @@ add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
     "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/lift_words"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/lift_words.cmake")
+
+add_test(NAME boot_runtime COMMAND biwa_boot_runtime_test "${biwa_boot_fixture}"
+    "${CMAKE_CURRENT_BINARY_DIR}/boot-invalid-fallback.nso")
+add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
+    "-DBOOT=$<TARGET_FILE:biwa-demo-boot>"
+    "-DCOVERED_BOOT=$<TARGET_FILE:biwa-demo-boot-covered>"
+    "-DLIFTER=$<TARGET_FILE:biwa>"
+    "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+    "-DNSO=${biwa_boot_fixture}"
+    "-DPORT=${biwa_boot_profile}"
+    "-DCOVERED_SOURCE=${PROJECT_BINARY_DIR}/boot-covered.c"
+    "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/boot_coverage"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/boot_coverage.cmake")

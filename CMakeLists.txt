@@ -28,7 +28,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_subdirectory(src/a64)
 
 add_library(biwa_core STATIC
-    src/core/src/error.cpp src/core/src/file.cpp src/core/src/hex.cpp
+    src/core/src/coverage.cpp src/core/src/error.cpp src/core/src/file.cpp src/core/src/hex.cpp
     src/core/src/json.cpp src/core/src/sha256.cpp)
 target_include_directories(biwa_core PUBLIC src/core/include)
 target_link_libraries(biwa_core PUBLIC nlohmann_json::nlohmann_json PRIVATE MbedTLS::mbedcrypto)
@@ -37,15 +37,21 @@ add_library(biwa_nx STATIC src/nx/src/nso.cpp src/nx/src/storage.cpp)
 target_include_directories(biwa_nx PUBLIC src/nx/include)
 target_link_libraries(biwa_nx PUBLIC biwa_core PRIVATE biwa_lz4 Threads::Threads)
 
-add_library(biwa_lift STATIC
-    src/lift/src/emitter.cpp src/lift/src/entries.cpp src/lift/src/functions.cpp
-    src/lift/src/integer.cpp src/lift/src/module.cpp src/lift/src/profile.cpp)
-target_include_directories(biwa_lift PUBLIC src/lift/include)
-target_link_libraries(biwa_lift PUBLIC biwa_nx biwa_a64)
+add_library(biwa_module STATIC src/lift/src/module.cpp)
+target_include_directories(biwa_module PUBLIC src/lift/include)
+target_link_libraries(biwa_module PUBLIC biwa_nx)
 
 add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c)
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers)
+
+add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/memory.cpp)
+target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64)
+
+add_library(biwa_lift STATIC
+    src/lift/src/emitter.cpp src/lift/src/entries.cpp src/lift/src/functions.cpp
+    src/lift/src/integer.cpp src/lift/src/profile.cpp)
+target_link_libraries(biwa_lift PUBLIC biwa_module biwa_a64 PRIVATE biwa_runtime)
 
 add_executable(biwa src/tools/main.cpp)
 target_link_libraries(biwa PRIVATE biwa_lift)
@@ -94,6 +100,38 @@ target_link_libraries(biwa_synthetic_nso PRIVATE biwa_runtime)
 
 add_executable(biwa-demo-nso "${biwa_nso_port_dir}/launch.c")
 target_link_libraries(biwa-demo-nso PRIVATE biwa_synthetic_nso biwa_runtime)
+
+set(biwa_boot_port_dir "${CMAKE_CURRENT_SOURCE_DIR}/ports/synthetic/boot")
+set(biwa_boot_profile "${biwa_boot_port_dir}/port.json")
+set(biwa_boot_coverage "${biwa_boot_port_dir}/coverage.json")
+set(biwa_boot_fixture "${CMAKE_CURRENT_BINARY_DIR}/boot-main.nso")
+
+add_custom_command(OUTPUT "${biwa_boot_fixture}"
+    COMMAND "${Python3_EXECUTABLE}" "${biwa_nso_port_dir}/make_nso.py" --boot "${biwa_boot_fixture}"
+    DEPENDS "${biwa_nso_port_dir}/make_nso.py"
+    VERBATIM)
+add_custom_target(biwa_boot_input DEPENDS "${biwa_boot_fixture}")
+
+function(biwa_add_boot suffix)
+    set(generated "${CMAKE_CURRENT_BINARY_DIR}/boot${suffix}.c")
+    set(coverage_args)
+    if(ARGC GREATER 1)
+        set(coverage_args --coverage "${ARGV1}")
+    endif()
+    add_custom_command(OUTPUT "${generated}"
+        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-1 "${biwa_boot_fixture}"
+            "${generated}" ${coverage_args}
+        DEPENDS "${biwa_boot_profile}" "${biwa_boot_fixture}" ${biwa_lifter_dependency} ${ARGN}
+        VERBATIM)
+    add_library(biwa_boot_fixture${suffix} OBJECT "${generated}")
+    add_dependencies(biwa_boot_fixture${suffix} biwa_boot_input)
+    target_link_libraries(biwa_boot_fixture${suffix} PRIVATE biwa_runtime)
+    add_executable(biwa-demo-boot${suffix} "${biwa_boot_port_dir}/launch.cpp")
+    target_link_libraries(biwa-demo-boot${suffix} PRIVATE biwa_boot_fixture${suffix} biwa_boot)
+endfunction()
+
+biwa_add_boot("")
+biwa_add_boot("-covered" "${biwa_boot_coverage}")
 
 include(CTest)
 if(BUILD_TESTING)

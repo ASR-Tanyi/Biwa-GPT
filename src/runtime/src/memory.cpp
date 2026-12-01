@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "biwa/runtime/memory.h"
+
+#include <algorithm>
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <utility>
+
+namespace biwa::runtime {
+
+Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess access,
+                        std::span<const std::byte> initial) {
+    if (size == 0 || size > UINT64_MAX - address || size > std::numeric_limits<std::size_t>::max() ||
+        initial.size() > size) {
+        return Failf(Errc::kInvalidArgument, "invalid mapping of {:#x} bytes at {:#x}", size, address);
+    }
+    const auto end = address + size;
+    const auto next = regions_.lower_bound(address);
+    if ((next != regions_.end() && end > next->first) ||
+        (next != regions_.begin() && std::prev(next)->second.end > address)) {
+        return Failf(Errc::kInvalidArgument, "overlapping mapping at {:#x}", address);
+    }
+    Region region{.end = end, .access = access, .bytes = std::vector<std::byte>(static_cast<std::size_t>(size))};
+    std::ranges::copy(initial, region.bytes.begin());
+    regions_.emplace_hint(next, address, std::move(region));
+    return {};
+}
+
+GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, std::size_t size,
+                                                       GuestAccess access) const {
+    const auto after = regions_.upper_bound(address);
+    if (after == regions_.begin()) {
+        return regions_.end();
+    }
+    const auto region = std::prev(after);
+    const auto& info = region->second;
+    if (address >= info.end || size > info.end - address ||
+        (static_cast<unsigned>(info.access) & static_cast<unsigned>(access)) == 0) {
+        return regions_.end();
+    }
+    return region;
+}
+
+bool GuestMemory::Read(std::uint64_t address, std::span<std::byte> out) const {
+    const auto region = Find(address, out.size(), GuestAccess::kRead);
+    if (region == regions_.end()) {
+        return false;
+    }
+    if (!out.empty()) {
+        std::memcpy(out.data(), region->second.bytes.data() + (address - region->first), out.size());
+    }
+    return true;
+}
+
+bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) {
+    const auto region = Find(address, data.size(), GuestAccess::kWrite);
+    if (region == regions_.end()) {
+        return false;
+    }
+    if (!data.empty()) {
+        auto& bytes = regions_.find(region->first)->second.bytes;
+        std::memcpy(bytes.data() + (address - region->first), data.data(), data.size());
+    }
+    return true;
+}
+
+bool GuestMemory::Fetch(std::uint64_t pc, std::uint32_t& word) const {
+    const auto region = Find(pc, sizeof(word), GuestAccess::kExecute);
+    if (pc % 4 != 0 || region == regions_.end()) {
+        return false;
+    }
+    std::memcpy(&word, region->second.bytes.data() + (pc - region->first), sizeof(word));
+    return true;
+}
+
+}  // namespace biwa::runtime

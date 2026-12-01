@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <vector>
 
@@ -59,5 +60,8 @@ struct Nso {
 // Errc::kInvalidArgument if it is not an NSO; Errc::kCorrupt for a bad header, a segment that does
 // not decompress to its size, or a hash that does not match.
 Result<Nso> ReadNso(const Storage& file);
+
+// Verify the file digest and the NSO build ID against the same local input snapshot.
+Result<Nso> ReadPinnedNso(const std::filesystem::path& path, const Sha256Digest& build_id, const Sha256Digest& sha256);
 
 }  // namespace biwa::nx

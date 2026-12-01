@@ -6,24 +6,9 @@
 
 namespace biwa::lift {
 
-bool IsIntegerOp(a64::Op op) {
-    using a64::Op;
-    switch (op) {
-        case Op::ADD_imm:
-        case Op::ADDS_imm:
-        case Op::SUB_imm:
-        case Op::SUBS_imm:
-        case Op::MOVN:
-        case Op::MOVZ:
-        case Op::MOVK:
-            return true;
-        default:
-            return false;
-    }
-}
-
-std::optional<std::string> EmitInteger(a64::Op op, std::uint32_t word, std::uint64_t address, std::string_view indent) {
+std::optional<std::string> EmitInteger(a64::Op op, std::uint32_t word, std::uint64_t address, std::string_view indent, std::string_view pc_base) {
     a64::CallWriter writer;
+    writer.pc_base = pc_base;
     if (a64::Lower(writer, op, word, address) != a64::Lowered::kDone) {
         return std::nullopt;
     }

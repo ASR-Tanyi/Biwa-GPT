@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <vector>
+
+#include "biwa/runtime/memory.h"
+#include "biwa/runtime/module.h"
+
+namespace biwa::runtime {
+
+struct BootOptions {
+    std::uint64_t base = UINT64_C(0x7100000000);
+    std::uint64_t max_blocks = 100000;
+};
+
+struct BootReport {
+    BiwaCpu cpu{};
+    BiwaNsoResult result = BIWA_NSO_INVALID_PROGRAM;
+    std::uint64_t fault_address = 0;
+    std::uint16_t svc = 0;
+    std::size_t interpreted_instructions = 0;
+    std::vector<std::uint64_t> coverage;  // sorted module-relative fallback entry offsets
+};
+
+// Only the headless fixture's process exit call is handled by the launcher.
+inline constexpr std::uint16_t kSvcExitProcess = 0x07;
+
+Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaNsoProgram& program,
+                                 std::uint64_t base);
+Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgram& program, BootOptions options = {});
+
+}  // namespace biwa::runtime

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <charconv>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +8,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,8 +16,8 @@
 #include <vector>
 
 #include "biwa/a64/decoder.h"
+#include "biwa/core/coverage.h"
 #include "biwa/core/file.h"
-#include "biwa/core/hex.h"
 #include "biwa/lift/emitter.h"
 #include "biwa/lift/integer.h"
 #include "biwa/nx/nso.h"
@@ -78,7 +78,7 @@ std::string Emit(const std::vector<std::uint32_t>& words, std::uint64_t image_id
     for (std::size_t i = 0; i + 1 < words.size(); ++i) {
         const std::size_t offset = 4 * i;
         const auto op = biwa::a64::Decode(words[i]);
-        if (!op || !biwa::lift::IsIntegerOp(*op)) {
+        if (!op || !biwa::a64::IsImmediateIntegerOp(*op)) {
             throw std::runtime_error(std::format("unsupported instruction {:#010x} at offset {:#x}", words[i], offset));
         }
         const auto statements = biwa::lift::EmitInteger(*op, words[i], offset, "    ");
@@ -102,30 +102,9 @@ std::string Emit(const std::vector<std::uint32_t>& words, std::uint64_t image_id
 }
 
 void WriteSource(const std::filesystem::path& path, const std::string& source) {
-    // Stage alongside the destination so a failed write keeps the previous output intact.
-    auto staging = path;
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    staging += std::format(".biwa-tmp-{}", stamp);
-    if (!std::filesystem::create_directory(staging)) {
-        throw std::runtime_error("output staging directory already exists");
+    if (const auto write = biwa::WriteFileAtomic(path, std::as_bytes(std::span(source))); !write) {
+        throw std::runtime_error(write.error().message());
     }
-    const auto staged_file = staging / "source.c";
-    try {
-        std::ofstream output(staged_file, std::ios::binary);
-        output << source;
-        output.close();
-        if (!output) {
-            throw std::runtime_error("cannot write generated C");
-        }
-        std::filesystem::rename(staged_file, path);
-    } catch (...) {
-        std::error_code error;
-        std::filesystem::remove(staged_file, error);
-        std::filesystem::remove(staging, error);
-        throw;
-    }
-    std::error_code error;
-    std::filesystem::remove(staging, error);
 }
 
 template <typename T>
@@ -151,40 +130,34 @@ void LiftWords(const std::filesystem::path& input, const std::filesystem::path& 
 }
 
 void LiftNso(const std::filesystem::path& profile, std::string_view version, const std::filesystem::path& input,
-             const std::filesystem::path& output) {
+             const std::filesystem::path& output, const std::filesystem::path& coverage = {}) {
     CheckDestination(profile, output);
     CheckDestination(input, output);
     const auto port = biwa::lift::ReadPortRevision(profile, version);
 
-    // Hash exactly the bytes the parser consumes, including the NSO header.
-    const auto file = Checked(biwa::InputFile::Open(input));
-    if (file.Size() > 2 * biwa::nx::kMaxNsoImageSize) {
-        throw std::runtime_error("main NSO exceeds the supported file size");
-    }
-    std::vector<std::byte> bytes(static_cast<std::size_t>(file.Size()));
-    if (const auto read = file.ReadAt(0, bytes); !read) {
-        throw std::runtime_error(read.error().message());
-    }
-    const auto digest = biwa::Sha256Of(bytes);
-    if (digest != port.sha256) {
-        throw std::runtime_error(std::format("main NSO SHA-256 mismatch (got {})", biwa::ToHex(digest)));
-    }
-    auto nso = Checked(biwa::nx::ReadNso(*biwa::nx::MakeMemoryStorage(std::move(bytes))));
-    if (nso.build_id != port.build_id) {
-        throw std::runtime_error(std::format("main NSO build ID mismatch (got {})", biwa::ToHex(nso.build_id)));
-    }
+    auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256));
     const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
     auto seeds = biwa::lift::SeedEntries(module);
-    for (const auto offset : port.entries) {
+    const auto add_seed = [&](std::uint64_t offset, biwa::lift::EntrySource source) {
+        const auto kind = biwa::lift::EntrySourceName(source);
         if (!module.text.Contains(offset) || module.text.end - offset < 4) {
-            throw std::runtime_error(std::format("profile entry main+{:#x} is outside .text", offset));
+            throw std::runtime_error(std::format("{} entry main+{:#x} is outside .text", kind, offset));
         }
         std::uint32_t word = 0;
         std::memcpy(&word, module.image.data() + offset, sizeof(word));
         if (!biwa::a64::Decode(word)) {
-            throw std::runtime_error(std::format("profile entry main+{:#x} does not decode", offset));
+            throw std::runtime_error(std::format("{} entry main+{:#x} does not decode", kind, offset));
         }
-        seeds.push_back({.address = offset, .source = biwa::lift::EntrySource::kProfile, .from = 0});
+        seeds.push_back({.address = offset, .source = source, .from = 0});
+    };
+    if (!coverage.empty()) {
+        CheckDestination(coverage, output);
+        for (const auto offset : Checked(biwa::ReadCoverage(coverage, port.build_id, port.sha256))) {
+            add_seed(offset, biwa::lift::EntrySource::kCoverage);
+        }
+    }
+    for (const auto offset : port.entries) {
+        add_seed(offset, biwa::lift::EntrySource::kProfile);
     }
     const auto analysis = biwa::lift::Analyze(module, seeds);
     WriteSource(output, biwa::lift::EmitModule(module, analysis, port));
@@ -201,8 +174,11 @@ int main(int argc, char** argv) {
             LiftWords(argv[2], argv[3]);
             return 0;
         }
-        if (command == "lift-nso" && argc == 6) {
-            LiftNso(argv[2], argv[3], argv[4], argv[5]);
+        if (command == "lift-nso" && (argc == 6 || (argc == 8 && std::string_view(argv[6]) == "--coverage"))) {
+            if (argc == 8 && std::string_view(argv[7]).empty()) {
+                throw std::runtime_error("--coverage requires a path");
+            }
+            LiftNso(argv[2], argv[3], argv[4], argv[5], argc == 8 ? argv[7] : "");
             return 0;
         }
     } catch (const std::exception& error) {
@@ -211,6 +187,6 @@ int main(int argc, char** argv) {
     }
 
     std::cerr << "Usage: biwa lift-words <input.hex> <output.c>\n"
-                 "       biwa lift-nso <port.json> <revision> <main.nso> <output.c>\n";
+                 "       biwa lift-nso <port.json> <revision> <main.nso> <output.c> [--coverage <coverage.json>]\n";
     return 2;
 }

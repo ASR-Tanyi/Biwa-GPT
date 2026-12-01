@@ -11,9 +11,8 @@
 
 namespace biwa::lift {
 
-bool IsIntegerOp(a64::Op op);
-
 // Emit a form with shared typed lowering. Nullopt means a reserved encoding.
-std::optional<std::string> EmitInteger(a64::Op op, std::uint32_t word, std::uint64_t address, std::string_view indent);
+std::optional<std::string> EmitInteger(a64::Op op, std::uint32_t word, std::uint64_t address,
+                                       std::string_view indent, std::string_view pc_base = {});
 
 }  // namespace biwa::lift

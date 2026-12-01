@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "biwa/lift/integer.h"
+#include "biwa/runtime/module.h"
 
 namespace biwa::lift {
 namespace {
@@ -26,6 +27,18 @@ struct Plan {
 
 std::string Address(std::uint64_t address) {
     return std::format("UINT64_C({:#x})", address);
+}
+
+std::string GuestPc(std::uint64_t offset) {
+    return "ctx->base + " + Address(offset);
+}
+
+std::string Bytes(const Sha256Digest& bytes) {
+    std::string result;
+    for (const auto byte : bytes) {
+        result += std::format("0x{:02x}, ", byte);
+    }
+    return result;
 }
 
 Plan MakePlan(const Module& module, const Analysis& analysis) {
@@ -78,7 +91,7 @@ std::string EmitConditional(Op op, std::uint32_t word, std::uint64_t pc, const P
         condition = std::format("{}sem_is_zero(c, {}, {})", op == Op::CBNZ ? "!" : "",
                                 field('z') ? "true" : "false", field('t'));
     }
-    return std::format("{}c->pc = {} ? {} : {};\n", kIndent, condition, Address(target), Address(next));
+    return std::format("{}c->pc = {} ? {} : {};\n", kIndent, condition, GuestPc(target), GuestPc(next));
 }
 
 std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t pc, const Plan& plan) {
@@ -90,9 +103,9 @@ std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t
             std::string code;
             if (op == Op::BL) {
                 CheckTarget(plan, pc, pc + 4);
-                code = std::format("{}c->x[30] = {};\n", kIndent, Address(pc + 4));
+                code = std::format("{}c->x[30] = {};\n", kIndent, GuestPc(pc + 4));
             }
-            return code + std::format("{}c->pc = {};\n", kIndent, Address(target));
+            return code + std::format("{}c->pc = {};\n", kIndent, GuestPc(target));
         }
         case Op::B_cond:
         case Op::CBZ:
@@ -107,7 +120,7 @@ std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t
             auto code = std::format("{}c->pc = sem_x(c, {});\n", kIndent, a64::Field(op, word, 'n'));
             if (op == Op::BLR) {
                 CheckTarget(plan, pc, pc + 4);
-                code += std::format("{}c->x[30] = {};\n", kIndent, Address(pc + 4));
+                code += std::format("{}c->x[30] = {};\n", kIndent, GuestPc(pc + 4));
             }
             return code;
         }
@@ -119,13 +132,13 @@ std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t
 std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision& port) {
     auto source = std::format("        case {}: {{\n", Address(start));
     if (const auto takeover = port.takeovers.find(start); takeover != port.takeovers.end()) {
-        return source + std::format("{}{}(c);\n{}c->pc = c->x[30];\n{}return;\n        }}\n",
+        return source + std::format("{}{}(c);\n{}c->pc = c->x[30];\n{}return BIWA_NSO_OK;\n        }}\n",
                                     kIndent, takeover->second, kIndent, kIndent);
     }
     for (auto pc = start;; pc += 4) {
         const auto word = plan.words.at(pc);
         if (const auto hook = port.hooks.find(pc); hook != port.hooks.end()) {
-            source += std::format("{}c->pc = {};\n{}{}(c);\n", kIndent, Address(pc), kIndent, hook->second);
+            source += std::format("{}c->pc = {};\n{}{}(c);\n", kIndent, GuestPc(pc), kIndent, hook->second);
         }
         const auto op = a64::Decode(word);
         if (op) {
@@ -134,11 +147,22 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                 break;
             }
         }
-        if (word != 0xd503201f) {  // NOP
-            if (!op || (!IsIntegerOp(*op) && *op != Op::ADR && *op != Op::ADRP)) {
+        if (op == Op::SVC) {
+            source += std::format("{}c->pc = {};\n{}return biwa_nso_svc(c, ctx, {});\n        }}\n",
+                                  kIndent, GuestPc(pc), kIndent, a64::Field(*op, word, 'i'));
+            return source;
+        }
+        if (biwa_nso_is_load_store(word)) {
+            source += std::format(
+                "{}c->pc = {};\n"
+                "{}const BiwaNsoResult access_{:x} = biwa_nso_load_store(c, ctx, UINT32_C({:#x}));\n"
+                "{}if (access_{:x} != BIWA_NSO_OK) return access_{:x};\n",
+                kIndent, GuestPc(pc), kIndent, pc, word, kIndent, pc, pc);
+        } else if (word != 0xd503201f) {  // NOP
+            if (!op || (!a64::IsImmediateIntegerOp(*op) && *op != Op::ADR && *op != Op::ADRP)) {
                 throw std::runtime_error(std::format("unsupported instruction {:#010x} at main+{:#x}", word, pc));
             }
-            const auto code = EmitInteger(*op, word, pc, kIndent);
+            const auto code = EmitInteger(*op, word, pc, kIndent, "ctx->base");
             if (!code) {
                 throw std::runtime_error(std::format("invalid instruction encoding {:#010x} at main+{:#x}", word, pc));
             }
@@ -146,11 +170,11 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
         }
         if (plan.owners.contains(pc + 4) || !plan.words.contains(pc + 4)) {
             CheckTarget(plan, pc, pc + 4);
-            source += std::format("{}c->pc = {};\n", kIndent, Address(pc + 4));
+            source += std::format("{}c->pc = {};\n", kIndent, GuestPc(pc + 4));
             break;
         }
     }
-    return source + std::format("{}return;\n        }}\n", kIndent);
+    return source + std::format("{}return BIWA_NSO_OK;\n        }}\n", kIndent);
 }
 
 }  // namespace
@@ -189,7 +213,9 @@ std::string EmitModule(const Module& module, const Analysis& analysis, const Por
         functions[owner] += EmitBlock(offset, plan, port);
     }
     for (const auto& [offset, blocks] : functions) {
-        source += std::format("static void fn_{:x}(BiwaCpu* c) {{\n    switch (c->pc) {{\n{}    }}\n}}\n\n",
+        source += std::format("static BiwaNsoResult fn_{:x}(BiwaCpu* c, BiwaNsoContext* ctx) {{\n"
+                              "    switch (c->pc - ctx->base) {{\n{}    }}\n"
+                              "    return BIWA_NSO_MISSING_BLOCK;\n}}\n\n",
                               offset, blocks);
     }
     source += "static const BiwaNsoBlock blocks[] = {\n";
@@ -203,7 +229,9 @@ std::string EmitModule(const Module& module, const Analysis& analysis, const Por
         "    .text_size = {},\n"
         "    .blocks = blocks,\n"
         "    .block_count = sizeof(blocks) / sizeof(blocks[0]),\n"
-        "}};\n", Address(module.text.begin), Address(module.text.end));
+        "    .build_id = {{{}}},\n"
+        "    .sha256 = {{{}}},\n"
+        "}};\n", Address(module.text.begin), Address(module.text.end), Bytes(port.build_id), Bytes(port.sha256));
     return source;
 }
 

@@ -4,6 +4,8 @@
 #include "biwa/core/file.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <format>
 #include <limits>
 #include <system_error>
@@ -314,24 +316,34 @@ Result<std::string> ReadFileText(const std::filesystem::path& path) {
 }
 
 Status WriteFileAtomic(const std::filesystem::path& path, std::span<const std::byte> data) {
-    std::filesystem::path temp = path;
-    temp += ".tmp";
-    {
-        Result<OutputFile> file = OutputFile::Create(temp);
+    // Stage on the same volume and give concurrent writers independent temporary files.
+    static std::atomic<std::uint64_t> sequence = 0;
+    std::filesystem::path staging = path;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    staging += std::format(".biwa-tmp-{}-{}", stamp, sequence.fetch_add(1, std::memory_order_relaxed));
+    std::error_code ec;
+    if (!std::filesystem::create_directory(staging, ec)) {
+        return Failf(Errc::kIo, "cannot stage {}: {}", PathText(path), ec ? ec.message() : "temporary path exists");
+    }
+
+    const auto temp = staging / "content";
+    auto write = [&]() -> Status {
+        auto file = OutputFile::Create(temp);
         if (!file) {
             return std::unexpected(std::move(file).error());
         }
         BIWA_RETURN_IF_ERROR(file->WriteAt(0, data));
-        BIWA_RETURN_IF_ERROR(file->Close());
+        return file->Close();
+    }();
+    if (write) {
+        std::filesystem::rename(temp, path, ec);
+        if (ec) {
+            write = Failf(Errc::kIo, "cannot replace {}: {}", PathText(path), ec.message());
+        }
     }
-    std::error_code ec;
-    std::filesystem::rename(temp, path, ec);
-    if (ec) {
-        const std::string reason = ec.message();
-        std::filesystem::remove(temp, ec);
-        return Failf(Errc::kIo, "cannot replace {}: {}", PathText(path), reason);
-    }
-    return {};
+    std::filesystem::remove(temp, ec);
+    std::filesystem::remove(staging, ec);
+    return write;
 }
 
 }  // namespace biwa
