@@ -29,10 +29,12 @@
 //     Value ReadX(unsigned n);      // XZR for 31
 //     Value ReadXsp(unsigned n);    // SP for 31
 //     Value ReadFlags();            // NZCV in bits 31..28
+//     Value ReadThreadPointer(bool read_only);
 //     template <class R, class... P, class... A> Value Call(Semantic<R (*)(P...)>, A... args);
 //     void WriteX(unsigned d, Value value);    // discarded for 31
 //     void WriteXsp(unsigned d, Value value);  // SP for 31
 //     void WriteFlags(Value value);
+//     void WriteThreadPointer(Value value);
 //     void Commit();                // the end of the instruction
 // A call's arguments are Values or decode-time constants. Calls compute values without side
 // effects. Memory backends also provide Load, Store, LoadPair and StorePair. Memory operations
@@ -68,6 +70,9 @@ struct RegisterBackend {
     [[nodiscard]] Value ReadX(unsigned n) const { return Value{sem_x(cpu, n)}; }
     [[nodiscard]] Value ReadXsp(unsigned n) const { return Value{sem_xsp(cpu, n)}; }
     [[nodiscard]] Value ReadFlags() const { return Value{cpu->nzcv}; }
+    [[nodiscard]] Value ReadThreadPointer(bool read_only) const {
+        return {read_only ? cpu->tpidrro_el0 : cpu->tpidr_el0};
+    }
 
     template <class R, class... Params, class... Args>
     Value Call(Semantic<R (*)(Params...)> semantic, Args... args) {
@@ -77,6 +82,7 @@ struct RegisterBackend {
     void WriteX(unsigned d, Value value) const { sem_set_x(cpu, d, value.bits); }
     void WriteXsp(unsigned d, Value value) const { sem_set_xsp(cpu, d, value.bits); }
     void WriteFlags(Value value) const { cpu->nzcv = static_cast<std::uint32_t>(value.bits); }
+    void WriteThreadPointer(Value value) const { cpu->tpidr_el0 = value.bits; }
     void Commit() const {}
 
    private:
@@ -115,7 +121,7 @@ struct CallWriter {
     struct Value {
         std::string text;
         std::string_view type;    // its C type
-        std::uint64_t reads = 0;  // the registers it reads: bit n for Xn, kSp, kFlags
+        std::uint64_t reads = 0;  // bits identify the registers it reads
     };
 
     std::string text;
@@ -136,6 +142,9 @@ struct CallWriter {
     }
     Value ReadXsp(unsigned n) { return n == 31 ? Read("c->sp", "uint64_t", kSp) : ReadX(n); }
     Value ReadFlags() { return Read("c->nzcv", "uint32_t", kFlags); }
+    Value ReadThreadPointer(bool read_only) {
+        return read_only ? Read("c->tpidrro_el0", "uint64_t", kTpidrro) : Read("c->tpidr_el0", "uint64_t", kTpidr);
+    }
 
     template <class R, class... Params, class... Args>
     Value Call(Semantic<R (*)(Params...)> semantic, const Args&... args) {
@@ -160,6 +169,7 @@ struct CallWriter {
         }
     }
     void WriteFlags(Value value) { Write("c->nzcv", kFlags, std::move(value)); }
+    void WriteThreadPointer(Value value) { Write("c->tpidr_el0", kTpidr, std::move(value)); }
 
     void Commit() {
         bool overlap = false;
@@ -204,6 +214,8 @@ struct CallWriter {
    private:
     static constexpr unsigned kSp = 31;
     static constexpr unsigned kFlags = 32;
+    static constexpr unsigned kTpidr = 33;
+    static constexpr unsigned kTpidrro = 34;
 
     struct Pending {
         std::string target;
@@ -764,8 +776,31 @@ Lowered LowerMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
 }
 
 template <class B>
+Lowered ThreadRegister(B& b, Op op, std::uint32_t word) {
+    constexpr auto writable = SystemRegisterEncoding(3, 3, 13, 0, 2);
+    constexpr auto read_only = SystemRegisterEncoding(3, 3, 13, 0, 3);
+    const auto system_reg = (word >> 5) & 0x7fff;
+    if (system_reg != writable && system_reg != read_only) {
+        return Lowered::kOther;
+    }
+
+    const auto general_reg = word & 31;
+    if (op == Op::MRS) {
+        b.WriteX(general_reg, b.ReadThreadPointer(system_reg == read_only));
+    } else if (system_reg == writable) {
+        b.WriteThreadPointer(b.ReadX(general_reg));
+    } else {
+        return Lowered::kUndefined;
+    }
+    return Lowered::kDone;
+}
+
+template <class B>
 Lowered LowerRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (op) {
+        case Op::MRS:
+        case Op::MSR_reg:
+            return ThreadRegister(b, op, word);
         case Op::ADR:
         case Op::ADRP:
             return PcRelative(b, op, word, pc);

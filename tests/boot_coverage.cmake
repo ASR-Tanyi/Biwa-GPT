@@ -16,7 +16,7 @@ if(NOT count EQUAL 1 OR NOT target STREQUAL "0xa0")
     message(FATAL_ERROR "Expected exactly one missed entry at main+0xa0")
 endif()
 
-execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-4 "${NSO}" "${regenerated}"
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-5 "${NSO}" "${regenerated}"
                         --coverage "${coverage}"
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
 if(NOT status STREQUAL "0" OR NOT out MATCHES "main: 3 functions")
@@ -54,7 +54,7 @@ endif()
 
 string(JSON stale SET "${snapshot}" sha256 "\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"")
 file(WRITE "${coverage}" "${stale}")
-execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-4 "${NSO}" "${regenerated}"
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${PORT}" boot-5 "${NSO}" "${regenerated}"
                         --coverage "${coverage}"
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
 if(NOT status STREQUAL "1" OR NOT err MATCHES "different NSO revision")

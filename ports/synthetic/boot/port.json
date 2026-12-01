@@ -3,15 +3,15 @@
   "title_id": "0000000000000000",
   "revisions": [
     {
-      "version": "boot-4",
+      "version": "boot-5",
       "modules": {
         "main": {
           "build_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-          "sha256": "8a2f75b15a078cab706c1394bdddf1815c6cb7f38c226173ac1e582e757b623f"
+          "sha256": "a866794916563af98616f6e717bea2084099fd7863e79f189a0c507de54de06e"
         },
         "peer": {
           "build_id": "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
-          "sha256": "22e5d13d56207d5d225fef12f5f50cc84a7d7500cc5cb746ae2583ee0346be72",
+          "sha256": "391e0c9ac58ee0f2d2c948c0b9854357cd6b3f8e51b7aa5073f85212bebef6f5",
           "entry": "0x40"
         }
       }

@@ -309,24 +309,15 @@ StepResult Branch(BiwaCpu& cpu, Op op, std::uint32_t word, bool& branched) {
     return StepResult::kOk;
 }
 
-// The system register an MRS or MSR names: op0 (2 or 3), op1, CRn, CRm, op2 packed as in the
-// instruction (bits 19..5).
-constexpr std::uint32_t SystemRegister(std::uint32_t op0, std::uint32_t op1, std::uint32_t crn, std::uint32_t crm,
-                                       std::uint32_t op2) {
-    return ((op0 & 1) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
-}
-
-constexpr std::uint32_t kCtrEl0 = SystemRegister(3, 3, 0, 0, 1);
-constexpr std::uint32_t kDczidEl0 = SystemRegister(3, 3, 0, 0, 7);
-constexpr std::uint32_t kNzcv = SystemRegister(3, 3, 4, 2, 0);
-constexpr std::uint32_t kFpcr = SystemRegister(3, 3, 4, 4, 0);
-constexpr std::uint32_t kFpsr = SystemRegister(3, 3, 4, 4, 1);
-constexpr std::uint32_t kPmuserenrEl0 = SystemRegister(3, 3, 9, 14, 0);
-constexpr std::uint32_t kTpidrEl0 = SystemRegister(3, 3, 13, 0, 2);
-constexpr std::uint32_t kTpidrroEl0 = SystemRegister(3, 3, 13, 0, 3);
-constexpr std::uint32_t kCntfrqEl0 = SystemRegister(3, 3, 14, 0, 0);
-constexpr std::uint32_t kCntpctEl0 = SystemRegister(3, 3, 14, 0, 1);
-constexpr std::uint32_t kCntvctEl0 = SystemRegister(3, 3, 14, 0, 2);
+constexpr std::uint32_t kCtrEl0 = SystemRegisterEncoding(3, 3, 0, 0, 1);
+constexpr std::uint32_t kDczidEl0 = SystemRegisterEncoding(3, 3, 0, 0, 7);
+constexpr std::uint32_t kNzcv = SystemRegisterEncoding(3, 3, 4, 2, 0);
+constexpr std::uint32_t kFpcr = SystemRegisterEncoding(3, 3, 4, 4, 0);
+constexpr std::uint32_t kFpsr = SystemRegisterEncoding(3, 3, 4, 4, 1);
+constexpr std::uint32_t kPmuserenrEl0 = SystemRegisterEncoding(3, 3, 9, 14, 0);
+constexpr std::uint32_t kCntfrqEl0 = SystemRegisterEncoding(3, 3, 14, 0, 0);
+constexpr std::uint32_t kCntpctEl0 = SystemRegisterEncoding(3, 3, 14, 0, 1);
+constexpr std::uint32_t kCntvctEl0 = SystemRegisterEncoding(3, 3, 14, 0, 2);
 
 // MRS and MSR (register) on the registers EL0 may use; anything else is undefined at EL0.
 StepResult SystemRegisterAccess(BiwaCpu& cpu, std::uint32_t word, bool read) {
@@ -354,12 +345,6 @@ StepResult SystemRegisterAccess(BiwaCpu& cpu, std::uint32_t word, bool read) {
             case kPmuserenrEl0:
                 value = 0;  // no performance monitor access from EL0
                 break;
-            case kTpidrEl0:
-                value = cpu.tpidr_el0;
-                break;
-            case kTpidrroEl0:
-                value = cpu.tpidrro_el0;
-                break;
             case kCntfrqEl0:
                 value = SEM_CNTFRQ_EL0;
                 break;
@@ -384,9 +369,6 @@ StepResult SystemRegisterAccess(BiwaCpu& cpu, std::uint32_t word, bool read) {
         case kFpsr:
             cpu.fpsr = static_cast<std::uint32_t>(value) & SEM_FPSR_MASK;
             sem_host_clear_flags();
-            break;
-        case kTpidrEl0:
-            cpu.tpidr_el0 = value;
             break;
         default:
             return StepResult::kUndefined;

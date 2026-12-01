@@ -126,7 +126,7 @@ add_custom_command(OUTPUT "${biwa_peer_fixture}"
     DEPENDS "${biwa_nso_port_dir}/make_nso.py"
     VERBATIM)
 add_custom_command(OUTPUT "${biwa_peer_source}"
-    COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-4 "${biwa_peer_fixture}" "${biwa_peer_source}" --module peer
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-5 "${biwa_peer_fixture}" "${biwa_peer_source}" --module peer
     DEPENDS "${biwa_boot_profile}" "${biwa_peer_fixture}" ${biwa_lifter_dependency}
     VERBATIM)
 add_library(biwa_peer_fixture OBJECT "${biwa_peer_source}")
@@ -139,7 +139,7 @@ function(biwa_add_boot suffix)
         set(coverage_args --coverage "${ARGV1}")
     endif()
     add_custom_command(OUTPUT "${generated}"
-        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-4 "${biwa_boot_fixture}"
+        COMMAND "${biwa_lifter}" lift-nso "${biwa_boot_profile}" boot-5 "${biwa_boot_fixture}"
             "${generated}" ${coverage_args}
         DEPENDS "${biwa_boot_profile}" "${biwa_boot_fixture}" ${biwa_lifter_dependency} ${ARGN}
         VERBATIM)

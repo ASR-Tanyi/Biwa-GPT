@@ -62,7 +62,7 @@ def pack_nso(text, rodata, data, rodata_base, data_base, bss_size, build_id=byte
 
 
 def build_boot_nso():
-    text = bytearray(0xE8)
+    text = bytearray(0x13C)
     instructions = {
         0x00: 0x14000031,  # b 0xc4
         0x40: 0x10007E02,  # adr x2, 0x1000
@@ -97,14 +97,31 @@ def build_boot_nso():
         0xC0: 0xD65F03C0,  # ret
         0xC4: 0x10008D2F,  # adr x15, 0x1268 (initializer result)
         0xC8: 0xF94001F1,  # ldr x17, [x15]
-        0xCC: 0x17FFFFDD,  # b 0x40
+        0xCC: 0x14000011,  # b 0x110
 
         0xD0: 0x10008CCF,  # adr x15, 0x1268 (DT_INIT)
         0xD4: 0xF94001F0,  # ldr x16, [x15]
         0xD8: 0x91008210,  # add x16, x16, #32
         0xDC: 0xF90001F0,  # str x16, [x15]
         0xE0: 0xD2800C68,  # mov x8, #99 (caller's scratch register)
-        0xE4: 0xD65F03C0,  # ret
+        0xE4: 0xD53BD072,  # mrs x18, tpidrro_el0
+        0xE8: 0x91060252,  # add x18, x18, #0x180
+        0xEC: 0xD51BD052,  # msr tpidr_el0, x18
+        0xF0: 0xD2800B50,  # mov x16, #0x5a
+        0xF4: 0xF9000250,  # str x16, [x18]
+        0xF8: 0xD65F03C0,  # ret
+
+        0x110: 0xD53BD052,  # mrs x18, tpidr_el0
+        0x114: 0xB4000052,  # cbz x18, 0x11c (initializer may be delegated)
+        0x118: 0xF9400252,  # ldr x18, [x18]
+        0x11C: 0xAA0103F9,  # mov x25, x1 (bootstrap thread handle)
+        0x120: 0x128FFFC1,  # mov w1, #0xffff8001 (current process)
+        0x124: 0xF100033F,  # cmp x25, #0
+        0x128: 0x1A811321,  # csel w1, w25, w1, ne (use thread handle if supplied)
+        0x12C: 0xD4000481,  # svc #0x24 (GetProcessId)
+        0x130: 0x35FFFB00,  # cbnz w0, 0x90
+        0x134: 0xAA0103F4,  # mov x20, x1
+        0x138: 0x17FFFFC2,  # b 0x40
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)
@@ -144,14 +161,14 @@ def build_boot_nso():
     return pack_nso(text, rodata, data, 0x800, 0x1000, 0x40)
 
 def build_peer_nso():
-    text = bytearray(0xB8)
+    text = bytearray(0x108)
     instructions = {
         0x00: 0x14000010,  # b 0x40
         0x40: 0x10007E0D,  # adr x13, 0x1000
         0x44: 0xF94001AE,  # ldr x14, [x13] (main's exported data)
         0x48: 0xF94001C9,  # ldr x9, [x14]
         0x4C: 0xD1009D29,  # sub x9, x9, #39
-        0x50: 0xD65F03C0,  # ret
+        0x50: 0x1400001C,  # b 0xc0
 
         0x60: 0x10007D4F,  # adr x15, 0x1008 (DT_INIT)
         0x64: 0xF94001EF,  # ldr x15, [x15]
@@ -172,6 +189,26 @@ def build_peer_nso():
         0xAC: 0x8B100210,  # add x16, x16, x16
         0xB0: 0xF90001F0,  # str x16, [x15]
         0xB4: 0xD65F03C0,  # ret
+
+        0xC0: 0xAA0003EF,  # mov x15, x0
+        0xC4: 0xAA0103F0,  # mov x16, x1
+        0xC8: 0x2A1F03E1,  # mov w1, wzr (an invalid handle)
+        0xCC: 0xD40004A1,  # svc #0x25 (GetThreadId)
+        0xD0: 0x2A0003F8,  # mov w24, w0 (kernel result)
+        0xD4: 0x128FFFE1,  # mov w1, #0xffff8000 (current thread)
+        0xD8: 0xF100033F,  # cmp x25, #0
+        0xDC: 0x1A811321,  # csel w1, w25, w1, ne (use thread handle if supplied)
+        0xE0: 0xD40004A1,  # svc #0x25 (GetThreadId)
+        0xE4: 0x350000E0,  # cbnz w0, 0x100
+        0xE8: 0xAA0103F5,  # mov x21, x1
+        0xEC: 0xAA1003E1,  # mov x1, x16
+        0xF0: 0xAA0F03E0,  # mov x0, x15
+        0xF4: 0xD53BD076,  # mrs x22, tpidrro_el0
+        0xF8: 0xF940C2D6,  # ldr x22, [x22, #0x180]
+        0xFC: 0xD65F03C0,  # ret
+
+        0x100: 0xD4000021,  # svc #1 (fixture failure)
+        0x104: 0xD65F03C0,  # ret
     }
     for offset, word in instructions.items():
         struct.pack_into("<I", text, offset, word)

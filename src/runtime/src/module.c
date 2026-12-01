@@ -158,6 +158,8 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
             if (result != BIWA_NSO_OK) {
                 return result;
             }
+            // The guest can initialize its thread register before main starts.
+            entry_state.tpidr_el0 = cpu->tpidr_el0;
             ++startup->completed;
         }
         *cpu = entry_state;
@@ -189,5 +191,12 @@ BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t numbe
     sem_clrex(cpu);
     context->svc = number;
     cpu->pc += 4;
-    return BIWA_NSO_SUPERVISOR_CALL;
+    if (!context->supervisor_call) {
+        return BIWA_NSO_SUPERVISOR_CALL;
+    }
+    const BiwaNsoResult result = context->supervisor_call(cpu, context, number);
+    if (result == BIWA_NSO_OK) {
+        context->svc = 0;
+    }
+    return result;
 }

@@ -38,6 +38,12 @@ struct OpInfo {
     bool unallocated = false;  // a pattern that marks encodings as not allocated
 };
 
+// The five fields of an MRS or MSR register selector, packed into bits 19..5.
+constexpr std::uint32_t SystemRegisterEncoding(std::uint32_t op0, std::uint32_t op1, std::uint32_t crn,
+                                                std::uint32_t crm, std::uint32_t op2) {
+    return ((op0 & 1) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
+}
+
 const OpInfo& Info(Op op);
 
 // The scalar memory forms implemented by the shared lowering layer.

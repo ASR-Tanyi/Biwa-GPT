@@ -202,7 +202,9 @@ bool TestImage(const std::filesystem::path& path) {
     BiwaCpu cpu{};
     cpu.x[0] = 99;
     BiwaNsoContext context{.base = kBase, .state = &*image, .read = ReadGuest};
-    const auto result = biwa_nso_execute(&biwa_nso_program, &cpu, &context, UINT64_MAX - 3, 20);
+    auto fault_entry = biwa_nso_program;
+    fault_entry.entry = 0x40;  // Start at the memory probe, after the fixture's startup code.
+    const auto result = biwa_nso_execute(&fault_entry, &cpu, &context, UINT64_MAX - 3, 20);
     if (result != BIWA_NSO_MEMORY_FAULT || cpu.pc != kBase + 0x48 || context.fault_address != unmapped || cpu.x[0] != 99) {
         std::cerr << "A faulting load should report its PC and address without changing the destination\n";
         return false;
@@ -222,6 +224,9 @@ bool TestBoot(const std::filesystem::path& path) {
         normal->cpu.x[4] != 40 || normal->cpu.x[5] != UINT64_MAX || normal->cpu.x[7] != kBase + 0x808 ||
         normal->cpu.sp != UINT64_C(0x7fff010000) || normal->interpreted_instructions != 9 ||
         normal->cpu.x[10] != 1 || normal->cpu.x[12] != 0 || normal->cpu.x[8] != 0 || normal->cpu.x[17] != 32 ||
+        normal->cpu.x[18] != 0x5a || normal->cpu.x[20] != 1 || normal->cpu.x[25] != 0 ||
+        normal->cpu.tpidrro_el0 != UINT64_C(0x7fff020200) ||
+        normal->cpu.tpidr_el0 != normal->cpu.tpidrro_el0 + 0x180 ||
         normal->initializers_scheduled != 1 || normal->initializers_completed != 1 ||
         normal->coverage != std::vector<std::uint64_t>{0xa0}) {
         std::cerr << "The relocated fixture should preserve pair writeback, signed loads, shifts, coverage, and the SVC\n";
@@ -235,7 +240,7 @@ bool TestBoot(const std::filesystem::path& path) {
     }
     const auto delegated = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .run_main_initializers = false});
     if (!delegated || delegated->result != BIWA_NSO_SUPERVISOR_CALL || delegated->initializers_scheduled != 0 ||
-        delegated->cpu.x[17] != 0) {
+        delegated->cpu.x[17] != 0 || delegated->cpu.tpidr_el0 != 0 || delegated->cpu.x[18] != 0) {
         std::cerr << "A launcher that delegates startup must be able to disable the main initializer\n";
         return false;
     }
@@ -243,6 +248,14 @@ bool TestBoot(const std::filesystem::path& path) {
     if (biwa::runtime::BootNso(path, biwa_nso_program,
                                 {.base = kBase, .thunk_base = kBase + 0x1000, .thunks = slots})) {
         std::cerr << "Guest thunk slots must not overlap a mapped NSO segment\n";
+        return false;
+    }
+
+    if (biwa::runtime::BootNso(path, biwa_nso_program,
+                                {.base = kBase, .thunk_base = UINT64_C(0x7fff020000), .thunks = slots}) ||
+        biwa::runtime::BootNso(path, biwa_nso_program,
+                                {.base = kBase, .identity = {.thread_handle = biwa::runtime::kCurrentProcessHandle}})) {
+        std::cerr << "A port cannot overlap thread-local memory or replace a kernel pseudo-handle\n";
         return false;
     }
 
@@ -343,7 +356,10 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
                        const std::filesystem::path& temporary) {
     constexpr std::uint64_t peer_base = 0x380000;
     std::array companions{biwa::runtime::BootModule{"peer", peer, peer_base, &biwa_nso_program_peer}};
-    const biwa::runtime::BootOptions options{.base = kBase, .companions = companions};
+    constexpr biwa::runtime::BootIdentity identity{
+        .process_id = UINT64_C(0x111223344), .thread_id = UINT64_C(0x556677889), .thread_handle = 0x40040,
+    };
+    const biwa::runtime::BootOptions options{.base = kBase, .companions = companions, .identity = identity};
     const auto boot = [&](biwa::runtime::BootOptions selected) {
         return biwa::runtime::BootNso(main, biwa_nso_program, selected);
     };
@@ -352,6 +368,9 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         linked->cpu.pc != kBase + 0x88 || linked->cpu.x[1] != peer_base + 0x40 || linked->cpu.x[9] != 1 ||
         linked->cpu.x[13] != peer_base + 0x1000 || linked->cpu.x[14] != kBase + 0x800 ||
         linked->cpu.x[17] != 42 || linked->cpu.x[8] != 0 || linked->initializers_scheduled != 4 ||
+        linked->cpu.x[18] != 0x5a || linked->cpu.x[20] != identity.process_id ||
+        linked->cpu.x[21] != identity.thread_id || linked->cpu.x[22] != 0x5a ||
+        linked->cpu.x[24] != 0xe401 || linked->cpu.x[25] != identity.thread_handle ||
         linked->initializers_completed != 4 || linked->interpreted_instructions != 9 || !linked->companion_coverage.empty()) {
         std::cerr << "Both compiled NSOs should resolve imports and dispatch at their own guest bases\n";
         return false;
@@ -374,8 +393,10 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     if (!interpreted || interpreted->result != BIWA_NSO_SUPERVISOR_CALL ||
         interpreted->svc != biwa::runtime::kSvcExitProcess || interpreted->cpu.x[9] != 1 ||
         interpreted->cpu.x[17] != 42 || interpreted->initializers_completed != 4 ||
-        interpreted->interpreted_instructions != 31 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
-        interpreted->companion_coverage != decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0}}}) {
+        interpreted->cpu.x[21] != identity.thread_id || interpreted->cpu.x[22] != 0x5a || interpreted->cpu.x[24] != 0xe401 ||
+        interpreted->interpreted_instructions != 47 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->companion_coverage !=
+            decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0, 0xc0}}}) {
         std::cerr << "Fallback must execute the companion and record its offsets separately\n";
         return false;
     }

@@ -30,6 +30,17 @@ static BiwaNsoResult fail_access(BiwaCpu* cpu, BiwaNsoContext* context) {
     return BIWA_NSO_MEMORY_FAULT;
 }
 
+static BiwaNsoResult supervisor_call(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number) {
+    if (number != 0x24) {
+        return BIWA_NSO_SUPERVISOR_CALL;
+    }
+    if (context->svc != number || cpu->pc != 0x4004 || cpu->excl.valid) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    cpu->x[1] = 42;
+    return BIWA_NSO_OK;
+}
+
 int main(void) {
     static const BiwaNsoBlock blocks[] = {{0, call_target}, {4, finish}};
     static const BiwaNsoProgram program = {.entry = 0, .text_size = 8, .blocks = blocks, .block_count = 2};
@@ -67,6 +78,15 @@ int main(void) {
             fputs("Invalid thunk ranges should be rejected before guest state changes\n", stderr);
             return 1;
         }
+    }
+    BiwaCpu svc_cpu = {.pc = 0x4000, .excl = {.valid = 1}};
+    BiwaNsoContext svc_context = {.supervisor_call = supervisor_call};
+    if (biwa_nso_svc(&svc_cpu, &svc_context, 0x24) != BIWA_NSO_OK ||
+        svc_cpu.x[1] != 42 || svc_context.svc != 0 ||
+        biwa_nso_svc(&svc_cpu, &svc_context, 0x1234) != BIWA_NSO_SUPERVISOR_CALL ||
+        svc_context.svc != 0x1234 || svc_cpu.pc != 0x4008) {
+        fputs("Handled and unhandled SVCs should report the expected resume PC and SVC state\n", stderr);
+        return 1;
     }
     return 0;
 }

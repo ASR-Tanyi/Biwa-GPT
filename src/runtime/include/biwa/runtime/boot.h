@@ -29,6 +29,13 @@ struct BootModule {
     bool run_initializers = true;  // Set false when guest startup owns this image's initialization.
 };
 
+struct BootIdentity {
+    std::uint64_t process_id = 1;
+    std::uint64_t thread_id = 1;
+    // A nonzero handle names the main thread and is passed to guest startup in X1.
+    std::uint32_t thread_handle = 0;
+};
+
 struct BootOptions {
     std::uint64_t base = UINT64_C(0x7100000000);
     std::uint64_t max_blocks = 100000;
@@ -39,6 +46,7 @@ struct BootOptions {
     // Pinned companion images in import lookup order. Initialization uses reverse order.
     std::span<const BootModule> companions{};
     bool run_main_initializers = true;
+    BootIdentity identity{};
 };
 
 struct BootReport {
@@ -53,7 +61,9 @@ struct BootReport {
     std::map<std::string, std::vector<std::uint64_t>> companion_coverage;
 };
 
-// Only the headless fixture's process exit call is handled by the launcher.
+// The launcher observes ExitProcess as a terminal SVC.
+inline constexpr std::uint32_t kCurrentThreadHandle = 0xffff8000;
+inline constexpr std::uint32_t kCurrentProcessHandle = 0xffff8001;
 inline constexpr std::uint16_t kSvcExitProcess = 0x07;
 
 Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaNsoProgram& program,

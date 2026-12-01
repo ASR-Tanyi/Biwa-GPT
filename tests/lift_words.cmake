@@ -29,3 +29,4 @@ check_rejection("d65f03c0\nd65f03c0\n" "unsupported instruction 0xd65f03c0 at of
 check_rejection("52c00000\nd65f03c0\n" "invalid instruction encoding 0x52c00000 at offset 0x0")
 check_rejection("324003e0\nd65f03c0\n" "invalid instruction encoding 0x324003e0 at offset 0x0")
 check_rejection("f9400004\nd65f03c0\n" "unsupported instruction 0xf9400004 at offset 0x0")
+check_rejection("d51bd060\nd65f03c0\n" "invalid instruction encoding 0xd51bd060")

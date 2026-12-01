@@ -46,6 +46,9 @@ struct BiwaNsoContext {
        overlapping reservations, including when the replacement bytes match. */
     bool (*read_exclusive)(void* state, uint64_t address, void* out, size_t size);
     bool (*write_exclusive)(void* state, uint64_t address, const void* data, size_t size, bool* stored);
+    /* Called after PC advances. BIWA_NSO_OK resumes guest code. Return
+       BIWA_NSO_SUPERVISOR_CALL to report an unhandled or terminal SVC. */
+    BiwaNsoResult (*supervisor_call)(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
 };
 
 typedef struct BiwaNsoBlock {

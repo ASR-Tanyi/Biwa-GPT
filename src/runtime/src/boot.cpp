@@ -21,10 +21,17 @@ using a64::Op;
 
 constexpr std::uint64_t kStackBase = UINT64_C(0x7fff000000);
 constexpr std::uint64_t kStackSize = 64 * 1024;
+constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
+constexpr std::uint64_t kThreadLocalPageSize = 4096;
+constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
+constexpr std::uint16_t kSvcGetProcessId = 0x24;
+constexpr std::uint16_t kSvcGetThreadId = 0x25;
+constexpr std::uint32_t kResultInvalidHandle = (114u << 9) | 1u;
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 
 struct Execution {
     GuestMemory& memory;
+    BootIdentity identity;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
 };
@@ -49,6 +56,27 @@ bool ReadExclusive(void* state, std::uint64_t address, void* out, std::size_t si
 bool WriteExclusive(void* state, std::uint64_t address, const void* data, std::size_t size, bool* stored) {
     return static_cast<Execution*>(state)->memory.WriteExclusive(
         address, {static_cast<const std::byte*>(data), size}, *stored);
+}
+
+BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
+    const auto& identity = static_cast<Execution*>(context->state)->identity;
+    const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
+    const bool is_thread = handle == kCurrentThreadHandle ||
+                           (identity.thread_handle != 0 && handle == identity.thread_handle);
+    switch (number) {
+        case kSvcGetProcessId: {
+            const bool valid = handle == kCurrentProcessHandle || is_thread;
+            cpu->x[0] = valid ? 0 : kResultInvalidHandle;
+            cpu->x[1] = valid ? identity.process_id : 0;
+            return BIWA_NSO_OK;
+        }
+        case kSvcGetThreadId:
+            cpu->x[0] = is_thread ? 0 : kResultInvalidHandle;
+            cpu->x[1] = is_thread ? identity.thread_id : 0;
+            return BIWA_NSO_OK;
+        default:
+            return BIWA_NSO_SUPERVISOR_CALL;
+    }
 }
 
 bool IsControlStep(Op op) {
@@ -388,19 +416,26 @@ Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaN
 }
 
 Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgram& program, BootOptions options) {
+    if (options.identity.thread_handle >= kCurrentThreadHandle) {
+        return Fail(Errc::kInvalidArgument, "a bootstrap thread handle cannot use the pseudo-handle range");
+    }
     auto process = LoadImages(path, program, options);
     if (!process) {
         return std::unexpected(std::move(process).error());
     }
     BIWA_RETURN_IF_ERROR(process->memory.Map(kStackBase, kStackSize, kReadWrite));
+    BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, kThreadLocalPageSize, kReadWrite));
     BootReport report;
     report.cpu.sp = kStackBase + kStackSize;
-    Execution execution{.memory = process->memory, .coverage = {}};
+    report.cpu.x[1] = options.identity.thread_handle;
+    report.cpu.tpidrro_el0 = kThreadLocalPage + kMainThreadLocalOffset;
+    Execution execution{.memory = process->memory, .identity = options.identity, .coverage = {}};
     BiwaNsoContext context{
         .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
         .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
         .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
+        .supervisor_call = SupervisorCall,
     };
     std::vector<BiwaNsoLoadedModule> modules;
     modules.reserve(options.companions.size() + 1);

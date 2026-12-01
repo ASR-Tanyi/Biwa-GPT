@@ -51,7 +51,7 @@ Plan MakePlan(const Module& module, const Analysis& analysis, std::string_view n
                 std::memcpy(&word, module.image.data() + pc, sizeof(word));
                 plan.words.try_emplace(pc, word);
                 const auto op = a64::Decode(word);
-                if ((op == Op::BL || op == Op::BLR) && pc + 4 < block.end) {
+                if ((op == Op::BL || op == Op::BLR || op == Op::SVC) && pc + 4 < block.end) {
                     plan.owners.try_emplace(pc + 4, function.entry);
                 }
             }

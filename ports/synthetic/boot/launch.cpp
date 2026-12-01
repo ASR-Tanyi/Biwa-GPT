@@ -78,6 +78,11 @@ int main(int argc, char** argv) {
                     std::cerr << "Unexpected initializer state at main entry\n";
                     return 1;
                 }
+                if (report->cpu.x[18] != 0x5a || report->cpu.x[20] != 1 ||
+                    (link_peer && (report->cpu.x[21] != 1 || report->cpu.x[22] != 0x5a || report->cpu.x[24] != 0xe401))) {
+                    std::cerr << "Unexpected guest thread region or Horizon identity results\n";
+                    return 1;
+                }
                 std::cout << std::format("ExitProcess x0={} interpreted={}\n", report->cpu.x[0],
                                          report->interpreted_instructions);
                 return 0;
