@@ -41,10 +41,16 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${game}/data/exefs/
 
 set(receipts "${game}.biwa-build/receipts.json")
 file(READ "${receipts}" first_build)
+set(chunks "${game}.biwa-build/generated/chunks/main")
+file(COPY_FILE "${chunks}/0.c" "${chunks}/100000.c")
+file(WRITE "${chunks}/abcdef.c" "/* Manually added source. */\n")
 build("" "${port}" "${workspace}" "${game}")
 if(NOT build_log MATCHES "ninja: no work to do" OR NOT build_log MATCHES "Reusing lifted main" OR
    NOT build_log MATCHES "Reusing game executable" OR build_log MATCHES "Copying|Verifying")
     message(FATAL_ERROR "An unchanged build did extra work: ${build_log}")
+endif()
+if(EXISTS "${chunks}/100000.c" OR NOT EXISTS "${chunks}/0.c" OR NOT EXISTS "${chunks}/abcdef.c")
+    message(FATAL_ERROR "A rebuild must prune obsolete generated chunks and preserve active or hand-written files")
 endif()
 file(READ "${receipts}" next_build)
 if(NOT next_build STREQUAL first_build)

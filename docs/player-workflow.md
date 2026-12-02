@@ -69,7 +69,7 @@ Use the same `--nsp` or `--workspace` and `--out` for repeated builds of a title
 
 Biwa hashes data as it copies it for the first build. Later builds use file identity, size, and timestamps to reuse the verification records, and hash a file again if those properties change. A failed first compile keeps the verified data and intermediates for retry. A failed rebuild preserves the last playable executable. On Windows, close the running game to replace its executable.
 
-The native build compiles the lifted bodies in fixed 1 MiB guest-address buckets. Each module has a separate C dispatch descriptor. Regeneration keeps byte-identical chunks in place, so Ninja recompiles only changed sources. The standalone `lift-nso` command still emits a single C file.
+The native build compiles the lifted bodies in fixed 128 KiB guest-address buckets. Each module has a separate C dispatch descriptor. Smaller buckets limit the C compiled by each Ninja job. Regeneration keeps byte-identical chunks in place. After a successful native build, Biwa removes generated chunk sources that are absent from the active source list. The standalone `lift-nso` command emits a single C file.
 
 The extraction record tracks the base and optional update archives. An unchanged input set reuses the staged or published extraction and skips the key file. If an archive changes, Biwa checks the effective module pins and RomFS digest again. It reuses the prepared files when both match the existing play folder.
 
