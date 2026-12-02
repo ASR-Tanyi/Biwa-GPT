@@ -3,6 +3,40 @@
   "title_id": "0000000000000000",
   "revisions": [
     {
+      "version": "frame-6",
+      "modules": {
+        "main": {
+          "build_id": "060102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sha256": "4832b57526db62453d8225367099cc7a2aa2afe0476e2f38cb7912fe839359e5"
+        }
+      },
+      "takeovers": [
+        {
+          "module": "main",
+          "offset": "0xf00",
+          "callback": "biwa_port_nvn_bootstrap",
+          "with_context": true
+        }
+      ]
+    },
+    {
+      "version": "frame-6-update",
+      "modules": {
+        "main": {
+          "build_id": "860102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sha256": "e76ec1c2df27a79fa8cb15f6745eaf3173d4ecae0c15b86597662dc09b6a48de"
+        }
+      },
+      "takeovers": [
+        {
+          "module": "main",
+          "offset": "0xf00",
+          "callback": "biwa_port_nvn_bootstrap",
+          "with_context": true
+        }
+      ]
+    },
+    {
       "version": "frame-5",
       "modules": {
         "main": {

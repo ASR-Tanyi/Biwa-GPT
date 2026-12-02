@@ -121,6 +121,11 @@ bool TestExclusives() {
         std::cerr << "Retry must succeed after reacquiring, and CLREX must discard the new reservation\n";
         return false;
     }
+    if (execute(ldxr) != BIWA_NSO_OK || biwa_nso_svc(&cpu, &context, 7) != BIWA_NSO_SUPERVISOR_CALL ||
+        cpu.pc != 4 || cpu.excl.valid || execute(stxr) != BIWA_NSO_OK || cpu.x[2] != 1) {
+        std::cerr << "SVC must clear the exclusive monitor before resuming execution\n";
+        return false;
+    }
 
     constexpr std::uint32_t ldaxp = 0xc87f9424;  // ldaxp x4, x5, [x1]
     constexpr std::uint32_t stlxp = 0xc8229424;  // stlxp w2, x4, x5, [x1]
@@ -250,6 +255,22 @@ bool TestBoot(const std::filesystem::path& path) {
         std::cerr << "The initializer and main must share the dispatch budget\n";
         return false;
     }
+    BiwaCodePatch edit{0xbc, 0xb1000800, 0xb1000c00};  // ADDS X0, X0, #3 in an interpreted function.
+    auto patched_program = biwa_nso_program;
+    patched_program.patches = &edit;
+    patched_program.patch_count = 1;
+    const auto patched = biwa::runtime::BootNso(path, patched_program, {.base = kBase});
+    if (!patched || patched->result != BIWA_NSO_SUPERVISOR_CALL || patched->cpu.x[0] != 43 ||
+        patched->interpreted_instructions != normal->interpreted_instructions) {
+        std::cerr << "The interpreter must see the checked edit to the guest image\n";
+        return false;
+    }
+    edit.expected = 0;
+    const auto stale_patch = biwa::runtime::BootNso(path, patched_program, {.base = kBase});
+    if (stale_patch || !stale_patch.error().message().contains("code patch at 0xbc expected")) {
+        std::cerr << "The loader must reject a patch with an unexpected original word\n";
+        return false;
+    }
     const auto delegated = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .run_main_initializers = false});
     if (!delegated || delegated->result != BIWA_NSO_SUPERVISOR_CALL || delegated->initializers_scheduled != 0 ||
         delegated->cpu.x[17] != 0 || delegated->cpu.tpidr_el0 != 0 || delegated->cpu.x[18] != 0) {
@@ -319,6 +340,68 @@ std::size_t FixtureDataOffset(std::span<const std::byte> file) {
         std::memcpy(&offset, file.data() + field, sizeof(offset));
     }
     return offset;
+}
+
+bool TestInterposition(const std::filesystem::path& main, const std::filesystem::path& peer,
+                       const std::filesystem::path& temporary) {
+    constexpr std::uint64_t peer_base = 0x380000;
+    auto main_file = biwa::ReadFileBytes(main);
+    auto peer_file = biwa::ReadFileBytes(peer);
+    if (!main_file || !peer_file) {
+        return false;
+    }
+    const auto main_data = FixtureDataOffset(*main_file);
+    const auto peer_data = FixtureDataOffset(*peer_file);
+    const auto main_symbol = main_data + 0x138;
+    const auto peer_symbol = peer_data + 0x128;
+    if (main_file->size() < main_symbol + 24 || peer_file->size() < peer_data + 0x1a0) {
+        return false;
+    }
+    // Give main an assembly export and make the first peer GOT slot refer to the peer's definition of it.
+    constexpr std::uint16_t defined = 1;
+    constexpr std::uint64_t main_function = 0xd0;
+    constexpr std::uint64_t glob_dat_symbol_one = (UINT64_C(1) << 32) | 1025;
+    std::memcpy(main_file->data() + main_symbol + 6, &defined, sizeof(defined));
+    std::memcpy(main_file->data() + main_symbol + 8, &main_function, sizeof(main_function));
+    std::memcpy(peer_file->data() + peer_data + 0x198, &glob_dat_symbol_one, sizeof(glob_dat_symbol_one));
+    const BiwaNsoBlock blocks[] = {{0, [](BiwaCpu* cpu, BiwaNsoContext* ctx) {
+        if (!ctx->read(ctx->state, kBase + 0x1010, &cpu->x[0], 8) ||
+            !ctx->read(ctx->state, peer_base + 0x1000, &cpu->x[1], 8)) {
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
+        cpu->pc = cpu->x[30];
+        return BIWA_NSO_OK;
+    }}};
+    auto main_program = biwa_nso_program;
+    main_program.blocks = blocks;
+    main_program.block_count = 1;
+    auto peer_program = biwa_nso_program_peer;
+    auto main_variant = temporary;
+    main_variant += ".main";
+    const std::array companions{biwa::runtime::BootModule{"peer", temporary, peer_base, &peer_program, false}};
+    const auto check = [&](std::byte main_info, std::byte peer_info, std::byte peer_visibility,
+                           std::uint64_t main_address, std::uint64_t peer_address) {
+        (*main_file)[main_symbol + 4] = main_info;
+        (*peer_file)[peer_symbol + 4] = peer_info;
+        (*peer_file)[peer_symbol + 5] = peer_visibility;
+        if (!WriteVariant(main_variant, *main_file, main_program) || !WriteVariant(temporary, *peer_file, peer_program)) {
+            return false;
+        }
+        const auto report = biwa::runtime::BootNso(main_variant, main_program, {
+            .base = kBase, .companions = companions, .run_main_initializers = false,
+        });
+        return report && report->result == BIWA_NSO_OK &&
+               report->cpu.x[0] == main_address && report->cpu.x[1] == peer_address;
+    };
+    constexpr auto main_address = kBase + main_function;
+    constexpr auto peer_address = peer_base + 0x40;
+    if (!check(std::byte{0x10}, std::byte{0x22}, std::byte{0}, main_address, main_address) ||
+        !check(std::byte{0x20}, std::byte{0x12}, std::byte{0}, peer_address, peer_address) ||
+        !check(std::byte{0x10}, std::byte{0x22}, std::byte{3}, main_address, peer_address)) {
+        std::cerr << "Cross-module relocations must honor strong exports and local protected definitions\n";
+        return false;
+    }
+    return true;
 }
 
 bool TestImports(const std::filesystem::path& path, const std::filesystem::path& temporary) {
@@ -564,6 +647,7 @@ bool TestInvalidInitializers(const std::filesystem::path& main, const std::files
 }
 
 constexpr std::uint64_t kTestHeap = 0x600000;
+constexpr std::uint64_t kTestStackSize = 0x20000;
 constexpr std::uint64_t kHeapChunk = 0x200000;
 constexpr std::uint64_t kTestProgramId = UINT64_C(0x0100123456789000);
 constexpr std::uint64_t kAddressLimit = UINT64_C(1) << 39;
@@ -610,7 +694,7 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto total = initial_used + 2 * kHeapChunk;
     if (!check_info(2, 0) || !check_info(3, 0) || !check_info(4, kTestHeap) || !check_info(5, 2 * kHeapChunk) ||
         !check_info(6, total) || !check_info(12, 0) || !check_info(13, kAddressLimit) ||
-        !check_info(14, cpu->sp - 0x10000) || !check_info(15, 0x10000) || !check_info(18, kTestProgramId) ||
+        !check_info(14, cpu->sp - kTestStackSize) || !check_info(15, kTestStackSize) || !check_info(18, kTestProgramId) ||
         !check_info(21, total) || !check_info(22, initial_used) || !check_info(28, 0) ||
         !get_info(UINT64_C(0xffffffff00000005), UINT64_C(0x12345678ffff8001), 0, 0) ||
         cpu->x[1] != 2 * kHeapChunk ||
@@ -657,7 +741,7 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto tail = output + 0xe00 - sizeof(value);
     if (!inspect(output) || info.address != output - 0x200 || info.size != 4096 ||
         info.fields != std::array<std::uint32_t, 6>{0xc, 0, 3, 0, 0, 0} ||
-        !inspect(cpu->sp - 1) || info.address != cpu->sp - 0x10000 || info.size != 0x10000 ||
+        !inspect(cpu->sp - 1) || info.address != cpu->sp - kTestStackSize || info.size != kTestStackSize ||
         info.fields != std::array<std::uint32_t, 6>{0xb, 0, 3, 0, 0, 0} ||
         !inspect(context->base) || info.address != context->base ||
         info.fields != std::array<std::uint32_t, 6>{3, 0, 5, 0, 0, 0} ||
@@ -680,7 +764,8 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
     program.blocks = blocks;
     program.block_count = 1;
     const auto boot = biwa::runtime::BootNso(path, program, {
-        .base = kBase, .run_main_initializers = false, .identity = {.program_id = kTestProgramId},
+        .base = kBase, .stack_size = kTestStackSize, .run_main_initializers = false,
+        .identity = {.program_id = kTestProgramId},
         .heap_base = kTestHeap, .heap_capacity = 2 * kHeapChunk,
     });
     if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
@@ -696,6 +781,7 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
         return false;
     }
     if (biwa::runtime::BootNso(path, program, {.base = kAddressLimit - 0x1000}) ||
+        biwa::runtime::BootNso(path, program, {.stack_size = 4097}) ||
         biwa::runtime::BootNso(path, program, {.heap_base = kAddressLimit - kHeapChunk, .heap_capacity = 2 * kHeapChunk})) {
         std::cerr << "Boot must reject NSO and heap ranges that cross the reported address space boundary\n";
         return false;
@@ -747,6 +833,7 @@ int main(int argc, char** argv) {
     return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
            TestMemorySvcs(argv[1]) &&
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
+           TestInterposition(argv[1], argv[2], argv[3]) &&
            TestLinkedModules(argv[1], argv[2], argv[3]) && TestInvalidInitializers(argv[1], argv[2], argv[3]) &&
            TestFailedFallback(argv[1], argv[3]) ? 0 : 1;
 }

@@ -6,12 +6,10 @@
 #include <bit>
 #include <cstddef>
 #include <limits>
-#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "biwa/runtime/boot.h"
 #include "biwa/runtime/memory.h"
@@ -52,7 +50,6 @@ struct IpcReply {
     std::optional<bool> registration{};
     std::optional<NewDomainObject> new_object{};
     std::span<const std::byte> output{};
-    std::vector<std::byte> read_data{};
 };
 
 namespace {
@@ -77,7 +74,6 @@ constexpr auto kTipcInvalidMethod = HorizonResult(35, 10);
 constexpr auto kInvalidLanguage = HorizonResult(105, 625);
 constexpr auto kFsTargetNotFound = HorizonResult(2, 1002);
 constexpr auto kFsOutOfRange = HorizonResult(2, 3005);
-constexpr auto kFsOutOfMemory = HorizonResult(2, 3420);
 constexpr auto kFsReadFailure = HorizonResult(2, 5305);
 constexpr auto kFsInvalidOffset = HorizonResult(2, 6061);
 constexpr auto kFsInvalidSize = HorizonResult(2, 6062);
@@ -253,7 +249,7 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
         buffer[end++] = reply.new_object->id;
     }
     buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
-    const auto output = reply.read_data.empty() ? reply.output : std::span(reply.read_data);
+    const auto output = reply.output;
     // Both mappings have been checked, and neither changes during a synchronous call.
     if (!output.empty() &&
         (!request.receive_buffer || output.size() > request.receive_buffer->size ||
@@ -447,7 +443,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const Session& se
     }
 }
 
-std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& request) const {
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& request, GuestMemory& memory) const {
     switch (request.command) {
         case kStorageGetSize: {
             if (request.sends_pid || !request.payload.empty()) {
@@ -474,20 +470,20 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
             if (!nx::RangeFits(offset, size, romfs_->Size())) {
                 return IpcReply{.result = kFsOutOfRange};
             }
-            // Commit guest bytes only after the entire host read succeeds.
-            std::vector<std::byte> data;
-            if (size > data.max_size()) {
-                return IpcReply{.result = kFsOutOfMemory};
+            // Dispatch checked the complete destination. Stream from the pinned local file with
+            // bounded scratch space, committing each chunk after its read completes.
+            std::array<std::byte, 64 * 1024> data;
+            for (std::uint64_t copied = 0; copied < size;) {
+                const auto bytes = std::span(data).first(std::min<std::uint64_t>(data.size(), size - copied));
+                if (!romfs_->Read(offset + copied, bytes)) {
+                    return IpcReply{.result = kFsReadFailure};
+                }
+                if (!memory.Write(request.receive_buffer->address + copied, bytes)) {
+                    return std::unexpected(kInvalidCurrentMemory);
+                }
+                copied += bytes.size();
             }
-            try {
-                data.resize(static_cast<std::size_t>(size));
-            } catch (const std::bad_alloc&) {
-                return IpcReply{.result = kFsOutOfMemory};
-            }
-            if (!romfs_->Read(offset, data)) {
-                return IpcReply{.result = kFsReadFailure};
-            }
-            return IpcReply{.read_data = std::move(data)};
+            return IpcReply{};
         }
         default:
             return IpcReply{.result = kUnknownCommand};
@@ -495,7 +491,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request,
-                                                    const GuestMemory& memory, std::uint64_t address) {
+                                                    GuestMemory& memory, std::uint64_t address) {
     if (request.type == IpcRequestType::kControl) {
         return DispatchControl(session, request);
     }
@@ -531,7 +527,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         case IpcService::kFilesystem:
             return DispatchFilesystem(session, request);
         case IpcService::kStorage:
-            return DispatchStorage(request);
+            return DispatchStorage(request, memory);
         case IpcService::kManager:
             break;
     }

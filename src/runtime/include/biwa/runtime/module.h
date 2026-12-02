@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "biwa/a64/cpu.h"
+#include "biwa/a64/patch.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,7 +50,18 @@ struct BiwaNsoContext {
     /* Called after PC advances. BIWA_NSO_OK resumes guest code. Return
        BIWA_NSO_SUPERVISOR_CALL to report an unhandled or terminal SVC. */
     BiwaNsoResult (*supervisor_call)(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
+    uint64_t* block_budget; /* Set by the dispatcher while running compiled blocks. */
 };
+
+static inline bool biwa_nso_next_block(BiwaNsoContext* ctx) {
+    if (ctx->block_budget) {
+        if (*ctx->block_budget == 0) {
+            return false;
+        }
+        --*ctx->block_budget;
+    }
+    return true;
+}
 
 typedef struct BiwaNsoBlock {
     uint64_t offset;
@@ -63,6 +75,8 @@ typedef struct BiwaNsoProgram {
     size_t block_count;
     uint8_t build_id[32];
     uint8_t sha256[32];
+    const BiwaCodePatch* patches;  /* Sorted, non-overlapping edits to the pinned image. */
+    size_t patch_count;
 } BiwaNsoProgram;
 
 typedef struct BiwaNsoLoadedModule {
@@ -76,7 +90,7 @@ typedef struct BiwaNsoStartup {
     size_t completed;  /* Number of initializers that returned successfully. */
 } BiwaNsoStartup;
 
-/* Runs initializers before starting modules[0], with one shared block budget. */
+/* Runs initializers before starting modules[0], with one shared block budget. Zero means unlimited. */
 BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
                                        BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks,
                                        BiwaNsoStartup* startup);
@@ -99,6 +113,9 @@ BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t
    Memory callbacks validate the complete span and leave guest memory unchanged on failure. */
 bool biwa_nso_is_load_store(uint32_t word);
 BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, uint32_t word);
+/* Ordered accesses emitted with the decoded form and operand fields fixed at lift time. */
+BiwaNsoResult biwa_nso_ordered_access(BiwaCpu* cpu, BiwaNsoContext* ctx, bool store, bool exclusive, bool pair,
+                                      unsigned rn, unsigned rt, unsigned rt2, unsigned rs, unsigned bytes);
 BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
 
 #ifdef __cplusplus

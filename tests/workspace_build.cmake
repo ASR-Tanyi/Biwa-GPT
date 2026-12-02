@@ -162,6 +162,26 @@ if(NOT build_log MATCHES "Reusing lifted main" OR NOT build_log MATCHES "peer: [
     message(FATAL_ERROR "Changing a peer hint must only re-lift that module: ${build_log}")
 endif()
 
+string(JSON named_takeover SET "${peer_hint}" revisions 0 takeovers
+    "[{\"module\":\"peer\",\"symbol\":\"biwa_fixture_tick\",\"callback\":\"biwa_port_test_tick\"}]")
+file(WRITE "${linked_port}/port.json" "${named_takeover}")
+file(APPEND "${linked_port}/port.cpp" "\nextern \"C\" void biwa_port_test_tick(BiwaCpu* cpu) { cpu->x[9] = 23; }\n")
+build("" "${linked_port}" "${linked}" "${game}")
+file(READ "${game}.biwa-build/generated/chunks/peer/0.c" peer_source)
+if(NOT peer_source MATCHES "biwa_port_test_tick\\(c\\)" OR NOT build_log MATCHES "Reusing lifted main")
+    message(FATAL_ERROR "A named peer takeover must resolve into only the peer's source: ${build_log}")
+endif()
+
+string(JSON launch_options SET "${named_takeover}" revisions 0 runtime
+    "{\"stack_size\":2097152,\"max_blocks\":1,\"run_main_initializers\":false}")
+file(WRITE "${linked_port}/port.json" "${launch_options}")
+build("" "${linked_port}" "${linked}" "${game}")
+execute_process(COMMAND "${game}/linked${SUFFIX}" --offscreen RESULT_VARIABLE status ERROR_VARIABLE err)
+if(NOT status STREQUAL "1" OR NOT err MATCHES "stopped with result 3" OR
+   NOT build_log MATCHES "Reusing lifted main" OR NOT build_log MATCHES "Reusing lifted peer")
+    message(FATAL_ERROR "Runtime switches must reach the launcher without changing generated guest code: ${build_log} ${err}")
+endif()
+
 string(REPEAT "X" ${romfs_size} tampered)
 file(WRITE "${linked}/romfs.bin" "${tampered}")
 build("romfs.bin SHA-256 mismatch" "${linked_port}" "${linked}" "${game}")

@@ -16,6 +16,9 @@
 
 namespace biwa::runtime {
 
+inline constexpr std::uint64_t kBootStackPageSize = 4096;
+inline constexpr std::uint64_t kMaxBootStackSize = 64 * UINT64_C(1024) * 1024;
+
 struct BootImport {
     std::string_view symbol;
     std::size_t thunk;  // Index into BootOptions::thunks.
@@ -39,7 +42,8 @@ struct BootIdentity {
 
 struct BootOptions {
     std::uint64_t base = UINT64_C(0x7100000000);
-    std::uint64_t max_blocks = 100000;
+    std::uint64_t max_blocks = 0;  // Zero leaves execution unbounded.
+    std::uint64_t stack_size = 1024 * UINT64_C(1024);  // Page-aligned byte size.
     void* port_data = nullptr;
     std::uint64_t thunk_base = 0;
     std::span<const BiwaGuestThunk> thunks{};

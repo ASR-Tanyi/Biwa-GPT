@@ -113,7 +113,7 @@ set(updated_game "${WORK}/play update")
 build("" "${updated_game}" --nsp "${archive}" --update "${update}" --keys "${keys}")
 file(READ "${updated_game}/data/manifest.json" updated_manifest)
 string(JSON revision GET "${updated_manifest}" revision)
-if(NOT revision STREQUAL "frame-5-update")
+if(NOT revision STREQUAL "frame-6-update")
     message(FATAL_ERROR "The effective ExeFS must select the update's pinned revision")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${updated_game}/data/exefs/main"

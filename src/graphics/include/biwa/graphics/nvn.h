@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "biwa/graphics/frame.h"
@@ -60,15 +61,79 @@ class NvnFrame {
     };
     static_assert(sizeof(Builder) == 64);
 
+    struct WindowBuilder {
+        std::uint64_t tag;
+        std::uint64_t device;
+        std::array<std::uint64_t, 5> textures;
+        std::uint32_t count;
+        std::uint32_t reserved;
+    };
+    static_assert(sizeof(WindowBuilder) == sizeof(Builder));
+
     struct Clear {
         Rgba8 color{};
         std::uint32_t mask = 0;
         void Apply(Rgba8& destination) const;
     };
 
-    struct Recording {
+    struct ClearTarget {
+        std::uint64_t texture;
         Clear clear;
+    };
+
+    struct DrawRange {
+        std::uint64_t texture;
+        std::uint64_t buffer;
+        std::uint64_t address;
+        std::uint32_t count;
+    };
+
+    struct UniformUpdate {
+        std::uint64_t buffer;
+        std::uint64_t address;
+        std::vector<std::byte> data;
+    };
+
+    using Command = std::variant<ClearTarget, DrawRange, UniformUpdate>;
+
+    struct Recording {
+        std::uint64_t device;
+        std::vector<Command> commands;
+        [[nodiscard]] bool References(Object kind, std::uint64_t address) const;
+    };
+
+    struct FrameContents {
+        Rgba8 color{};
         std::vector<DrawTriangle> triangles;
+    };
+
+    struct Texture {
+        FrameContents contents;
+        std::uint64_t submission = 0;
+        std::optional<VulkanFrame> offscreen;
+    };
+
+    struct Window {
+        std::vector<std::uint64_t> textures;
+        std::uint32_t next_texture = 0;
+        std::uint32_t active_texture = 0;
+        std::uint64_t acquiring_queue = 0;
+        std::uint64_t acquired_at = 0;
+        std::optional<VulkanFrame> swapchain;
+    };
+
+    struct CommandBuffer {
+        std::optional<Recording> recording;
+        std::uint64_t texture = 0;
+        std::uint64_t vertex_buffer = 0;
+        std::uint64_t vertex_address = 0;
+        std::uint64_t vertex_size = 0;
+    };
+
+    struct Resource {
+        Object kind;
+        Builder builder;
+        std::variant<std::monostate, Texture, Window, CommandBuffer> state;
     };
 
     using Handler = BiwaNsoResult (NvnFrame::*)(BiwaCpu&, BiwaNsoContext&);
@@ -85,10 +150,17 @@ class NvnFrame {
     BiwaNsoResult ReadBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address,
                               Builder& builder, bool allow_uninitialized = false);
     BiwaNsoResult WriteBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address, const Builder& builder);
-    [[nodiscard]] std::uint64_t Address(Object kind) const;
+    [[nodiscard]] const Resource* FindObject(Object kind, std::uint64_t address) const;
+    [[nodiscard]] Resource* FindObject(Object kind, std::uint64_t address);
     [[nodiscard]] bool IsObject(Object kind, std::uint64_t address) const;
     [[nodiscard]] bool OverlapsObjects(std::uint64_t address, std::uint64_t size) const;
-    [[nodiscard]] bool InUse(Object kind) const;
+    [[nodiscard]] bool OverlapsPoolStorage(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] bool InUse(Object kind, std::uint64_t address) const;
+    [[nodiscard]] std::uint64_t FindBuffer(std::uint64_t device, std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::uint64_t BufferBase(const Builder& buffer) const;
+    [[nodiscard]] CommandBuffer* ActiveCommands(std::uint64_t address);
+    BiwaNsoResult ReadHandles(BiwaNsoContext& context, std::uint64_t device, std::uint64_t address,
+                              std::uint32_t count, std::vector<const Recording*>& out);
 
     BiwaNsoResult Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap);
     BiwaNsoResult GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -96,6 +168,10 @@ class NvnFrame {
     BiwaNsoResult PoolSize(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BufferAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult TextureHandle(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult ColorDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BeginRecording(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -103,6 +179,8 @@ class NvnFrame {
     BiwaNsoResult ClearColor(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult DrawArrays(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult UpdateUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult CallCommands(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult EndRecording(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -110,25 +188,13 @@ class NvnFrame {
 
     const FrameMode mode_;
     const FramePipeline pipeline_;
-    std::array<std::uint64_t, static_cast<std::size_t>(Object::kCount)> objects_{};
-    std::uint64_t pool_address_ = 0;
-    std::uint64_t pool_size_ = 0;
-    std::uint64_t buffer_address_ = 0;
-    std::uint64_t buffer_size_ = 0;
-    FrameExtent texture_extent_{};
-    bool acquired_ = false;
-    bool submitted_ = false;
-    bool recording_ = false;
-    bool has_target_ = false;
-    std::uint64_t vertex_address_ = 0;
-    std::uint64_t vertex_size_ = 0;
-    Recording recorded_;
-    Rgba8 texture_color_{};
-    std::vector<DrawTriangle> texture_triangles_;
+    std::map<std::uint64_t, Resource> objects_;
     std::uint64_t next_handle_ = 1;
     std::map<std::uint64_t, Recording> recordings_;
+    std::uint64_t submission_ = 0;
     std::size_t frames_ = 0;
-    std::optional<VulkanFrame> target_;
+    std::uint64_t last_window_ = 0;
+    std::optional<VulkanFrame> retired_display_;
     std::optional<FramePixels> pixels_;
     std::optional<Error> failure_;
 };

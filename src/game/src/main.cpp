@@ -43,6 +43,7 @@ int Launch(const std::filesystem::path& data, FrameMode mode) {
         return 1;
     }
     runtime::BootOptions options;
+    ConfigurePortBoot(options);
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
     if (workspace->romfs) {

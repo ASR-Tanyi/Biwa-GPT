@@ -50,13 +50,14 @@ class Ipc {
     [[nodiscard]] IpcReply StageDomainObject(IpcService service) const;
     void CloseDomainObjects(std::uint32_t owner);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(
-        const Session& session, const IpcRequest& request, const GuestMemory& memory, std::uint64_t address);
+        const Session& session, const IpcRequest& request, GuestMemory& memory, std::uint64_t address);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchControl(
         const Session& session, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSettings(const IpcRequest& request) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFilesystem(
         const Session& session, const IpcRequest& request);
-    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request) const;
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
+                                                                        GuestMemory& memory) const;
 
     std::array<Session, 64> sessions_{};
     std::array<DomainObject, 128> objects_{};

@@ -8,6 +8,7 @@
 #include <span>
 #include <string_view>
 
+#include "biwa/core/file.h"
 #include "biwa/runtime/boot.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
@@ -436,13 +437,27 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(copied, outside) || reply[6] != 0 || !bytes_match()) {
         return Failure("A zero-length read at end of storage must leave the output unchanged");
     }
+    constexpr std::uint32_t large_size = 128 * 1024 + 3;
+    const auto large_output = output - large_size;
+    auto large_read = BindReceive(read, large_output, large_size + 1);
+    large_read[14] = large_size;
+    const std::byte sentinel{0x66};
+    std::byte boundary{};
+    std::array<std::byte, 2> tail;
+    if (!context->write(context->state, output, &sentinel, 1) ||
+        !send(copied, large_read) || reply[6] != 0 ||
+        !context->read(context->state, large_output + 64 * 1024, &boundary, 1) || boundary != std::byte{0x5a} ||
+        !context->read(context->state, output - 1, tail.data(), tail.size()) ||
+        tail != std::array{std::byte{0x5a}, sentinel}) {
+        return Failure("IStorage must stream across chunk boundaries and preserve the unrequested tail");
+    }
     return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
+    if (argc != 3) {
         return 2;
     }
     const BiwaNsoBlock entry{0, ExerciseIpc};
@@ -472,9 +487,17 @@ int main(int argc, char** argv) {
     const BiwaNsoBlock filesystem_entry{0, ExerciseFilesystem};
     program.blocks = &filesystem_entry;
     options.settings_language_code = "en-US";
-    std::uint64_t image_size = std::filesystem::file_size(argv[1]);
+    auto romfs = biwa::ReadFileBytes(argv[1]);
+    if (!romfs) {
+        return 1;
+    }
+    romfs->resize(192 * 1024, std::byte{0x5a});
+    if (!biwa::WriteFileAtomic(argv[2], *romfs)) {
+        return 1;
+    }
+    std::uint64_t image_size = romfs->size();
     for (const bool has_image : {false, true}) {
-        options.romfs_image = has_image ? std::filesystem::path(argv[1]) : std::filesystem::path{};
+        options.romfs_image = has_image ? std::filesystem::path(argv[2]) : std::filesystem::path{};
         options.port_data = has_image ? &image_size : nullptr;
         const auto boot = biwa::runtime::BootNso(argv[1], program, options);
         if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
@@ -482,7 +505,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    options.romfs_image /= "romfs.bin";  // The NSO path is a file, so it cannot contain an image.
+    options.romfs_image /= "romfs.bin";  // The configured path already names a file.
     const auto missing = biwa::runtime::BootNso(argv[1], program, options);
     if (missing || !missing.error().message().contains("romfs.bin")) {
         std::cerr << "Boot must report an unreadable configured RomFS image\n";

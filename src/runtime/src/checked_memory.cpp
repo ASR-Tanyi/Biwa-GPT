@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "biwa/runtime/module.h"
+#include "biwa/runtime/mem_access.h"
 
 #include <array>
 #include <cstddef>
@@ -69,15 +69,16 @@ struct CheckedMemoryBackend : RegisterBackend {
         }
         const bool pair = form == OrderedMemoryForm::kLoadExclusivePair ||
                           form == OrderedMemoryForm::kStoreExclusivePair;
-        const OrderedAccess access{
-            .address = ReadXsp((word >> 5) & 31).bits,
-            .reg = word & 31,
-            .second_reg = (word >> 10) & 31,
-            .status_reg = (word >> 16) & 31,
-            .bytes = 1u << (word >> 30),
-            .pair = pair,
-            .exclusive = form != OrderedMemoryForm::kLoadAcquire && form != OrderedMemoryForm::kStoreRelease,
-        };
+        const bool store = form == OrderedMemoryForm::kStoreRelease || form == OrderedMemoryForm::kStoreExclusive ||
+                           form == OrderedMemoryForm::kStoreExclusivePair;
+        const bool exclusive = form != OrderedMemoryForm::kLoadAcquire && form != OrderedMemoryForm::kStoreRelease;
+        return AccessOrdered(store, exclusive, pair, (word >> 5) & 31, word & 31, (word >> 10) & 31,
+                             (word >> 16) & 31, 1u << (word >> 30));
+    }
+
+    BiwaNsoResult AccessOrdered(bool store, bool exclusive, bool pair, unsigned rn, unsigned rt,
+                                 unsigned rt2, unsigned rs, unsigned bytes) {
+        const OrderedAccess access{ReadXsp(rn).bits, rt, rt2, rs, bytes, pair, exclusive};
         // Ordered forms require natural alignment. That also prevents their byte spans from wrapping.
         if (!sem_is_aligned(access.address, access.Size())) {
             if (access.exclusive) {
@@ -87,18 +88,7 @@ struct CheckedMemoryBackend : RegisterBackend {
             return result;
         }
 
-        switch (form) {
-            case OrderedMemoryForm::kLoadAcquire:
-            case OrderedMemoryForm::kLoadExclusive:
-            case OrderedMemoryForm::kLoadExclusivePair:
-                return LoadOrdered(access);
-            case OrderedMemoryForm::kStoreRelease:
-            case OrderedMemoryForm::kStoreExclusive:
-            case OrderedMemoryForm::kStoreExclusivePair:
-                return StoreOrdered(access);
-            default:
-                return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
-        }
+        return store ? StoreOrdered(access) : LoadOrdered(access);
     }
 
     BiwaNsoResult LoadOrdered(const OrderedAccess& access) {
@@ -169,15 +159,13 @@ struct CheckedMemoryBackend : RegisterBackend {
     }
 
     void Read(std::uint64_t address, void* data, std::size_t size) {
-        if (size - 1 > UINT64_MAX - address || !context.read ||
-            !context.read(context.state, address, data, size)) {
+        if (!biwa_checked_read(&context, address, data, size)) {
             Fault(address);
         }
     }
 
     void Write(std::uint64_t address, const void* data, std::size_t size) {
-        if (size - 1 > UINT64_MAX - address || !context.write ||
-            !context.write(context.state, address, data, size)) {
+        if (!biwa_checked_write(&context, address, data, size)) {
             Fault(address);
         }
     }
@@ -193,6 +181,17 @@ struct CheckedMemoryBackend : RegisterBackend {
 extern "C" bool biwa_nso_is_load_store(std::uint32_t word) {
     const auto op = biwa::a64::Decode(word);
     return op && biwa::a64::IsCheckedMemory(*op);
+}
+
+extern "C" BiwaNsoResult biwa_nso_ordered_access(BiwaCpu* cpu, BiwaNsoContext* ctx, bool store,
+                                                 bool exclusive, bool pair, unsigned rn, unsigned rt,
+                                                 unsigned rt2, unsigned rs, unsigned bytes) {
+    if (rn > 31 || rt > 31 || rt2 > 31 || rs > 31 ||
+        (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)) {
+        return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
+    }
+    CheckedMemoryBackend backend{{cpu}, *ctx};
+    return backend.AccessOrdered(store, exclusive, pair, rn, rt, rt2, rs, bytes);
 }
 
 extern "C" BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, std::uint32_t word) {

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "biwa/core/error.h"
+#include "biwa/a64/patch.h"
 #include "biwa/nx/nso.h"
 
 namespace biwa::lift {
@@ -100,5 +101,6 @@ struct Module {
 // unwind data in forms compilers do not emit for the console (no search table, 64-bit entries,
 // indirect or text-relative pointers).
 Result<Module> LoadModule(nx::Nso nso);
+Status ApplyCodePatches(Module& module, std::span<const BiwaCodePatch> patches);
 
 }  // namespace biwa::lift

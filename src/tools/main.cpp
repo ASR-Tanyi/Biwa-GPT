@@ -181,15 +181,21 @@ void InspectNso(const std::filesystem::path& input, bool analyze) {
 
 }  // namespace
 
-std::string biwa::tools::LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
-                                    const std::filesystem::path& coverage) {
+std::string biwa::tools::LiftModule(lift::PortRevision port, const std::filesystem::path& input,
+                                    const std::filesystem::path& coverage, const lift::ChunkSink& chunks) {
     auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256, port.module));
-    const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
+    auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
+    Checked(lift::ApplyCodePatches(module, port.patches));
     auto seeds = biwa::lift::SeedEntries(module);
     const auto add_seed = [&](std::uint64_t offset, biwa::lift::EntrySource source) {
         const auto kind = biwa::lift::EntrySourceName(source);
         if (!module.text.Contains(offset) || module.text.end - offset < 4) {
             throw std::runtime_error(std::format("{} entry {}+{:#x} is outside .text", kind, port.module, offset));
+        }
+        if (std::ranges::any_of(port.analysis.data_ranges, [offset](const lift::Range& range) {
+                return range.Contains(offset);
+            })) {
+            throw std::runtime_error(std::format("{} entry {}+{:#x} is in a data range", kind, port.module, offset));
         }
         std::uint32_t word = 0;
         std::memcpy(&word, module.image.data() + offset, sizeof(word));
@@ -209,8 +215,29 @@ std::string biwa::tools::LiftModule(const lift::PortRevision& port, const std::f
     for (const auto offset : port.entries) {
         add_seed(offset, biwa::lift::EntrySource::kProfile);
     }
-    const auto analysis = biwa::lift::Analyze(module, seeds);
-    auto source = biwa::lift::EmitModule(module, analysis, port);
+    for (const auto& [name, binding] : port.symbol_takeovers) {
+        std::optional<std::uint64_t> offset;
+        for (const auto& symbol : module.symbols) {
+            if (!symbol.defined || symbol.section >= lift::kFirstSpecialSection || symbol.name != name ||
+                (symbol.type != lift::kSymbolFunction && symbol.type != lift::kSymbolNoType) ||
+                !module.text.Contains(symbol.value)) {
+                continue;
+            }
+            if (offset && *offset != symbol.value) {
+                throw std::runtime_error(std::format("ambiguous takeover symbol '{}' in {}", name, port.module));
+            }
+            offset = symbol.value;
+        }
+        if (!offset) {
+            throw std::runtime_error(std::format("takeover symbol '{}' has no definition in {} .text", name, port.module));
+        }
+        if (!port.takeovers.try_emplace(*offset, binding).second) {
+            throw std::runtime_error(std::format("duplicate takeover at {}+{:#x}", port.module, *offset));
+        }
+        add_seed(*offset, lift::EntrySource::kProfile);
+    }
+    const auto analysis = biwa::lift::Analyze(module, seeds, port.analysis);
+    auto source = chunks ? lift::EmitModuleChunks(module, analysis, port, chunks) : lift::EmitModule(module, analysis, port);
     std::cout << std::format("{}: {} functions, {} rejected entries\n", port.module, analysis.functions.size(),
                              analysis.rejected.size());
     return source;

@@ -34,10 +34,11 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 find_package(Threads REQUIRED)
 # Archives are explicit link dependencies. Some linkers split paths with spaces in their depfiles.
 set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)
-foreach(module IN LISTS BIWA_MODULES)
-    list(APPEND generated_modules "${BIWA_GENERATED}/${module}.c")
+include("${BIWA_GENERATED}/sources.cmake")
+add_executable(biwa-game "${BIWA_GENERATED}/game.cpp" "${BIWA_PORT}/port.cpp")
+foreach(source IN LISTS biwa_generated_sources)
+    target_sources(biwa-game PRIVATE "${BIWA_GENERATED}/${source}")
 endforeach()
-add_executable(biwa-game ${generated_modules} "${BIWA_GENERATED}/game.cpp" "${BIWA_PORT}/port.cpp")
 target_include_directories(biwa-game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 foreach(library IN ITEMS biwa_game biwa_boot biwa_graphics biwa_module biwa_nx biwa_lz4

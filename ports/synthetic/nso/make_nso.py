@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 
-def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b"", rodata_base=0x800, data_base=0x1000):
+def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b"", rodata_base=0x800, data_base=0x1000,
+              build_id=bytes(range(32))):
     text = bytearray(text_size)
     if instructions is None:
         instructions = {
@@ -46,7 +47,7 @@ def build_nso(instructions=None, text_size=0xA8, rodata=b"", extra_data=b"", rod
         "<4s6i", text, mod0, b"MOD0", data_base - mod0, data_end - mod0,
         data_end - mod0, data_base - mod0, data_base - mod0, data_end - mod0
     )
-    return pack_nso(text, rodata, data, rodata_base if rodata else data_base, data_base, 0)
+    return pack_nso(text, rodata, data, rodata_base if rodata else data_base, data_base, 0, build_id)
 
 
 def pack_nso(text, rodata, data, rodata_base, data_base, bss_size, build_id=bytes(range(32))):
@@ -533,9 +534,6 @@ def build_frame_nso():
             immediate(3, vertex_bytes)
             blr(17)
             call("nvnCommandBufferDrawArrays", ((0, command),), ((1, 4), (2, 0), (3, len(positions))))
-            for i in range(len(positions)):
-                adr(2, pool_storage + vertex_offset + i * stride)
-                emit(0xB900005F)  # str wzr, [x2] (collapse the triangle onto its vertical axis)
 
         lookup("nvnCommandBufferEndRecording")
         adr(0, command)
@@ -543,11 +541,20 @@ def build_frame_nso():
         adr(2, handle)
         emit(0xF9000040)  # str x0, [x2]
 
+    # Supply the final vertex values after recording. DrawArrays should read them at submission.
+    for i, (x, _) in enumerate(positions):
+        adr(2, pool_storage + vertex_offset + i * stride)
+        bits = struct.unpack("<I", struct.pack("<f", x))[0]
+        emit(0x52A00003 | ((bits >> 16) << 5))  # movz w3, #high16, lsl #16
+        emit(0xB9000043)  # str w3, [x2]
     lookup("nvnQueueSubmitCommands")
     adr(0, queue)
     immediate(1, 2)
     adr(2, handles)
     blr(17)
+    for i in range(len(positions)):
+        adr(2, pool_storage + vertex_offset + i * stride)
+        emit(0xB900005F)  # These writes occur after the submitted draw has consumed the vertices.
 
     lookup("nvnQueuePresentTexture")
     adr(0, queue)
@@ -576,10 +583,10 @@ def build_frame_nso():
     struct.pack_into("<i", extra_data, index - extra_base, -1)
     struct.pack_into("<4f", extra_data, first_color - extra_base, 32 / 255, 0, 192 / 255, 1)
     struct.pack_into("<4f", extra_data, second_color - extra_base, 0, 128 / 255, 0, 0)
-    for i, (x, y) in enumerate(positions):
+    for i, (_, y) in enumerate(positions):
         struct.pack_into("<ff4B", extra_data, pool_storage + vertex_offset - extra_base + i * stride,
-                         x, y, 224, 48, 16, 255)
-    return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base)
+                         0, y, 224, 48, 16, 255)
+    return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base, bytes([6]) + bytes(range(1, 32)))
 
 
 if __name__ == "__main__":

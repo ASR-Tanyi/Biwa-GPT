@@ -26,8 +26,7 @@ namespace {
 using a64::Op;
 
 constexpr std::uint64_t kAddressSpaceSize = UINT64_C(1) << 39;
-constexpr std::uint64_t kStackBase = UINT64_C(0x7fff000000);
-constexpr std::uint64_t kStackSize = 64 * 1024;
+constexpr std::uint64_t kStackTop = UINT64_C(0x7fff010000);
 constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
 constexpr std::uint64_t kThreadLocalPageSize = 4096;
 constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
@@ -156,9 +155,9 @@ std::optional<std::uint64_t> ProcessInfoValue(InfoType type, const Execution& ex
         case InfoType::kAslrRegionSize:
             return kAddressSpaceSize;
         case InfoType::kStackRegionAddress:
-            return kStackBase;
+            return kStackTop - execution.options.stack_size;
         case InfoType::kStackRegionSize:
-            return kStackSize;
+            return execution.options.stack_size;
         case InfoType::kProgramId:
             return execution.options.identity.program_id;
     }
@@ -386,19 +385,23 @@ Result<std::uint64_t> RelocationValue(const LoadedImage& image, const lift::Relo
         return Failf(Errc::kUnsupported, "symbol '{}' requires TLS or a resolver at {}+{:#x}",
                      symbol.name, image.name, relocation.offset);
     }
-    if (symbol.defined) {
+    const bool preemptible = symbol.visibility == lift::kVisibilityDefault &&
+        (symbol.binding == lift::kBindingGlobal || symbol.binding == lift::kBindingWeak);
+    if (symbol.defined && !preemptible) {
         return DefinitionAddress(image, symbol).transform([addend](auto address) { return address + addend; });
     }
-    if (symbol.visibility != lift::kVisibilityDefault) {
-        return Failf(Errc::kUnsupported, "undefined non-default symbol '{}' at {}+{:#x}",
-                     symbol.name, image.name, relocation.offset);
-    }
-    if (const auto slot = imports.find(symbol.name); slot != imports.end()) {
-        if (relocation.addend != 0 || (symbol.type != lift::kSymbolFunction && symbol.type != lift::kSymbolNoType)) {
-            return Failf(Errc::kUnsupported, "import '{}' at {}+{:#x} cannot address a function thunk",
+    if (!symbol.defined) {
+        if (symbol.visibility != lift::kVisibilityDefault) {
+            return Failf(Errc::kUnsupported, "undefined non-default symbol '{}' at {}+{:#x}",
                          symbol.name, image.name, relocation.offset);
         }
-        return slot->second;
+        if (const auto slot = imports.find(symbol.name); slot != imports.end()) {
+            if (relocation.addend != 0 || (symbol.type != lift::kSymbolFunction && symbol.type != lift::kSymbolNoType)) {
+                return Failf(Errc::kUnsupported, "import '{}' at {}+{:#x} cannot address a function thunk",
+                             symbol.name, image.name, relocation.offset);
+            }
+            return slot->second;
+        }
     }
     if (const auto binding = exports.find(symbol.name); binding != exports.end()) {
         const auto& definition = *binding->second.symbol;
@@ -410,6 +413,9 @@ Result<std::uint64_t> RelocationValue(const LoadedImage& image, const lift::Relo
         }
         return DefinitionAddress(*binding->second.image, definition)
             .transform([addend](auto address) { return address + addend; });
+    }
+    if (symbol.defined) {
+        return DefinitionAddress(image, symbol).transform([addend](auto address) { return address + addend; });
     }
     if (symbol.binding == lift::kBindingWeak) {
         return addend;
@@ -463,6 +469,13 @@ Result<LoadedImage> ReadImage(const BootModule& input) {
     }
     if (module->zero_fill.end > UINT64_MAX - input.base) {
         return Failf(Errc::kInvalidArgument, "invalid NSO guest base address for {}", input.name);
+    }
+    if (program.patch_count != 0 && !program.patches) {
+        return Failf(Errc::kCorrupt, "missing code patches for {}", input.name);
+    }
+    auto patched = lift::ApplyCodePatches(*module, {program.patches, program.patch_count});
+    if (!patched) {
+        return std::unexpected(std::move(patched).error().WithContext(input.name));
     }
     return LoadedImage{input.name, input.base, std::move(*module), input.run_initializers};
 }
@@ -544,7 +557,11 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
         if (!options.companions.empty()) {
             for (const auto& symbol : image.module.symbols) {
                 if (IsExport(symbol)) {
-                    exports.try_emplace(symbol.name, Export{&image, &symbol});
+                    const auto [binding, inserted] = exports.try_emplace(symbol.name, Export{&image, &symbol});
+                    if (!inserted && symbol.binding == lift::kBindingGlobal &&
+                        binding->second.symbol->binding == lift::kBindingWeak) {
+                        binding->second = Export{&image, &symbol};
+                    }
                 }
             }
         }
@@ -574,6 +591,10 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     if (options.identity.thread_handle >= kCurrentThreadHandle) {
         return Fail(Errc::kInvalidArgument, "a bootstrap thread handle cannot use the pseudo-handle range");
     }
+    if (options.stack_size == 0 || options.stack_size % kBootStackPageSize != 0 ||
+        options.stack_size > kMaxBootStackSize) {
+        return Fail(Errc::kInvalidArgument, "guest stack size must be page aligned and between 4 KiB and 64 MiB");
+    }
     if (options.heap_base == 0 || options.heap_base % kHeapGranularity != 0 ||
         options.heap_capacity == 0 || options.heap_capacity % kHeapGranularity != 0 ||
         options.heap_capacity > kMaxHeapSize) {
@@ -589,7 +610,8 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     if (!process) {
         return std::unexpected(std::move(process).error());
     }
-    BIWA_RETURN_IF_ERROR(process->memory.Map(kStackBase, kStackSize, kReadWrite, {}, GuestMemoryType::kStack));
+    BIWA_RETURN_IF_ERROR(process->memory.Map(kStackTop - options.stack_size, options.stack_size, kReadWrite, {},
+                                             GuestMemoryType::kStack));
     BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, kThreadLocalPageSize, kReadWrite, {},
                                              GuestMemoryType::kThreadLocal));
     BIWA_RETURN_IF_ERROR(process->memory.ReserveHeap(options.heap_base, options.heap_capacity));
@@ -602,7 +624,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         romfs = std::move(*input);
     }
     BootReport report;
-    report.cpu.sp = kStackBase + kStackSize;
+    report.cpu.sp = kStackTop;
     report.cpu.x[1] = options.identity.thread_handle;
     report.cpu.tpidrro_el0 = kThreadLocalPage + kMainThreadLocalOffset;
     Execution execution{

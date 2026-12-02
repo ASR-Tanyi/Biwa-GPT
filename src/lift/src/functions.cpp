@@ -7,9 +7,11 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <format>
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 
 #include "biwa/a64/decoder.h"
 
@@ -86,7 +88,24 @@ bool EndsBlock(Flow flow) { return flow != Flow::kNext && flow != Flow::kCall; }
 // The module's code: .text words and its FDEs.
 class Code {
    public:
-    explicit Code(const Module& module) : module_(module) {
+    Code(const Module& module, const AnalysisHints& hints) : module_(module), hints_(hints) {
+        auto previous_end = module_.text.begin;
+        for (const auto& range : hints_.data_ranges) {
+            if (range.begin % 4 || range.end % 4 || range.begin < previous_end ||
+                range.end <= range.begin || range.end > module_.text.end) {
+                throw std::runtime_error("data_ranges must be disjoint aligned ranges within .text");
+            }
+            previous_end = range.end;
+        }
+        for (const auto& [branch, targets] : hints_.jump_tables) {
+            if (!Contains(branch) || a64::Decode(Word(branch)) != Op::BR || targets.empty() ||
+                !std::ranges::all_of(targets, [&](std::uint64_t target) {
+                    return Contains(target) && a64::Decode(Word(target)).has_value();
+                })) {
+                throw std::runtime_error(std::format("invalid jump table at {:#x}: expected BR and decodable .text targets",
+                                                     branch));
+            }
+        }
         for (const Fde& fde : module.fdes) {
             boundaries_.push_back(fde.begin);
             boundaries_.push_back(fde.begin + fde.size);
@@ -97,7 +116,7 @@ class Code {
     // Whether `address` is an instruction slot in .text.
     [[nodiscard]] bool Contains(std::uint64_t address) const {
         return address % 4 == 0 && module_.text.Contains(address) && module_.text.end - address >= 4 &&
-               nx::RangeFits(address, 4, module_.image.size());
+               nx::RangeFits(address, 4, module_.image.size()) && !IsData(address);
     }
 
     [[nodiscard]] std::uint32_t Word(std::uint64_t address) const {
@@ -146,7 +165,9 @@ class Code {
         const std::size_t fde = FdeOf(address);
         const std::uint64_t floor = fde != module_.fdes.size() ? module_.fdes[fde].begin : module_.text.begin;
         const std::uint64_t back = address - std::min<std::uint64_t>(address, 4 * kSliceLength);
-        return std::max(floor, back);
+        const auto after_data = std::ranges::upper_bound(hints_.data_ranges, address, {}, &Range::end);
+        const auto last_data_end = after_data == hints_.data_ranges.begin() ? 0 : std::prev(after_data)->end;
+        return std::max({floor, back, last_data_end});
     }
 
     // Whether `address` lies inside an FDE, past its start: a label of that function.
@@ -168,8 +189,21 @@ class Code {
 
     [[nodiscard]] std::size_t FdeCount() const { return module_.fdes.size(); }
 
+    [[nodiscard]] std::optional<JumpTable> HintedJumpTable(std::uint64_t branch) const {
+        if (const auto hint = hints_.jump_tables.find(branch); hint != hints_.jump_tables.end()) {
+            return JumpTable{.branch = branch, .count = hint->second.size(), .targets = hint->second};
+        }
+        return std::nullopt;
+    }
+
    private:
+    [[nodiscard]] bool IsData(std::uint64_t address) const {
+        const auto next = std::ranges::upper_bound(hints_.data_ranges, address, {}, &Range::begin);
+        return next != hints_.data_ranges.begin() && std::prev(next)->Contains(address);
+    }
+
     const Module& module_;
+    const AnalysisHints& hints_;
     std::vector<std::uint64_t> boundaries_;
 };
 
@@ -566,7 +600,7 @@ Function Build(const Code& code, std::uint64_t entry, const std::map<std::uint64
     while (!work.empty() && seen.size() < kMaxInstructions) {
         std::uint64_t at = work.back();
         work.pop_back();
-        std::array<std::optional<std::uint64_t>, 32> pages{};  // ADRP results along this run
+        std::array<std::optional<std::uint64_t>, 31> pages{};  // ADRP results in X0..X30
         while (!seen.contains(at)) {
             const std::uint32_t word = code.Word(at);
             const std::optional<Op> op = a64::Decode(word);
@@ -574,21 +608,32 @@ Function Build(const Code& code, std::uint64_t entry, const std::map<std::uint64
             if (op == Op::ADR) {
                 discover(at + SignExtend((((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3), 21),
                          EntrySource::kAddress, at);
-            } else if (op == Op::ADRP) {
-                const std::uint64_t page = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3);
-                pages[word & 31] = (at & ~std::uint64_t{0xFFF}) + (SignExtend(page, 21) << 12);
-            } else if (op == Op::ADD_imm && (word >> 31) != 0) {
-                const std::optional<std::uint64_t> page = pages[(word >> 5) & 31];
-                if (page) {
-                    const std::uint64_t imm = std::uint64_t{(word >> 10) & 0xFFF} << (((word >> 22) & 1) * 12);
-                    discover(*page + imm, EntrySource::kAddress, at);
+            } else if (op == Op::ADD_imm && (word >> 31) != 0 && ((word >> 22) & 1) == 0) {
+                const auto rn = (word >> 5) & 31;
+                if (rn < pages.size() && pages[rn]) {
+                    discover(*pages[rn] + ((word >> 10) & 0xFFF), EntrySource::kAddress, at);
                 }
-                pages[word & 31].reset();
+            }
+            const Insn insn{at, word, op};
+            for (unsigned reg = 0; reg < pages.size(); ++reg) {
+                if (pages[reg] && MayWrite(insn, reg)) {
+                    pages[reg].reset();
+                }
+            }
+            if (op == Op::ADRP && insn.Rd() < pages.size()) {
+                const std::uint64_t page = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3);
+                pages[insn.Rd()] = (at & ~std::uint64_t{0xFFF}) + (SignExtend(page, 21) << 12);
             }
             if (instruction.flow == Flow::kIndirect) {
-                if (const std::optional<std::uint64_t> slot = MatchPlt(code, at)) {
-                    instruction = {.flow = Flow::kImport, .target = *slot};
-                } else if (std::optional<JumpTable> table = MatchJumpTable(code, at)) {
+                auto table = code.HintedJumpTable(at);
+                if (!table) {
+                    if (const auto slot = MatchPlt(code, at)) {
+                        instruction = {.flow = Flow::kImport, .target = *slot};
+                    } else {
+                        table = MatchJumpTable(code, at);
+                    }
+                }
+                if (table) {
                     instruction = {.flow = Flow::kJumpTable, .target = table->table};
                     for (const std::uint64_t target : table->targets) {
                         leaders.insert(target);
@@ -690,8 +735,8 @@ Function Build(const Code& code, std::uint64_t entry, const std::map<std::uint64
 
 }  // namespace
 
-Analysis Analyze(const Module& module, const std::vector<Entry>& seeds) {
-    const Code code(module);
+Analysis Analyze(const Module& module, const std::vector<Entry>& seeds, const AnalysisHints& hints) {
+    const Code code(module, hints);
     std::map<std::uint64_t, Entry> entries;
     std::vector<std::uint64_t> work;
     for (const Entry& seed : seeds) {

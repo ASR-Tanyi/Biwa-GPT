@@ -634,4 +634,27 @@ Result<Module> LoadModule(nx::Nso nso) {
     return module;
 }
 
+Status ApplyCodePatches(Module& module, std::span<const BiwaCodePatch> patches) {
+    std::optional<std::uint64_t> previous;
+    for (const auto& patch : patches) {
+        if (patch.offset % 4 != 0 || !module.text.Contains(patch.offset) || module.text.end - patch.offset < 4) {
+            return Failf(Errc::kInvalidArgument, "code patch at {:#x} is outside aligned .text", patch.offset);
+        }
+        if (previous && patch.offset <= *previous) {
+            return Failf(Errc::kInvalidArgument, "duplicate or unsorted code patch at {:#x}", patch.offset);
+        }
+        std::uint32_t original;
+        std::memcpy(&original, module.image.data() + patch.offset, sizeof(original));
+        if (original != patch.expected) {
+            return Failf(Errc::kCorrupt, "code patch at {:#x} expected {:#010x}, found {:#010x}",
+                         patch.offset, patch.expected, original);
+        }
+        previous = patch.offset;
+    }
+    for (const auto& patch : patches) {
+        std::memcpy(module.image.data() + patch.offset, &patch.replacement, sizeof(patch.replacement));
+    }
+    return {};
+}
+
 }  // namespace biwa::lift

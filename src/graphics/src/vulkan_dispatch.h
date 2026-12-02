@@ -83,10 +83,12 @@ struct VulkanLibrary {
     F(FreeMemory)                \
     F(MapMemory)                 \
     F(UnmapMemory)               \
+    F(FlushMappedMemoryRanges)   \
     F(InvalidateMappedMemoryRanges) \
     F(CmdPipelineBarrier)        \
     F(CmdClearColorImage)        \
     F(CmdCopyImageToBuffer)       \
+    F(CmdCopyBuffer)              \
     F(CreateImageView)            \
     F(DestroyImageView)           \
     F(CreateShaderModule)        \
@@ -100,7 +102,7 @@ struct VulkanLibrary {
     F(CmdBindPipeline)           \
     F(CmdSetViewport)            \
     F(CmdSetScissor)             \
-    F(CmdPushConstants)          \
+    F(CmdBindVertexBuffers)      \
     F(CmdDraw)
 
 #ifdef _WIN32

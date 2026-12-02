@@ -42,7 +42,7 @@ target_link_libraries(biwa_nx PUBLIC biwa_core PRIVATE biwa_lz4 MbedTLS::mbedcry
 
 add_library(biwa_module STATIC src/lift/src/module.cpp)
 target_include_directories(biwa_module PUBLIC src/lift/include)
-target_link_libraries(biwa_module PUBLIC biwa_nx)
+target_link_libraries(biwa_module PUBLIC biwa_nx biwa_a64_headers)
 
 add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c src/runtime/src/checked_memory.cpp)
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
@@ -169,7 +169,7 @@ add_custom_command(OUTPUT "${biwa_frame_fixture}"
     DEPENDS "${biwa_nso_port_dir}/make_nso.py"
     VERBATIM)
 add_custom_command(OUTPUT "${biwa_frame_source}"
-    COMMAND "${biwa_lifter}" lift-nso "${biwa_frame_profile}" frame-5 "${biwa_frame_fixture}" "${biwa_frame_source}"
+    COMMAND "${biwa_lifter}" lift-nso "${biwa_frame_profile}" frame-6 "${biwa_frame_fixture}" "${biwa_frame_source}"
     DEPENDS "${biwa_frame_profile}" "${biwa_frame_fixture}" ${biwa_lifter_dependency}
     VERBATIM)
 add_executable(biwa-demo-frame "${biwa_frame_source}" "${biwa_frame_port_dir}/launch.cpp" "${biwa_frame_port_dir}/port.cpp")

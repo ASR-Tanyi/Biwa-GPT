@@ -29,6 +29,8 @@ constexpr std::uint64_t kPool = kMemory + 0x6300;
 constexpr std::uint64_t kBuffer = kMemory + 0x6400;
 constexpr std::uint64_t kPoolStorage = kMemory + 0x9000;
 constexpr std::uint64_t kPoolSize = 0x4000;
+constexpr std::uint64_t kSecondStorage = 0x40000;
+constexpr std::uint64_t kSecondSize = 0x6000;
 
 bool Probe(void* state, std::uint64_t address, std::size_t size, bool writable) {
     return static_cast<GuestMemory*>(state)->CanAccess(address, size,
@@ -180,11 +182,140 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
     return true;
 }
 
+bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
+    constexpr std::uint64_t pool = kMemory + 0x6800;
+    constexpr std::uint64_t buffer = kMemory + 0x6900;
+    constexpr std::uint64_t window = kMemory + 0x6a00;
+    constexpr std::uint64_t command = kMemory + 0x6680;
+    constexpr std::array<std::uint64_t, 2> textures{kMemory + 0x6500, kMemory + 0x65c0};
+    constexpr std::uint64_t pool_builder = kMemory + 0x1c0;
+    constexpr std::uint64_t texture_builder = kMemory + 0x200;
+    constexpr std::uint64_t window_builder = kMemory + 0x280;
+    constexpr std::uint64_t buffer_builder = kMemory + 0x300;
+    constexpr std::uint64_t data = kMemory + 0x400;
+    constexpr auto uniform = kSecondStorage + 0x4000;
+    BiwaCpu cpu{};
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
+        const auto invoke = Find(memory, context, lookup, name);
+        cpu = {};
+        std::ranges::copy(args, cpu.x);
+        return invoke && invoke(&cpu, &context) == BIWA_NSO_OK;
+    };
+    if (!call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kSecondStorage, kSecondSize}) ||
+        !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x12}) ||
+        !call("nvnMemoryPoolInitialize", {pool, pool_builder}) || cpu.x[0] != 1 ||
+        !call("nvnMemoryPoolMap", {pool}) || cpu.x[0] != kSecondStorage ||
+        !call("nvnMemoryPoolMap", {kPool}) || cpu.x[0] != kPoolStorage ||
+        !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, 16}) ||
+        !call("nvnBufferInitialize", {buffer, buffer_builder}) || cpu.x[0] != 1 ||
+        !call("nvnDeviceGetTextureHandle", {kDevice, 23, 7}) || cpu.x[0] != (UINT64_C(7) << 20 | 23)) {
+        std::cerr << "Resource identity and texture handles must survive a second initialization\n";
+        return false;
+    }
+    if (!call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
+        !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 32})) {
+        return false;
+    }
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        if (!call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x2000 * i}) ||
+            !call("nvnTextureInitialize", {textures[i], texture_builder}) || cpu.x[0] != 1) {
+            std::cerr << "Both textures must initialize in one pool\n";
+            return false;
+        }
+    }
+    const std::array<std::uint64_t, 2> zero{};
+    if (!Write(&memory, data, textures.data(), sizeof(textures)) ||
+        !call("nvnWindowBuilderSetTextures", {window_builder, textures.size(), data}) ||
+        !Write(&memory, data, zero.data(), sizeof(zero)) ||
+        !call("nvnWindowInitialize", {window, window_builder}) || cpu.x[0] != 1 ||
+        !call("nvnCommandBufferInitialize", {command, kDevice}) || cpu.x[0] != 1 ||
+        !call("nvnCommandBufferBeginRecording", {command}) ||
+        !call("nvnCommandBufferBeginRecording", {kCommand})) {
+        std::cerr << "Window texture lists and concurrent command recordings must own their state\n";
+        return false;
+    }
+    constexpr std::uint32_t value = 0xfedcba98;
+    if (!Write(&memory, data, &value, sizeof(value)) ||
+        !call("nvnCommandBufferUpdateUniformBuffer", {kCommand, uniform, 16, 4, sizeof(value), data}) ||
+        !call("nvnCommandBufferEndRecording", {kCommand})) {
+        return false;
+    }
+    const auto original = cpu.x[0];
+    if (!Write(&memory, data, &original, sizeof(original)) ||
+        !call("nvnCommandBufferCallCommands", {command, 1, data}) ||
+        !Write(&memory, data, zero.data(), sizeof(zero)) ||
+        !call("nvnDeviceFinalizeCommandHandle", {kDevice, original}) ||
+        call("nvnBufferFinalize", {buffer}) ||
+        !call("nvnCommandBufferEndRecording", {command})) {
+        std::cerr << "Called commands must own their payload and keep referenced resources live\n";
+        return false;
+    }
+    const auto captured = cpu.x[0];
+    const std::array<std::uint64_t, 2> invalid_batch{captured, 0};
+    std::uint32_t observed = 0;
+    if (!Write(&memory, data, invalid_batch.data(), sizeof(invalid_batch)) ||
+        call("nvnQueueSubmitCommands", {kQueue, 2, data}) ||
+        !Read(&memory, uniform + 4, &observed, sizeof(observed)) || observed != 0 ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !Read(&memory, uniform + 4, &observed, sizeof(observed)) || observed != value ||
+        !call("nvnDeviceFinalizeCommandHandle", {kDevice, captured}) ||
+        !call("nvnBufferFinalize", {buffer})) {
+        std::cerr << "Submission must apply owned uniform bytes only after validating all handles\n";
+        return false;
+    }
+    std::uint8_t mask = 0;
+    if (!call("nvnColorStateSetDefaults", {data}) ||
+        !call("nvnColorStateSetBlendEnable", {data, 2, 1}) ||
+        !Read(&memory, data, &mask, sizeof(mask)) || !Write(&memory, data + 8, &mask, sizeof(mask)) ||
+        !call("nvnColorStateSetDefaults", {data}) ||
+        !call("nvnColorStateGetBlendEnable", {data + 8, 2}) || cpu.x[0] != 1) {
+        std::cerr << "Color state should copy entirely in guest memory\n";
+        return false;
+    }
+    for (std::uint32_t i = 0; i < textures.size(); ++i) {
+        std::uint32_t index = UINT32_MAX;
+        const std::array<float, 4> clear{i == 0 ? 1.f : 0.f, i == 1 ? 1.f : 0.f, 0.f, 1.f};
+        if (!call("nvnQueueAcquireTexture", {kQueue, window, data}) || cpu.x[0] != 0 ||
+            !Read(&memory, data, &index, sizeof(index)) || index != i ||
+            !Write(&memory, data, &textures[i], sizeof(textures[i])) ||
+            !Write(&memory, data + 8, clear.data(), sizeof(clear)) ||
+            !call("nvnCommandBufferBeginRecording", {command}) ||
+            !call("nvnCommandBufferSetRenderTargets", {command, 1, data}) ||
+            !call("nvnCommandBufferClearColor", {command, 0, data + 8, 15}) ||
+            !call("nvnCommandBufferEndRecording", {command})) {
+            std::cerr << "Frame recording must target the selected texture\n";
+            return false;
+        }
+        const auto handle = cpu.x[0];
+        if (!Write(&memory, data, &handle, sizeof(handle)) ||
+            !call("nvnQueueSubmitCommands", {kQueue, 1, data})) {
+            return false;
+        }
+        if (!call("nvnQueuePresentTexture", {kQueue, window, i})) {
+            if (i == 0 && nvn.failure() && nvn.failure()->code() == biwa::Errc::kNotFound) {
+                return true;  // Headless runners without a Vulkan driver still exercise the object and command ABI.
+            }
+            return false;
+        }
+        const biwa::graphics::Rgba8 expected = i == 0 ? biwa::graphics::Rgba8{255, 0, 0, 255}
+                                                     : biwa::graphics::Rgba8{0, 255, 0, 255};
+        if (nvn.frames() != i + 1 || !nvn.pixels() || nvn.pixels()->center != expected ||
+            !call("nvnDeviceFinalizeCommandHandle", {kDevice, handle})) {
+            std::cerr << "A multi-texture window must rotate and present the corresponding pixels\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
     GuestMemory memory;
     if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
+        !memory.Map(kSecondStorage, kSecondSize, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead)) {
         return 1;
     }
@@ -257,5 +388,5 @@ int main() {
         std::cerr << "Failed submission should leave the texture unsubmitted\n";
         return 1;
     }
-    return 0;
+    return TestMultipleResources(memory, context, lookup, nvn) ? 0 : 1;
 }

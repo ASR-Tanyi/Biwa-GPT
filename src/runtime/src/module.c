@@ -72,10 +72,12 @@ static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
     bool interpreted = false;
     uint64_t fallthrough = 0;
     while (cpu->pc != return_pc) {
-        if (*remaining == 0) {
+        if (remaining && *remaining == 0) {
             return BIWA_NSO_BLOCK_LIMIT;
         }
-        --*remaining;
+        if (remaining) {
+            --*remaining;
+        }
         if (cpu->pc % 4 != 0) {
             return BIWA_NSO_MISSING_BLOCK;
         }
@@ -104,7 +106,10 @@ static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
         BiwaNsoResult result;
         if (block && block->run) {
             interpreted = false;
+            uint64_t* saved_budget = context->block_budget;
+            context->block_budget = remaining;
             result = block->run(cpu, context);
+            context->block_budget = saved_budget;
         } else if (context->fallback) {
             const uint64_t pc = cpu->pc;
             result = context->fallback(cpu, context, !interpreted || pc != fallthrough);
@@ -138,6 +143,7 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
     }
     context->fault_address = 0;
     context->svc = 0;
+    uint64_t* remaining = max_blocks == 0 ? NULL : &max_blocks;
 
     if (startup && startup->count) {
         for (size_t i = 0; i < startup->count; ++i) {
@@ -154,7 +160,7 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
             const uint64_t pc = startup->initializers[i];
             const BiwaNsoLoadedModule* owner = find_module(modules, count, pc);
             *cpu = entry_state;
-            const BiwaNsoResult result = run_entry(modules, count, owner, pc, cpu, context, return_pc, &max_blocks);
+            const BiwaNsoResult result = run_entry(modules, count, owner, pc, cpu, context, return_pc, remaining);
             if (result != BIWA_NSO_OK) {
                 return result;
             }
@@ -165,7 +171,7 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
         *cpu = entry_state;
     }
 
-    return run_entry(modules, count, modules, modules[0].base + main->entry, cpu, context, return_pc, &max_blocks);
+    return run_entry(modules, count, modules, modules[0].base + main->entry, cpu, context, return_pc, remaining);
 }
 
 BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,

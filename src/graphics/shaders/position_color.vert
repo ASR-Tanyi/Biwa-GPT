@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #version 450
 
-layout(push_constant) uniform Triangle {
-    vec4 positions[3];
-    vec4 colors[3];
-} triangle;
+layout(location = 0) in vec2 position;
+layout(location = 1) in vec4 color;
 layout(location = 0) out vec4 vertex_color;
 
 void main() {
-    gl_Position = triangle.positions[gl_VertexIndex];
-    vertex_color = triangle.colors[gl_VertexIndex];
+    gl_Position = vec4(position, 0.0, 1.0);
+    vertex_color = color;
 }

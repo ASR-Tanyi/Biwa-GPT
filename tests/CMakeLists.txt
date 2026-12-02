@@ -6,6 +6,9 @@ target_link_libraries(biwa_runtime_test PRIVATE biwa_synthetic biwa_runtime)
 add_executable(biwa_nso_runtime_test nso_runtime.cpp)
 target_link_libraries(biwa_nso_runtime_test PRIVATE biwa_synthetic_nso biwa_runtime biwa_nx biwa_a64)
 
+add_executable(biwa_lift_analysis_test lift_analysis.cpp)
+target_link_libraries(biwa_lift_analysis_test PRIVATE biwa_lift)
+
 add_executable(biwa_boot_runtime_test boot_runtime.cpp)
 target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_peer_fixture biwa_boot)
 
@@ -23,6 +26,7 @@ if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
 endif()
 
 add_test(NAME flat_runtime COMMAND biwa_runtime_test)
+add_test(NAME lift_analysis COMMAND biwa_lift_analysis_test)
 
 function(biwa_check_port port expected)
     add_test(NAME "port_${port}" COMMAND "${CMAKE_COMMAND}"
@@ -53,7 +57,7 @@ add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
 
 add_test(NAME boot_runtime COMMAND biwa_boot_runtime_test "${biwa_boot_fixture}" "${biwa_peer_fixture}"
     "${CMAKE_CURRENT_BINARY_DIR}/boot-invalid-fallback.nso")
-add_test(NAME boot_ipc COMMAND biwa_boot_ipc_test "${biwa_boot_fixture}")
+add_test(NAME boot_ipc COMMAND biwa_boot_ipc_test "${biwa_boot_fixture}" "${CMAKE_CURRENT_BINARY_DIR}/romfs-stream.bin")
 add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
     "-DBOOT=$<TARGET_FILE:biwa-demo-boot>"
     "-DCOVERED_BOOT=$<TARGET_FILE:biwa-demo-boot-covered>"

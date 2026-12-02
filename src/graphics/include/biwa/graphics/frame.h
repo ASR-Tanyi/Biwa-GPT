@@ -38,7 +38,8 @@ struct FramePixels {
 class VulkanFrame {
    public:
     static Result<VulkanFrame> Create(FrameMode mode, FrameExtent extent = {},
-                                      FramePipeline pipeline = FramePipeline::kClearOnly);
+                                      FramePipeline pipeline = FramePipeline::kClearOnly,
+                                      std::uint32_t preferred_images = 2);
 
     VulkanFrame(VulkanFrame&&) noexcept;
     VulkanFrame& operator=(VulkanFrame&&) noexcept;

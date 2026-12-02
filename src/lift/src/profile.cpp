@@ -13,6 +13,7 @@
 
 #include "biwa/core/hex.h"
 #include "biwa/core/json.h"
+#include "biwa/runtime/boot.h"
 
 namespace biwa::lift {
 namespace {
@@ -60,8 +61,11 @@ std::array<std::uint8_t, Size> ReadHex(const Json& object, std::string_view fiel
     return value;
 }
 
-std::uint64_t ReadAddress(const Json& object, std::string_view field) {
-    const auto text = ReadString(object, field);
+std::uint64_t ParseAddress(const Json& value, std::string_view field) {
+    if (!value.is_string()) {
+        Invalid(std::format("'{}' must use 0x-prefixed hexadecimal", field));
+    }
+    const auto& text = value.get_ref<const std::string&>();
     if (!text.starts_with("0x")) {
         Invalid(std::format("'{}' must use 0x-prefixed hexadecimal", field));
     }
@@ -71,6 +75,24 @@ std::uint64_t ReadAddress(const Json& object, std::string_view field) {
         Invalid(std::format("'{}' must be an aligned 64-bit hexadecimal address", field));
     }
     return address;
+}
+
+std::uint64_t ReadAddress(const Json& object, std::string_view field) {
+    return ParseAddress(Required(object, field), field);
+}
+
+std::uint32_t ReadWord(const Json& value) {
+    if (value.is_string()) {
+        const auto& text = value.get_ref<const std::string&>();
+        if (text.size() == 10 && text.starts_with("0x")) {
+            std::uint32_t word;
+            const auto [end, error] = std::from_chars(text.data() + 2, text.data() + text.size(), word, 16);
+            if (error == std::errc{} && end == text.data() + text.size()) {
+                return word;
+            }
+        }
+    }
+    Invalid("patch words must use 0x followed by exactly eight hexadecimal digits");
 }
 
 const Json& ReadArray(const Json& value, std::string_view field) {
@@ -93,9 +115,8 @@ void ReadBindings(const Json& revision, std::string_view field, PortModules& mod
                   std::map<std::uint64_t, PortBinding> PortRevision::* destination) {
     if (const auto list = revision.find(field); list != revision.end()) {
         for (const auto& binding : ReadArray(*list, field)) {
-            CheckFields(binding, {"module", "offset", "callback", "with_context"}, field);
+            CheckFields(binding, {"module", "offset", "symbol", "callback", "with_context"}, field);
             auto& port = BindingModule(modules, binding);
-            const auto offset = ReadAddress(binding, "offset");
             const auto name = ReadString(binding, "callback");
             constexpr std::string_view prefix = "biwa_port_";
             if (!name.starts_with(prefix) || name.size() == prefix.size() ||
@@ -108,11 +129,113 @@ void ReadBindings(const Json& revision, std::string_view field, PortModules& mod
                 Invalid("'with_context' must be a boolean");
             }
             const bool with_context = context != binding.end() && context->get<bool>();
+            if (binding.contains("symbol")) {
+                if (field != "takeovers" || binding.contains("offset")) {
+                    Invalid("'symbol' is only valid for a takeover without an offset");
+                }
+                const auto symbol = ReadString(binding, "symbol");
+                if (symbol.contains('\0') ||
+                    !port.symbol_takeovers.try_emplace(std::string(symbol), PortBinding{std::string(name), with_context}).second) {
+                    Invalid(std::format("invalid or duplicate takeover for symbol '{}' in {}", symbol, port.module));
+                }
+                continue;
+            }
+            const auto offset = ReadAddress(binding, "offset");
             if (!(port.*destination).try_emplace(offset, PortBinding{std::string(name), with_context}).second) {
                 Invalid(std::format("duplicate {} binding at {}+{:#x}", field, port.module, offset));
             }
         }
     }
+}
+
+void ReadPatches(const Json& revision, PortModules& modules) {
+    if (const auto list = revision.find("patches"); list != revision.end()) {
+        for (const auto& patch : ReadArray(*list, "patches")) {
+            CheckFields(patch, {"module", "offset", "expected", "replacement"}, "patches");
+            auto& port = BindingModule(modules, patch);
+            const auto offset = ReadAddress(patch, "offset");
+            const auto& expected = ReadArray(Required(patch, "expected"), "expected");
+            const auto& replacement = ReadArray(Required(patch, "replacement"), "replacement");
+            if (expected.empty() || expected.size() != replacement.size() ||
+                expected.size() - 1 > (UINT64_MAX - offset) / 4) {
+                Invalid("patches require equal nonempty expected and replacement word arrays in range");
+            }
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                port.patches.push_back({offset + 4 * i, ReadWord(expected[i]), ReadWord(replacement[i])});
+            }
+        }
+    }
+    for (auto& [name, port] : modules) {
+        std::ranges::sort(port.patches, {}, &BiwaCodePatch::offset);
+        if (std::ranges::adjacent_find(port.patches, {}, &BiwaCodePatch::offset) != port.patches.end()) {
+            Invalid(std::format("overlapping patches in {}", name));
+        }
+    }
+}
+
+void ReadAnalysisHints(const Json& revision, PortModules& modules) {
+    if (const auto list = revision.find("data_ranges"); list != revision.end()) {
+        for (const auto& range : ReadArray(*list, "data_ranges")) {
+            CheckFields(range, {"module", "begin", "end"}, "data_ranges");
+            auto& ranges = BindingModule(modules, range).analysis.data_ranges;
+            const Range data{ReadAddress(range, "begin"), ReadAddress(range, "end")};
+            if (data.begin >= data.end) {
+                Invalid("data_ranges must have begin < end");
+            }
+            ranges.push_back(data);
+        }
+    }
+    if (const auto list = revision.find("jump_tables"); list != revision.end()) {
+        for (const auto& table : ReadArray(*list, "jump_tables")) {
+            CheckFields(table, {"module", "branch", "targets"}, "jump_tables");
+            auto& tables = BindingModule(modules, table).analysis.jump_tables;
+            const auto [hint, inserted] = tables.try_emplace(ReadAddress(table, "branch"));
+            const auto& targets = ReadArray(Required(table, "targets"), "targets");
+            if (!inserted || targets.empty() || targets.size() > 0x10000) {
+                Invalid("jump_tables require unique branches and between 1 and 65536 targets");
+            }
+            for (const auto& target : targets) {
+                hint->second.push_back(ParseAddress(target, "target"));
+            }
+            std::ranges::sort(hint->second);
+            if (std::ranges::adjacent_find(hint->second) != hint->second.end()) {
+                Invalid("duplicate jump table target");
+            }
+        }
+    }
+    for (auto& [name, port] : modules) {
+        auto& ranges = port.analysis.data_ranges;
+        std::ranges::sort(ranges, {}, &Range::begin);
+        if (std::ranges::adjacent_find(ranges, [](const Range& a, const Range& b) { return a.end > b.begin; }) !=
+            ranges.end()) {
+            Invalid(std::format("overlapping data_ranges in {}", name));
+        }
+    }
+}
+
+PortRuntime ReadRuntime(const Json& settings) {
+    CheckFields(settings, {"stack_size", "max_blocks", "run_main_initializers"}, "runtime");
+    PortRuntime options;
+    if (const auto size = settings.find("stack_size"); size != settings.end()) {
+        const auto bytes = size->is_number_unsigned() ? size->get<std::uint64_t>() : 0;
+        if (bytes == 0 || bytes % runtime::kBootStackPageSize || bytes > runtime::kMaxBootStackSize) {
+            Invalid("runtime stack_size must be page aligned and between 4 KiB and 64 MiB");
+        }
+        options.stack_size = bytes;
+    }
+    if (const auto limit = settings.find("max_blocks"); limit != settings.end()) {
+        if (!limit->is_number_unsigned()) {
+            Invalid("runtime max_blocks must be an unsigned integer");
+        }
+        options.max_blocks = limit->get<std::uint64_t>();
+    }
+    if (const auto init = settings.find("run_main_initializers"); init != settings.end()) {
+        if (!init->is_boolean()) {
+            Invalid("runtime run_main_initializers must be a boolean");
+        }
+        options.run_main_initializers = init->get<bool>();
+    }
+    return options;
 }
 
 PortModules ParseRevision(const Json& revision) {
@@ -139,6 +262,11 @@ PortModules ParseRevision(const Json& revision) {
     }
     ReadBindings(revision, "hooks", parsed, &PortRevision::hooks);
     ReadBindings(revision, "takeovers", parsed, &PortRevision::takeovers);
+    ReadPatches(revision, parsed);
+    ReadAnalysisHints(revision, parsed);
+    if (const auto runtime = revision.find("runtime"); runtime != revision.end()) {
+        parsed.at("main").runtime = ReadRuntime(*runtime);
+    }
     if (const auto list = revision.find("entries"); list != revision.end()) {
         std::map<std::string_view, std::set<std::uint64_t>> seen;
         for (const auto& entry : ReadArray(*list, "entries")) {
@@ -176,7 +304,8 @@ PortProfile ReadPortProfile(const std::filesystem::path& path) {
     }
 
     for (const auto& revision : ReadArray(Required(*profile, "revisions"), "revisions")) {
-        CheckFields(revision, {"version", "modules", "entries", "hooks", "takeovers"}, "revision");
+        CheckFields(revision, {"version", "modules", "entries", "hooks", "takeovers",
+                               "patches", "data_ranges", "jump_tables", "runtime"}, "revision");
         const auto name = ReadString(revision, "version");
         if (parsed.revisions.contains(name)) {
             Invalid(std::format("duplicate revision '{}'", name));

@@ -64,9 +64,12 @@ Use the same `--nsp` or `--workspace` and `--out` for repeated builds of a title
 | Change a hook or an included shader header | Recompile the affected native source and relink. |
 | Rebuild and install an SDK runtime library at the same kit path | Relink against the updated library. This covers changes to shaders compiled into the graphics library. |
 | Change a module's analysis hints or hook bindings | Re-lift that module and compile its C if the generated output changes. |
+| Change a revision's runtime settings | Recompile the launcher settings and relink using the generated guest code already on disk. |
 | Select a different prepared revision or RomFS image | Build into a new play folder for that data. |
 
 Biwa hashes data as it copies it for the first build. Later builds use file identity, size, and timestamps to reuse the verification records, and hash a file again if those properties change. A failed first compile keeps the verified data and intermediates for retry. A failed rebuild preserves the last playable executable. On Windows, close the running game to replace its executable.
+
+The native build compiles the lifted bodies in fixed 1 MiB guest-address buckets. Each module has a separate C dispatch descriptor. Regeneration keeps byte-identical chunks in place, so Ninja recompiles only changed sources. The standalone `lift-nso` command still emits a single C file.
 
 The extraction record tracks the base and optional update archives. An unchanged input set reuses the staged or published extraction and skips the key file. If an archive changes, Biwa checks the effective module pins and RomFS digest again. It reuses the prepared files when both match the existing play folder.
 

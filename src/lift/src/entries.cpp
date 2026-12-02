@@ -29,7 +29,11 @@ std::vector<Entry> SeedEntries(const Module& module) {
     }
     for (std::size_t i = 0; i < module.symbols.size(); ++i) {
         const Symbol& symbol = module.symbols[i];
-        if (symbol.defined && symbol.section < kFirstSpecialSection && symbol.type == kSymbolFunction) {
+        const bool assembly_export = symbol.type == kSymbolNoType && !symbol.name.empty() &&
+            (symbol.binding == kBindingGlobal || symbol.binding == kBindingWeak) &&
+            (symbol.visibility == kVisibilityDefault || symbol.visibility == kVisibilityProtected);
+        if (symbol.defined && symbol.section < kFirstSpecialSection &&
+            (symbol.type == kSymbolFunction || assembly_export)) {
             add(symbol.value, EntrySource::kSymbol, i);
         }
     }

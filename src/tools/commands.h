@@ -8,7 +8,7 @@
 #include <utility>
 
 #include "biwa/core/error.h"
-#include "biwa/lift/profile.h"
+#include "biwa/lift/emitter.h"
 
 namespace biwa::tools {
 
@@ -20,8 +20,8 @@ T Checked(Result<T> result) {
     return *std::move(result);
 }
 
-std::string LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
-                       const std::filesystem::path& coverage = {});
+std::string LiftModule(lift::PortRevision port, const std::filesystem::path& input,
+                       const std::filesystem::path& coverage = {}, const lift::ChunkSink& chunks = {});
 void BuildGame(std::span<char* const> arguments);
 void PrepareWorkspace(std::span<char* const> arguments);
 
