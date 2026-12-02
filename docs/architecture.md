@@ -1,6 +1,6 @@
 # Biwa architecture
 
-Biwa builds native Windows x64 executables from Nintendo Switch AArch64 programs. A shared recompiler and runtime support ports for multiple games. Each port supplies version-specific analysis hints, patches, hooks, and host replacements for its own game. The player builds one executable per game from locally supplied inputs.
+Biwa builds native Windows x64 executables from Nintendo Switch AArch64 programs. A shared recompiler and runtime support ports for multiple games. Each port supplies version-specific analysis hints, patches, hooks, and host replacements for its own game. The player builds one executable per game from locally supplied inputs. [Player workflow design](player-workflow.md)
 
 ## Layout and dependencies
 

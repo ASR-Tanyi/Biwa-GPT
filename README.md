@@ -4,6 +4,8 @@ Biwa is a Nintendo Switch static recompilation framework targeting Windows x64. 
 
 The [architecture](docs/architecture.md) describes the pipeline, port contract, reuse from the original Biwa, and bring-up milestones.
 
+The planned Windows release builds one game executable from a local NSP and a matching port. [Player workflow design](docs/player-workflow.md)
+
 ## Development downloads
 
 The [dev prerelease](https://github.com/ASR-Tanyi/Biwa-GPT/releases/tag/dev) contains Windows x64 and Linux x64 `.tar.zst` archives for the latest published build from `main`. The archive names identify the source commit. Each branch push also keeps its packages in the corresponding [Actions run](https://github.com/ASR-Tanyi/Biwa-GPT/actions/workflows/dev.yml).

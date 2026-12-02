@@ -178,7 +178,7 @@ install(TARGETS biwa biwa-demo-plain biwa-demo-hook biwa-demo-takeover
     RUNTIME DESTINATION .)
 install(FILES "${biwa_nso_fixture}" "${biwa_boot_fixture}" "${biwa_peer_fixture}" "${biwa_frame_fixture}"
     LICENSE README.md DESTINATION .)
-install(FILES docs/architecture.md DESTINATION docs)
+install(FILES docs/architecture.md docs/player-workflow.md DESTINATION docs)
 install(DIRECTORY ports/synthetic DESTINATION ports FILES_MATCHING PATTERN "*.json" PATTERN "*.hex")
 install(FILES third_party/dynarmic/LICENSE.txt DESTINATION licenses RENAME Dynarmic.txt)
 install(FILES "${lz4_SOURCE_DIR}/lib/LICENSE" DESTINATION licenses RENAME LZ4.txt)
