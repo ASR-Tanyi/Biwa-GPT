@@ -84,10 +84,11 @@ Result<Cnmt> ParseCnmt(std::span<const std::byte> bytes) {
             }
             break;
         case ContentMetaType::kPatch:  // application ID, required system version, ...
-            if (ext.size() >= 0x0C) {
-                cnmt.related_title_id = Load<std::uint64_t>(ext, 0);
-                cnmt.required_system_version = Load<std::uint32_t>(ext, 8);
+            if (ext.size() < 0x0C) {
+                return Fail(Errc::kCorrupt, "CNMT: incomplete patch extended header");
             }
+            cnmt.related_title_id = Load<std::uint64_t>(ext, 0);
+            cnmt.required_system_version = Load<std::uint32_t>(ext, 8);
             break;
         case ContentMetaType::kAddOnContent:  // application ID, required application version, ...
             if (ext.size() >= 0x0C) {

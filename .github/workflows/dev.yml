@@ -105,7 +105,8 @@ jobs:
           mkdir packaged
           cd packaged
           cmake -E tar xf "../dist/$PACKAGE_NAME.tar.zst"
-          args=(build --port ports/synthetic/frame --nsp examples/first-frame/base.nsp --out "built frame")
+          args=(build --port ports/synthetic/frame --nsp examples/first-frame/base.nsp
+            --update examples/first-frame/update.nsp --out "built frame")
           "./biwa$EXE_SUFFIX" "${args[@]}" --keys examples/first-frame/synthetic.keys
           output=$("./biwa$EXE_SUFFIX" "${args[@]}")
           printf '%s\n' "$output"

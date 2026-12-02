@@ -14,7 +14,9 @@ struct NspProgram {
     StoragePtr romfs;  // Empty for a program without a RomFS section.
 };
 
-// Opens the primary program of a single base application. Section reads verify the NCA hashes.
-Result<NspProgram> OpenBaseNsp(StoragePtr storage, const KeySet& keys, std::uint64_t title_id);
+// Opens the effective primary program of a base application and its optional update.
+// Section reads verify the effective NCA hashes, including bytes used from the base.
+Result<NspProgram> OpenBaseNsp(StoragePtr storage, const KeySet& keys, std::uint64_t title_id,
+                               StoragePtr update = {});
 
 }  // namespace biwa::nx

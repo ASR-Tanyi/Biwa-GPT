@@ -18,6 +18,23 @@
           "with_context": true
         }
       ]
+    },
+    {
+      "version": "frame-5-update",
+      "modules": {
+        "main": {
+          "build_id": "800102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "sha256": "e67a8a4e267bf025ebc5bea4e81eac074f5da2e1bce3183143e9d6a877049e90"
+        }
+      },
+      "takeovers": [
+        {
+          "module": "main",
+          "offset": "0xf00",
+          "callback": "biwa_port_nvn_bootstrap",
+          "with_context": true
+        }
+      ]
     }
   ]
 }

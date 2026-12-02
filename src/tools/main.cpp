@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
     }
 
     std::cerr << "Usage: biwa build --port <directory> --out <directory> "
-                 "(--workspace <directory> | --nsp <base.nsp> [--keys <file>])\n"
+                 "(--workspace <directory> | --nsp <base.nsp> [--update <update.nsp>] [--keys <file>])\n"
                  "       biwa lift-words <input.hex> <output.c>\n"
                  "       biwa inspect-nso <main.nso> [--analyze]\n"
                  "       biwa lift-nso <port.json> <revision> <module.nso> <output.c> [--module <name>] [--coverage <coverage.json>]\n";

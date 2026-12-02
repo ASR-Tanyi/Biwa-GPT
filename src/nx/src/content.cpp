@@ -3,10 +3,12 @@
 
 #include "biwa/nx/content.h"
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
 #include "biwa/core/hex.h"
+#include "biwa/nx/patch.h"
 
 namespace biwa::nx {
 
@@ -57,6 +59,36 @@ Result<StoragePtr> OpenSectionFs(const StoragePtr& nca, const NcaHeader& header,
         return decrypted;
     }
     return OpenSectionData(std::move(*decrypted), section, check);
+}
+
+Result<StoragePtr> OpenPatchedSectionFs(const StoragePtr& base_nca, const NcaHeader& base_header,
+                                        const StoragePtr& patch_nca, const NcaHeader& patch_header,
+                                        const NcaSection& patch_section, const KeySet& keys, const TicketMap& tickets,
+                                        HashCheck check) {
+    const auto base_section = std::ranges::find(base_header.sections, patch_section.index, &NcaSection::index);
+    if (base_section == base_header.sections.end() || base_section->fs_type != patch_section.fs_type) {
+        return Failf(Errc::kInvalidArgument, "the base game has no section {} to patch", patch_section.index);
+    }
+    const Result<std::optional<Aes128Key>> base_key = SectionKey(base_header, *base_section, keys, tickets);
+    if (!base_key) {
+        return std::unexpected(base_key.error());
+    }
+    Result<StoragePtr> base = OpenNcaSection(base_nca, *base_section, *base_key);
+    if (!base) {
+        return std::unexpected(std::move(base).error().WithContext("base game"));
+    }
+    const Result<std::optional<Aes128Key>> patch_key = SectionKey(patch_header, patch_section, keys, tickets);
+    if (!patch_key) {
+        return std::unexpected(patch_key.error());
+    }
+    if (!*patch_key) {
+        return Failf(Errc::kCorrupt, "patch section {} is not encrypted", patch_section.index);
+    }
+    Result<StoragePtr> patched = OpenPatchedSection(std::move(*base), patch_nca, patch_section, **patch_key);
+    if (!patched) {
+        return patched;
+    }
+    return OpenSectionData(std::move(*patched), patch_section, check);
 }
 
 }  // namespace biwa::nx

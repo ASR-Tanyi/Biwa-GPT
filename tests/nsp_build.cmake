@@ -9,6 +9,7 @@ set(ENV{CXX} "\"${CXX}\"")
 set(ENV{CXXFLAGS} "${CXX_FLAGS}")
 set(port "${kit}/ports/synthetic/frame")
 set(archive "${kit}/examples/first-frame/base.nsp")
+set(update "${kit}/examples/first-frame/update.nsp")
 set(keys "${kit}/examples/first-frame/synthetic.keys")
 set(game "${WORK}/play frame")
 set(rejected "${WORK}/rejected frame")
@@ -27,7 +28,14 @@ function(build expected output)
 endfunction()
 
 build("header_key is not in the key files" "${rejected}" --nsp "${archive}")
-build("provide a base application NSP" "${rejected}" --nsp "${NSP_FIXTURES}/update.nsp" --keys "${keys}")
+build("provide a base application NSP" "${rejected}" --nsp "${update}" --keys "${keys}")
+build("provide a patch NSP as the update" "${rejected}" --nsp "${archive}" --update "${archive}" --keys "${keys}")
+build("update NSP is for application" "${rejected}" --nsp "${archive}"
+    --update "${NSP_FIXTURES}/foreign.nsp" --keys "${keys}")
+if(build_log MATCHES "Extracting NSP")
+    message(FATAL_ERROR "The update's application must be checked before extraction")
+endif()
+build("usage: biwa build" "${rejected}" --workspace "${kit}/examples/first-frame" --update "${update}")
 
 file(READ "${port}/port.json" profile)
 string(JSON wrong_title SET "${profile}" title_id "\"0000000000000001\"")
@@ -47,6 +55,7 @@ endif()
 file(WRITE "${port}/port.json" "${profile}")
 
 build("does not match its hash" "${rejected}" --nsp "${NSP_FIXTURES}/damaged.nsp" --keys "${keys}")
+build("does not match its hash" "${rejected}" --nsp "${NSP_FIXTURES}/damaged.nsp" --update "${update}" --keys "${keys}")
 if(EXISTS "${rejected}.biwa-build/game/data/manifest.json")
     message(FATAL_ERROR "An import with a damaged RomFS must leave the staged manifest unpublished")
 endif()
@@ -85,5 +94,40 @@ if(NOT build_log MATCHES "Checking NSP romfs.bin" OR build_log MATCHES "Extracti
     message(FATAL_ERROR "A byte-identical NSP copy must reuse the existing play data: ${build_log}")
 endif()
 
-set(FRAME "${game}/frame${SUFFIX}")
+set(updated_game "${WORK}/play update")
+build("" "${updated_game}" --nsp "${archive}" --update "${update}" --keys "${keys}")
+file(READ "${updated_game}/data/manifest.json" updated_manifest)
+string(JSON revision GET "${updated_manifest}" revision)
+if(NOT revision STREQUAL "frame-5-update")
+    message(FATAL_ERROR "The effective ExeFS must select the update's pinned revision")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${updated_game}/data/exefs/main"
+    "${NSP_FIXTURES}/update-main.expected" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${updated_game}/data/romfs.bin"
+    "${NSP_FIXTURES}/update-romfs.expected" COMMAND_ERROR_IS_FATAL ANY)
+build("" "${updated_game}" --nsp "${archive}" --update "${update}")
+if(NOT build_log MATCHES "Reusing NSP extraction" OR NOT build_log MATCHES "ninja: no work to do" OR
+   build_log MATCHES "Extracting NSP|Checking NSP|Verifying")
+    message(FATAL_ERROR "An unchanged base and update must reuse the effective extraction: ${build_log}")
+endif()
+
+# Change the update at the same path. The new package supplies code and leaves the base RomFS in place.
+file(COPY_FILE "${NSP_FIXTURES}/code-only.nsp" "${update}")
+execute_process(COMMAND "${kit}/biwa${SUFFIX}" build --port "${port}" --out "${updated_game}"
+    --nsp "${archive}" --update "${update}" --keys "${keys}" WORKING_DIRECTORY "${WORK}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE err)
+if(NOT status STREQUAL "1" OR NOT err MATCHES "different prepared data" OR log MATCHES "Reusing NSP extraction")
+    message(FATAL_ERROR "Changing the update must invalidate the cache and preserve the existing play folder: ${log} ${err}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${updated_game}/data/romfs.bin"
+    "${NSP_FIXTURES}/update-romfs.expected" COMMAND_ERROR_IS_FATAL ANY)
+
+set(code_game "${WORK}/play code update")
+build("" "${code_game}" --nsp "${archive}" --update "${update}" --keys "${keys}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${code_game}/data/exefs/main"
+    "${NSP_FIXTURES}/update-main.expected" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${code_game}/data/romfs.bin"
+    "${NSP_FIXTURES}/romfs.expected" COMMAND_ERROR_IS_FATAL ANY)
+
+set(FRAME "${updated_game}/frame${SUFFIX}")
 include("${CMAKE_CURRENT_LIST_DIR}/frame_readback.cmake")

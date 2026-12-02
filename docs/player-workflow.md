@@ -4,7 +4,7 @@ The player builds a supported title once with `biwa.exe`, then launches the resu
 
 ## Player workflow on Windows x64
 
-The player needs a matching port, a local base NSP dump, and local keys for the first import. The Biwa build kit supplies the CLI, matching runtime libraries and headers, and a build template. It uses llvm-mingw, CMake, and Ninja from `PATH`. Playing requires a Vulkan 1.3-capable Windows graphics driver.
+The player needs a matching port, a local base NSP dump, and local keys for the first import. Pass a local update NSP with `--update` when the port targets that revision. The Biwa build kit supplies the CLI, matching runtime libraries and headers, and a build template. It uses llvm-mingw, CMake, and Ninja from `PATH`. Playing requires a Vulkan 1.3-capable Windows graphics driver.
 
 For a port named `example`, build the base NSP and launch the resulting executable.
 
@@ -29,12 +29,12 @@ Generated C, object files, and build logs live in a local build directory. The l
 
 | Stage | Behavior |
 | --- | --- |
-| Identify the title | Read the NSP content metadata and check its title ID against the selected port before extracting the bulk data. Match the revision using the expected module names, build IDs, and SHA-256 digests. Report unsupported revisions with the detected identity and the supported revisions. |
-| Prepare local input | Reuse the original Biwa extractor to verify and prepare the ExeFS modules and raw RomFS. Write a versioned manifest that records their identities. Keep keys in the extraction step and omit their values from logs and output. |
+| Identify the title | Read the content metadata and check the base title against the selected port. Check that the update belongs to that base. Match the effective ExeFS using the port's expected module names, build IDs, and SHA-256 digests. |
+| Prepare local input | Reuse the original Biwa extractor to verify and prepare the effective ExeFS modules and raw RomFS. Write a versioned manifest that records their identities. Keep keys in the extraction step and omit their values from logs and output. |
 | Lift and link | Feed each configured module and its revision into the existing lifter. Compile the generated C and the port's hooks. Link them with the Biwa runtime and Windows backends into the single game executable. |
 | Finish the play folder | Keep prepared data and build intermediates across iterations. Publish the game executable after linking succeeds. |
 
-The NSP path accepts one base application and selects its primary program NCA. It reads NCA3 headers and supports program sections using key-area keys or common tickets. The builder verifies section hashes and writes the ExeFS modules and optional RomFS directly into the staged play folder. Update and DLC import are future milestones.
+The NSP path accepts one base application and an optional update. It selects the primary program NCA from each archive. The update supplies each filesystem it contains, and the base supplies any remaining filesystem. For BKTR sections, Biwa resolves the ranges from both archives and verifies the resulting data against the update's section hashes. The builder writes one effective ExeFS and optional RomFS into the staged play folder. DLC import is a future milestone.
 
 ## Prepared workspaces
 
@@ -64,7 +64,7 @@ Use the same `--nsp` or `--workspace` and `--out` for repeated builds of a title
 
 Biwa hashes data as it copies it for the first build. Later builds use file identity, size, and timestamps to reuse the verification records, and hash a file again if those properties change. A failed first compile keeps the verified data and intermediates for retry. A failed rebuild preserves the last playable executable. On Windows, close the running game to replace its executable.
 
-An unchanged NSP reuses the staged or published extraction and skips the key file. A changed NSP file identity requires reading the archive again. When its module pins and RomFS digest match the existing play folder, the builder keeps those prepared files.
+The extraction record tracks the base and optional update archives. An unchanged input set reuses the staged or published extraction and skips the key file. If an archive changes, Biwa checks the effective module pins and RomFS digest again. It reuses the prepared files when both match the existing play folder.
 
 ## How the game reaches the monitor
 
@@ -80,15 +80,14 @@ The launcher reports startup failures with the port revision and the missing fil
 | --- | --- |
 | Biwa build kit | `biwa.exe` for setup and the lower-level tooling commands. |
 | Local game build | One `<port>.exe` alongside that title's data. |
-| Windows and Linux `dev` archives | The Biwa CLI and one synthetic frame example under `examples/first-frame/`, including its prepared workspace, NSP, and test keys. |
+| Windows and Linux `dev` archives | The Biwa CLI and one synthetic frame example under `examples/first-frame/`, including its prepared workspace, base NSP, update NSP, and test keys. |
 
 Keep the flat, hook, takeover, and boot launchers as build-tree fixtures for CTest. A port release can distribute its profile, hooks, and build files. Players generate the game executable and data from their local dump.
 
 ## Implementation and acceptance
 
-The prepared-workspace build lifts and links the frame fixture through the common launcher. The NSP test packages that fixture in encrypted NCA3 files using synthetic keys. It checks title and revision rejection, RomFS integrity, no-op rebuilds, and first-frame readback when a Vulkan driver is available. The `dev` archive smoke tests build the included NSP and check that repeating the build reuses its extraction.
+The prepared-workspace build lifts and links the frame fixture through the common launcher. The NSP tests use encrypted base and update archives with synthetic keys. They check update ownership, effective ExeFS and RomFS bytes, integrity of ranges inherited from the base, and a no-op rebuild. The `dev` archive smoke tests build the included base and update pair. Linux checks the resulting frame pixels.
 
-1. Use a supported title revision to validate the full Windows path. The player builds from its local NSP, opens the resulting executable, and sees a frame submitted by the guest on the monitor.
-2. Extend the importer to resolve a base and update into one effective ExeFS and RomFS before matching the port revision.
+Retail validation targets a supported title revision. The player builds from its local NSP, opens the resulting executable, and sees a frame submitted by the guest on the monitor.
 
 [Current runtime and port design](architecture.md) · [Original Biwa extraction design](https://github.com/ASR-Tanyi/Biwa/blob/dbc15bb86e83720f61a0eb0dc0ef5ef8f85cc90e/docs/design/03-extract.md)

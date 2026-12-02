@@ -49,6 +49,7 @@ struct BuildPaths {
     fs::path port;
     fs::path workspace;
     fs::path nsp;
+    fs::path update;
     fs::path keys;
     fs::path output;
 };
@@ -57,7 +58,8 @@ BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
     BuildPaths paths;
     const std::array options{
         std::pair{"--port"sv, &paths.port}, std::pair{"--workspace"sv, &paths.workspace},
-        std::pair{"--nsp"sv, &paths.nsp}, std::pair{"--keys"sv, &paths.keys}, std::pair{"--out"sv, &paths.output},
+        std::pair{"--nsp"sv, &paths.nsp}, std::pair{"--update"sv, &paths.update},
+        std::pair{"--keys"sv, &paths.keys}, std::pair{"--out"sv, &paths.output},
     };
     for (std::size_t i = 0; i < arguments.size(); i += 2) {
         const std::string_view flag = arguments[i];
@@ -69,9 +71,9 @@ BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
         *option->second = arguments[i + 1];
     }
     if (paths.port.empty() || paths.output.empty() || paths.workspace.empty() == paths.nsp.empty() ||
-        (paths.nsp.empty() && !paths.keys.empty())) {
+        (paths.nsp.empty() && (!paths.keys.empty() || !paths.update.empty()))) {
         throw std::runtime_error("usage: biwa build --port <directory> --out <directory> "
-                                 "(--workspace <directory> | --nsp <base.nsp> [--keys <file>])");
+                                 "(--workspace <directory> | --nsp <base.nsp> [--update <update.nsp>] [--keys <file>])");
     }
     return paths;
 }
@@ -300,21 +302,33 @@ Workspace PrepareNspData(const BuildPaths& paths, const lift::PortProfile& profi
                          bool installed, Json& receipts) {
     const auto archive = std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.nsp)));
     const auto stamp = Checked(archive->Stamp());
+    const auto update = paths.update.empty() ? nullptr :
+                         std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.update)));
+    const auto update_stamp = update ? Checked(update->Stamp()) : std::string{};
+    const auto receipt = [&](const Workspace& workspace) {
+        // Keep the existing receipt format for base-only builds.
+        auto value = Json::array({stamp});
+        if (update) {
+            value.push_back(update_stamp);
+        }
+        value.push_back(ToHex(workspace.manifest_sha256));
+        return value;
+    };
     const auto data = product / "data";
     auto previous = ReadWorkspace(data);
     if (installed && !previous) {
         throw std::runtime_error("the output folder needs a valid data manifest to rebuild in place");
     }
-    if (previous && receipts["nsp"] == Json::array({stamp, ToHex(previous->manifest_sha256)})) {
+    if (previous && receipts["nsp"] == receipt(*previous)) {
         std::cout << "Reusing NSP extraction\n";
         return *std::move(previous);
     }
 
     const auto keys = paths.keys.empty() ? nx::KeySet{} : Checked(nx::KeySet::Load(paths.keys));
-    const auto program = Checked(nx::OpenBaseNsp(archive, keys, profile.title_id));
+    const auto program = Checked(nx::OpenBaseNsp(archive, keys, profile.title_id, update));
     if (!installed) {
         // Work directly in the unpublished play folder so the extracted data is moved into place.
-        ResetStagedGame(product, {paths.nsp, paths.keys});
+        ResetStagedGame(product, {paths.nsp, paths.update, paths.keys});
     }
     const auto prepare = [&](const nx::Storage& file, const std::string& relative) {
         const auto target = installed ? fs::path{} : data / relative;
@@ -352,8 +366,8 @@ Workspace PrepareNspData(const BuildPaths& paths, const lift::PortProfile& profi
     if (program.romfs) {
         workspace.romfs = WorkspaceRomfs{program.romfs->Size(), prepare(*program.romfs, "romfs.bin")};
     }
-    if (Checked(archive->Stamp()) != stamp) {
-        throw std::runtime_error("the NSP changed during extraction");
+    if (Checked(archive->Stamp()) != stamp || (update && Checked(update->Stamp()) != update_stamp)) {
+        throw std::runtime_error("an NSP changed during extraction");
     }
     if (installed && previous->romfs != workspace.romfs) {
         throw std::runtime_error("the output folder has different prepared data. Choose a new --out directory.");
@@ -363,7 +377,7 @@ Workspace PrepareNspData(const BuildPaths& paths, const lift::PortProfile& profi
         previous = ReadWorkspace(data);
     }
     auto result = Checked(std::move(previous));
-    receipts["nsp"] = Json::array({stamp, ToHex(result.manifest_sha256)});
+    receipts["nsp"] = receipt(result);
     return result;
 }
 
