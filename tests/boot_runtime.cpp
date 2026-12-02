@@ -377,12 +377,13 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
     constexpr std::uint64_t language_code = UINT64_C(0x41432d7266);  // fr-CA
     constexpr std::uint64_t english_us = UINT64_C(0x53552d6e65);
     const auto boot = [&](biwa::runtime::BootOptions selected) {
+        selected.romfs_image = main;
         return biwa::runtime::BootNso(main, biwa_nso_program, selected);
     };
     const auto linked = boot(options);
     if (!linked || linked->result != BIWA_NSO_SUPERVISOR_CALL || linked->svc != biwa::runtime::kSvcExitProcess ||
         linked->cpu.pc != kBase + 0x88 || linked->cpu.x[1] != peer_base + 0x40 ||
-        linked->cpu.x[4] != english_us || linked->cpu.x[9] != 1 ||
+        linked->cpu.x[2] != 0x07060504 || linked->cpu.x[4] != english_us || linked->cpu.x[9] != 1 ||
         linked->cpu.x[13] != peer_base + 0x1000 || linked->cpu.x[14] != kBase + 0x800 ||
         linked->cpu.x[17] != 42 || linked->cpu.x[8] != 0 || linked->initializers_scheduled != 4 ||
         linked->cpu.x[18] != 0x5a || linked->cpu.x[19] != language_code || linked->cpu.x[20] != identity.process_id ||
@@ -413,9 +414,10 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         interpreted->svc != biwa::runtime::kSvcExitProcess || interpreted->cpu.x[9] != 1 ||
         interpreted->cpu.x[17] != 42 || interpreted->initializers_completed != 4 ||
         interpreted->cpu.x[21] != identity.thread_id || interpreted->cpu.x[22] != 0x5a || interpreted->cpu.x[24] != 0xe401 ||
-        interpreted->cpu.x[4] != english_us || interpreted->cpu.x[19] != language_code ||
+        interpreted->cpu.x[2] != 0x07060504 || interpreted->cpu.x[4] != english_us ||
+        interpreted->cpu.x[19] != language_code ||
         interpreted->cpu.x[28] != 0x200000 || interpreted->cpu.x[29] != 5 ||
-        interpreted->interpreted_instructions != 178 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
+        interpreted->interpreted_instructions != 296 || interpreted->coverage != std::vector<std::uint64_t>{0xa0} ||
         interpreted->companion_coverage !=
             decltype(interpreted->companion_coverage){{"peer", {0x40, 0x60, 0x80, 0xa0, 0xc0, 0x12c}}}) {
         std::cerr << "Fallback must execute the companion and record its offsets separately\n";

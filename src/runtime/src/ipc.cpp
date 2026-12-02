@@ -6,9 +6,12 @@
 #include <bit>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "biwa/runtime/boot.h"
 #include "biwa/runtime/memory.h"
@@ -22,6 +25,7 @@ enum class IpcRequestType { kClose, kRequest, kControl, kCloseObject };
 struct ReceiveBuffer {
     std::uint64_t address;
     std::uint64_t size;
+    std::uint32_t mode;
 };
 
 struct IpcRequest {
@@ -34,14 +38,21 @@ struct IpcRequest {
     std::optional<ReceiveBuffer> receive_buffer{};
 };
 
+struct NewDomainObject {
+    std::size_t slot;
+    std::uint32_t id;
+    IpcService service;
+};
+
 struct IpcReply {
     std::uint32_t result = 0;
     std::uint32_t move_handle = 0;
     std::array<std::uint32_t, 2> payload{};
     std::size_t payload_words = 0;
     std::optional<bool> registration{};
-    std::optional<std::uint32_t> domain_root{};
+    std::optional<NewDomainObject> new_object{};
     std::span<const std::byte> output{};
+    std::vector<std::byte> read_data{};
 };
 
 namespace {
@@ -64,6 +75,13 @@ constexpr auto kTargetNotDomain = HorizonResult(11, 491);
 constexpr auto kDomainObjectNotFound = HorizonResult(11, 492);
 constexpr auto kTipcInvalidMethod = HorizonResult(35, 10);
 constexpr auto kInvalidLanguage = HorizonResult(105, 625);
+constexpr auto kFsTargetNotFound = HorizonResult(2, 1002);
+constexpr auto kFsOutOfRange = HorizonResult(2, 3005);
+constexpr auto kFsOutOfMemory = HorizonResult(2, 3420);
+constexpr auto kFsReadFailure = HorizonResult(2, 5305);
+constexpr auto kFsInvalidOffset = HorizonResult(2, 6061);
+constexpr auto kFsInvalidSize = HorizonResult(2, 6062);
+constexpr auto kFsNotInitialized = HorizonResult(2, 6902);
 
 constexpr std::uint16_t kCmifClose = 2;
 constexpr std::uint16_t kCmifRequest = 4;
@@ -91,6 +109,12 @@ constexpr std::uint32_t kGetLanguageCode = 0;
 constexpr std::uint32_t kMakeLanguageCode = 2;
 constexpr std::uint32_t kGetAvailableLanguageCodes2 = 5;
 constexpr std::uint32_t kGetAvailableLanguageCodeCount2 = 6;
+constexpr std::uint32_t kSetCurrentProcess = 1;
+constexpr std::uint32_t kOpenDataStorageByCurrentProcess = 200;
+constexpr std::uint32_t kStorageRead = 0;
+constexpr std::uint32_t kStorageGetSize = 4;
+constexpr std::uint32_t kMapAliasNormal = 0;
+constexpr std::uint32_t kMapAliasNonSecure = 1;
 
 // LanguageCode entries are zero-padded eight-byte strings in Horizon Language order.
 constexpr char kLanguageCodes[][8] = {
@@ -119,13 +143,15 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
     std::optional<ReceiveBuffer> receive_buffer;
     if (receive_count != 0) {
         const auto upper = buffer[raw_start + 2];
-        if ((upper & 3) != 0) {
-            return std::unexpected(kUnsupported);  // Normal map-alias mode.
+        const auto mode = upper & 3;
+        if (mode != kMapAliasNormal && mode != kMapAliasNonSecure) {
+            return std::unexpected(kUnsupported);
         }
         receive_buffer = ReceiveBuffer{
             .address = buffer[raw_start + 1] | (std::uint64_t{upper >> 28} << 32) |
                        (std::uint64_t{(upper >> 2) & 0x3fffff} << 36),
             .size = buffer[raw_start] | (std::uint64_t{(upper >> 24) & 0xf} << 32),
+            .mode = mode,
         };
         raw_start += kMapAliasWords;
     }
@@ -197,6 +223,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
 
 bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& request, const IpcReply& reply) {
     CommandBuffer buffer{};
+    const bool returns_object = request.domain_object && reply.new_object;
     std::size_t raw_start = kHipcHeaderWords;
     if (reply.move_handle != 0) {
         buffer[1] = kHasSpecialHeader;
@@ -211,20 +238,26 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
         buffer[raw_start] = reply.result;
         payload_start = raw_start + 1;
     } else {
-        // The zero-initialized domain header advertises zero output objects.
         const std::size_t aligned_start = (raw_start + 3) & ~std::size_t{3};
         const std::size_t cmif_start = aligned_start + (request.domain_object ? kDomainHeaderWords : 0);
+        if (returns_object) {
+            buffer[aligned_start] = 1;
+        }
         buffer[cmif_start] = kCmifOutMagic;
         buffer[cmif_start + 2] = reply.result;
         payload_start = cmif_start + kCmifHeaderWords;
     }
-    const std::size_t end = payload_start + reply.payload_words;
-    buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
     std::ranges::copy(std::span(reply.payload).first(reply.payload_words), buffer.begin() + payload_start);
+    std::size_t end = payload_start + reply.payload_words;
+    if (returns_object) {
+        buffer[end++] = reply.new_object->id;
+    }
+    buffer[1] |= static_cast<std::uint32_t>(end - raw_start);
+    const auto output = reply.read_data.empty() ? reply.output : std::span(reply.read_data);
     // Both mappings have been checked, and neither changes during a synchronous call.
-    if (!reply.output.empty() &&
-        (!request.receive_buffer || reply.output.size() > request.receive_buffer->size ||
-         !memory.Write(request.receive_buffer->address, reply.output))) {
+    if (!output.empty() &&
+        (!request.receive_buffer || output.size() > request.receive_buffer->size ||
+         !memory.Write(request.receive_buffer->address, output))) {
         return false;
     }
     return memory.Write(address, std::as_bytes(std::span(buffer).first(end)));
@@ -232,8 +265,9 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
 
 }  // namespace
 
-Ipc::Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code)
+Ipc::Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs)
     : language_code_(std::bit_cast<decltype(language_code_)>(language_code)),
+      romfs_(std::move(romfs)),
       bootstrap_thread_handle_(bootstrap_thread_handle) {}
 
 Ipc::Session* Ipc::Find(std::uint32_t handle) {
@@ -241,7 +275,7 @@ Ipc::Session* Ipc::Find(std::uint32_t handle) {
     return handle != 0 && session != sessions_.end() ? &*session : nullptr;
 }
 
-Ipc::Connection Ipc::Open(Service service) {
+Ipc::Connection Ipc::Open(IpcService service, bool registered) {
     const auto free = std::ranges::find(sessions_, 0u, &Session::handle);
     if (next_handle_ == bootstrap_thread_handle_) {
         ++next_handle_;
@@ -249,7 +283,7 @@ Ipc::Connection Ipc::Open(Service service) {
     if (free == sessions_.end() || next_handle_ >= kCurrentThreadHandle) {
         return {kOutOfHandles};
     }
-    *free = Session{.handle = next_handle_++, .service = service};
+    *free = Session{.handle = next_handle_++, .service = service, .registered = registered};
     return {0, free->handle};
 }
 
@@ -260,7 +294,7 @@ Ipc::Connection Ipc::ConnectToNamedPort(const GuestMemory& memory, std::uint64_t
             return {kResultInvalidPointer};
         }
         if (name[i] == '\0') {
-            return std::string_view(name.data(), i) == "sm:" ? Open(Service::kManager) : Connection{kPortNotFound};
+            return std::string_view(name.data(), i) == "sm:" ? Open(IpcService::kManager) : Connection{kPortNotFound};
         }
     }
     return {kOutOfRange};
@@ -268,10 +302,36 @@ Ipc::Connection Ipc::ConnectToNamedPort(const GuestMemory& memory, std::uint64_t
 
 bool Ipc::CloseHandle(std::uint32_t handle) {
     if (auto* session = Find(handle)) {
+        if (session->domain) {
+            CloseDomainObjects(handle);
+        }
         *session = {};
         return true;
     }
     return false;
+}
+
+Ipc::DomainObject* Ipc::FindDomainObject(std::uint32_t owner, std::uint32_t id) {
+    const auto found = std::ranges::find(objects_, id, &DomainObject::id);
+    return id != 0 && found != objects_.end() && found->owner == owner ? &*found : nullptr;
+}
+
+IpcReply Ipc::StageDomainObject(IpcService service) const {
+    const auto free = std::ranges::find(objects_, 0u, &DomainObject::id);
+    if (free == objects_.end() || next_domain_id_ == 0) {
+        return IpcReply{.result = kOutOfDomains};
+    }
+    return IpcReply{.new_object = NewDomainObject{
+        .slot = static_cast<std::size_t>(free - objects_.begin()), .id = next_domain_id_, .service = service,
+    }};
+}
+
+void Ipc::CloseDomainObjects(std::uint32_t owner) {
+    for (auto& object : objects_) {
+        if (object.owner == owner) {
+            object = {};
+        }
+    }
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(const Session& session, const IpcRequest& request) {
@@ -281,32 +341,36 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(const Session& sessi
         }
         return IpcReply{.payload_words = 1};
     }
-    if (session.service != Service::kSettings) {
+    if (session.service == IpcService::kManager) {
         return IpcReply{.result = kUnknownCommand};
     }
     switch (request.command) {
-        case kConvertCurrentObjectToDomain:
+        case kConvertCurrentObjectToDomain: {
             if (request.sends_pid || !request.payload.empty()) {
                 return std::unexpected(kInvalidArgument);
             }
-            if (session.domain_root) {
+            if (session.domain) {
                 return IpcReply{.result = kPreconditionViolation};
             }
-            if (next_domain_id_ == 0) {
-                return IpcReply{.result = kOutOfDomains};
+            auto reply = StageDomainObject(session.service);
+            if (reply.new_object) {
+                reply.payload[0] = reply.new_object->id;
+                reply.payload_words = 1;
             }
-            return IpcReply{.payload = {next_domain_id_}, .payload_words = 1, .domain_root = next_domain_id_};
+            return reply;
+        }
         case kCopyFromCurrentDomain: {
             if (request.sends_pid || request.payload.size() != 1) {
                 return std::unexpected(kInvalidArgument);
             }
-            if (!session.domain_root) {
+            if (!session.domain) {
                 return IpcReply{.result = kTargetNotDomain};
             }
-            if (request.payload[0] == 0 || request.payload[0] != *session.domain_root) {
+            const auto* object = FindDomainObject(session.handle, request.payload[0]);
+            if (!object) {
                 return IpcReply{.result = kDomainObjectNotFound};
             }
-            const auto copy = Open(session.service);
+            const auto copy = Open(object->service, object->service == IpcService::kFilesystem && session.registered);
             return IpcReply{.result = copy.result, .move_handle = copy.handle};
         }
         default:
@@ -354,20 +418,122 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchSettings(const IpcRequest& r
     }
 }
 
-std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request) {
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const Session& session, const IpcRequest& request) {
+    switch (request.command) {
+        case kSetCurrentProcess:
+            if (!request.sends_pid || request.payload.size() != 2) {
+                return std::unexpected(kInvalidArgument);
+            }
+            // This session belongs to the boot process. The inline PID is a placeholder.
+            return IpcReply{.registration = true};
+        case kOpenDataStorageByCurrentProcess: {
+            if (request.sends_pid || !request.payload.empty()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (!session.registered) {
+                return IpcReply{.result = kFsNotInitialized};
+            }
+            if (!romfs_) {
+                return IpcReply{.result = kFsTargetNotFound};
+            }
+            if (request.domain_object) {
+                return StageDomainObject(IpcService::kStorage);
+            }
+            const auto storage = Open(IpcService::kStorage);
+            return IpcReply{.result = storage.result, .move_handle = storage.handle};
+        }
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& request) const {
+    switch (request.command) {
+        case kStorageGetSize: {
+            if (request.sends_pid || !request.payload.empty()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto size = romfs_->Size();
+            return IpcReply{
+                .payload = {static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(size >> 32)},
+                .payload_words = 2,
+            };
+        }
+        case kStorageRead: {
+            if (request.sends_pid || !request.receive_buffer || request.payload.size() != 4) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto offset = request.payload[0] | (std::uint64_t{request.payload[1]} << 32);
+            const auto size = request.payload[2] | (std::uint64_t{request.payload[3]} << 32);
+            if (offset > INT64_MAX) {
+                return IpcReply{.result = kFsInvalidOffset};
+            }
+            if (size > request.receive_buffer->size) {
+                return IpcReply{.result = kFsInvalidSize};
+            }
+            if (!nx::RangeFits(offset, size, romfs_->Size())) {
+                return IpcReply{.result = kFsOutOfRange};
+            }
+            // Commit guest bytes only after the entire host read succeeds.
+            std::vector<std::byte> data;
+            if (size > data.max_size()) {
+                return IpcReply{.result = kFsOutOfMemory};
+            }
+            try {
+                data.resize(static_cast<std::size_t>(size));
+            } catch (const std::bad_alloc&) {
+                return IpcReply{.result = kFsOutOfMemory};
+            }
+            if (!romfs_->Read(offset, data)) {
+                return IpcReply{.result = kFsReadFailure};
+            }
+            return IpcReply{.read_data = std::move(data)};
+        }
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request,
+                                                    const GuestMemory& memory, std::uint64_t address) {
     if (request.type == IpcRequestType::kControl) {
         return DispatchControl(session, request);
     }
+    auto service = session.service;
     if (request.domain_object) {
-        if (request.domain_object != session.domain_root) {
+        const auto* object = FindDomainObject(session.handle, *request.domain_object);
+        if (!object) {
             return IpcReply{.result = kTargetNotFound};
         }
         if (request.type == IpcRequestType::kCloseObject) {
-            return IpcReply{.domain_root = 0};
+            return IpcReply{};
+        }
+        service = object->service;
+    }
+    if (const auto& output = request.receive_buffer) {
+        const bool settings_receive = service == IpcService::kSettings &&
+                                      request.command == kGetAvailableLanguageCodes2 &&
+                                      output->mode == kMapAliasNormal;
+        const bool storage_receive = service == IpcService::kStorage && request.command == kStorageRead;
+        if (!settings_receive && !storage_receive) {
+            return std::unexpected(kUnsupported);
+        }
+        if (output->size != 0 &&
+            (output->size > std::numeric_limits<std::size_t>::max() ||
+             !memory.CanAccess(output->address, static_cast<std::size_t>(output->size), GuestAccess::kWrite) ||
+             (output->address < address + sizeof(CommandBuffer) && address < output->address + output->size))) {
+            return std::unexpected(kInvalidCurrentMemory);
         }
     }
-    if (session.service == Service::kSettings) {
-        return DispatchSettings(request);
+    switch (service) {
+        case IpcService::kSettings:
+            return DispatchSettings(request);
+        case IpcService::kFilesystem:
+            return DispatchFilesystem(session, request);
+        case IpcService::kStorage:
+            return DispatchStorage(request);
+        case IpcService::kManager:
+            break;
     }
     switch (request.command) {
         case 0:  // RegisterClient
@@ -389,15 +555,24 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
             if (!session.registered) {
                 return IpcReply{.result = kInvalidClient};
             }
-            if (request.payload[0] == 0 && request.payload[1] == 0) {
+            const auto name = request.payload[0] | (std::uint64_t{request.payload[1]} << 32);
+            if (name == 0) {
                 return IpcReply{.result = kInvalidServiceName};
             }
-            constexpr std::uint32_t kSettingsName = 0x00746573;  // "set" and zero padding.
-            if (request.payload[0] != kSettingsName || request.payload[1] != 0) {
-                return IpcReply{.result = kServiceNotRegistered};
+            constexpr std::uint64_t kSettingsName = 0x00746573;  // "set" and zero padding.
+            constexpr auto kFilesystemName = UINT64_C(0x007672732d707366);  // "fsp-srv"
+            Connection connection;
+            switch (name) {
+                case kSettingsName:
+                    connection = Open(IpcService::kSettings);
+                    break;
+                case kFilesystemName:
+                    connection = Open(IpcService::kFilesystem);
+                    break;
+                default:
+                    return IpcReply{.result = kServiceNotRegistered};
             }
-            const auto settings = Open(Service::kSettings);
-            return IpcReply{.result = settings.result, .move_handle = settings.handle};
+            return IpcReply{.result = connection.result, .move_handle = connection.handle};
         }
         default:
             return IpcReply{.result = request.protocol == IpcProtocol::kTipc ? kTipcInvalidMethod : kUnknownCommand};
@@ -417,29 +592,21 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         !memory.Read(address, std::as_writable_bytes(std::span(buffer)))) {
         return kResultInvalidPointer;
     }
-    const auto request = ParseRequest(buffer, session->domain_root.has_value());
+    const auto request = ParseRequest(buffer, session->domain);
     if (!request) {
         return request.error();
     }
-    if (request->protocol == IpcProtocol::kTipc && session->service != Service::kManager) {
+    if (request->protocol == IpcProtocol::kTipc && session->service != IpcService::kManager) {
         return kUnsupported;
     }
-    if (const auto& output = request->receive_buffer) {
-        if (session->service != Service::kSettings || request->command != kGetAvailableLanguageCodes2) {
-            return kUnsupported;
-        }
-        if (output->size != 0 &&
-            (output->size > std::numeric_limits<std::size_t>::max() ||
-             !memory.CanAccess(output->address, static_cast<std::size_t>(output->size), GuestAccess::kWrite) ||
-             (output->address < address + sizeof(buffer) && address < output->address + output->size))) {
-            return kInvalidCurrentMemory;
-        }
-    }
     if (request->type == IpcRequestType::kClose) {
+        if (session->domain) {
+            CloseDomainObjects(handle);
+        }
         session->closed = true;
         return kSessionClosed;
     }
-    const auto reply = Dispatch(*session, *request);
+    const auto reply = Dispatch(*session, *request, memory, address);
     if (!reply) {
         return reply.error();
     }
@@ -450,11 +617,13 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         return kResultInvalidPointer;
     }
     session->registered = reply->registration.value_or(session->registered);
-    if (reply->domain_root) {
-        if (!session->domain_root) {
-            ++next_domain_id_;
-        }
-        session->domain_root = reply->domain_root;
+    if (const auto& object = reply->new_object) {
+        objects_[object->slot] = DomainObject{.id = object->id, .owner = handle, .service = object->service};
+        ++next_domain_id_;
+        session->domain = true;
+    }
+    if (request->type == IpcRequestType::kCloseObject && reply->result == 0) {
+        *FindDomainObject(handle, *request->domain_object) = {};
     }
     return 0;
 }

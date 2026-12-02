@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <span>
 #include <string_view>
@@ -39,6 +40,16 @@ constexpr std::array<std::uint32_t, 17> kDomainGetLanguages{
     0x01000004, 12, 0, 0, 0, 0, 0, 0, 0x00100001, 0, 0, 0, kSfci, 0, 5, 0, 0,
 };
 constexpr std::array<std::uint32_t, 10> kDomainCloseObject{4, 8, 0, 0, 2, 0, 0, 0, 0, 0};
+
+template <std::size_t N>
+auto BindReceive(std::array<std::uint32_t, N> packet, std::uint64_t address, std::uint64_t size,
+                 std::uint32_t mode = 0) {
+    packet[2] = static_cast<std::uint32_t>(size);
+    packet[3] = static_cast<std::uint32_t>(address);
+    packet[4] = static_cast<std::uint32_t>(((address >> 36) & 0x3fffff) << 2 |
+                                           ((size >> 32) & 0xf) << 24 | ((address >> 32) & 0xf) << 28) | mode;
+    return packet;
+}
 
 BiwaNsoResult Failure(std::string_view message) {
     std::cerr << message << '\n';
@@ -177,13 +188,6 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("A moved settings session must survive the manager handle and return the configured language");
     }
 
-    const auto bind_receive = [](auto packet, std::uint64_t address, std::uint64_t size) {
-        packet[2] = static_cast<std::uint32_t>(size);
-        packet[3] = static_cast<std::uint32_t>(address);
-        packet[4] = static_cast<std::uint32_t>(((address >> 36) & 0x3fffff) << 2 |
-                                               ((size >> 32) & 0xf) << 24 | ((address >> 32) & 0xf) << 28);
-        return packet;
-    };
     constexpr std::uint64_t english_us = UINT64_C(0x53552d6e65);
     constexpr std::uint64_t portuguese_br = UINT64_C(0x52422d7470);
     std::array<std::uint64_t, 20> languages;
@@ -199,9 +203,9 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!context->write(context->state, list_address, languages.data(), sizeof(languages)) ||
         !send(settings, kGetLanguages) || !response(0, 7) || reply[8] != 0 ||
         !rejected(settings, without_descriptor, 0x1c01) ||
-        !send(settings, bind_receive(kGetLanguages, list_address, 19)) || !response(0, 7) || reply[8] != 2 ||
+        !send(settings, BindReceive(kGetLanguages, list_address, 19)) || !response(0, 7) || reply[8] != 2 ||
         !read_languages() || languages[0] != 0x616a || languages[1] != english_us || languages[2] != UINT64_MAX ||
-        !send(settings, bind_receive(kGetLanguages, list_address, sizeof(languages))) ||
+        !send(settings, BindReceive(kGetLanguages, list_address, sizeof(languages))) ||
         !response(0, 7) || reply[8] != 18 || !read_languages() ||
         languages[17] != portuguese_br || languages[18] != UINT64_MAX || languages[19] != UINT64_MAX ||
         !send(settings, kGetLanguageCount) || !response(0, 7) || reply[8] != 18 ||
@@ -210,16 +214,15 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("Settings must write whole language codes and return a count bounded by the receive buffer");
     }
     const auto written_languages = languages;
-    auto unsupported_buffer = bind_receive(kGetLanguages, list_address, sizeof(languages));
-    unsupported_buffer[4] |= 1;  // Non-secure mode.
+    const auto unsupported_buffer = BindReceive(kGetLanguages, list_address, sizeof(languages), 1);
     auto extra_buffer = unsupported_buffer;
     extra_buffer[0] = 0x02000004;
     if (!rejected(settings, unsupported_buffer, 0xfe01) || !rejected(settings, extra_buffer, 0xfe01) ||
-        !rejected(settings, bind_receive(kGetLanguages, context->base, 8), 0xd401) ||
-        !rejected(settings, bind_receive(kGetLanguages, cpu->sp - 144, 152), 0xd401) ||
-        !rejected(settings, bind_receive(kGetLanguages, buffer + 8, 16), 0xd401) ||
-        !rejected(settings, bind_receive(kGetLanguages, list_address, UINT64_C(0x100000010)), 0xd401) ||
-        !rejected(settings, bind_receive(kGetLanguages, list_address | (UINT64_C(1) << 40), 16), 0xd401) ||
+        !rejected(settings, BindReceive(kGetLanguages, context->base, 8), 0xd401) ||
+        !rejected(settings, BindReceive(kGetLanguages, cpu->sp - 144, 152), 0xd401) ||
+        !rejected(settings, BindReceive(kGetLanguages, buffer + 8, 16), 0xd401) ||
+        !rejected(settings, BindReceive(kGetLanguages, list_address, UINT64_C(0x100000010)), 0xd401) ||
+        !rejected(settings, BindReceive(kGetLanguages, list_address | (UINT64_C(1) << 40), 16), 0xd401) ||
         !read_languages() || languages != written_languages) {
         return Failure("Receive descriptors must validate the full address and size before writing guest memory");
     }
@@ -250,7 +253,7 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("The CMIF domain envelope must bound the command and route only the selected root");
     }
     languages.fill(UINT64_MAX);
-    auto domain_list = bind_receive(kDomainGetLanguages, list_address, 16);
+    auto domain_list = BindReceive(kDomainGetLanguages, list_address, 16);
     domain_list[9] = other_root;
     if (!context->write(context->state, list_address, languages.data(), sizeof(languages)) ||
         !send(settings, domain_list) || !domain_response(0x20a0a) ||
@@ -322,6 +325,120 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
 }
 
+BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
+    constexpr std::array name{'s', 'm', ':', '\0'};
+    constexpr std::array<std::uint32_t, 12> get_fsp{4, 10, 0, 0, kSfci, 0, 1, 0, 0x2d707366, 0x00767273, 0, 0};
+    constexpr std::array<std::uint32_t, 15> initialize{4, 0x8000000a, 1, 0, 0, 0, 0, 0, kSfci, 0, 1, 0, 0, 0, 0};
+    constexpr std::array<std::uint32_t, 10> open{4, 8, 0, 0, kSfci, 0, 200, 0, 0, 0};
+    constexpr std::array<std::uint32_t, 10> get_size{4, 8, 0, 0, kSfci, 0, 4, 0, 0, 0};
+    const auto fs_result = [](std::uint32_t description) { return (description << 9) | 2; };
+    const auto buffer = cpu->tpidrro_el0;
+    const auto name_address = cpu->sp - name.size();
+    std::array<std::uint32_t, 14> reply{};
+    const auto send = [&](std::uint64_t handle, std::span<const std::uint32_t> words, std::uint32_t transport = 0) {
+        cpu->x[0] = handle;
+        return context->write(context->state, buffer, words.data(), words.size_bytes()) &&
+               biwa_nso_svc(cpu, context, kSendSyncRequest) == BIWA_NSO_OK && cpu->x[0] == transport &&
+               context->read(context->state, buffer, reply.data(), sizeof(reply));
+    };
+    const auto close = [&](std::uint32_t handle) {
+        cpu->x[0] = handle;
+        return biwa_nso_svc(cpu, context, kCloseHandle) == BIWA_NSO_OK && cpu->x[0] == 0;
+    };
+    const auto moved = [&] {
+        return reply[1] == 0x80000004 && reply[2] == 0x20 && reply[3] != 0 && reply[4] == kSfco && reply[6] == 0;
+    };
+    cpu->x[1] = name_address;
+    if (!context->write(context->state, name_address, name.data(), name.size()) ||
+        biwa_nso_svc(cpu, context, kConnectToNamedPort) != BIWA_NSO_OK || cpu->x[0] != 0) {
+        return Failure("The filesystem test requires a service manager session");
+    }
+    const auto manager = cpu->x[1];
+    if (!send(manager, kRegister) || reply[6] != 0 || !send(manager, get_fsp) || !moved()) {
+        return Failure("SM must return a CMIF session for fsp-srv");
+    }
+    const auto fs = reply[3];
+    if (!send(fs, open) || reply[6] != fs_result(6902) || !send(fs, initialize) || reply[6] != 0) {
+        return Failure("fsp-srv must register the current process before opening its storage");
+    }
+    const auto* image_size = static_cast<const std::uint64_t*>(context->port_data);
+    if (!image_size) {
+        if (!send(fs, open) || reply[6] != fs_result(1002) || reply[1] != 6) {
+            return Failure("fsp-srv must report the missing image without returning a storage session");
+        }
+        return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+    }
+    if (!send(fs, open) || !moved()) {
+        return Failure("A plain fsp-srv session must move a storage handle");
+    }
+    const auto storage = reply[3];
+    if (!close(fs) || !send(manager, get_fsp) || !moved()) {
+        return Failure("A second filesystem session must open after the first one closes");
+    }
+    const auto domain = reply[3];
+    if (!send(domain, initialize) || reply[6] != 0 || !send(domain, kConvertToDomain) || reply[6] != 0 || reply[8] == 0) {
+        return Failure("A filesystem session must convert and return its root ID");
+    }
+    const auto root = reply[8];
+    const std::array<std::uint32_t, 14> open_child{4, 12, 0, 0, 0x00100001, root, 0, 0, kSfci, 0, 200, 0, 0, 0};
+    const auto opened = [&] {
+        return reply[1] == 11 && reply[4] == 1 && reply[8] == kSfco && reply[10] == 0 && reply[12] != 0;
+    };
+    if (!send(domain, open_child) || !opened() || reply[12] == root) {
+        return Failure("The domain open reply must contain a child ID after the CMIF output header");
+    }
+    const auto child = reply[12];
+    if (!send(domain, open_child) || !opened() || reply[12] == root || reply[12] == child) {
+        return Failure("Repeated opens must allocate independent storage objects");
+    }
+    auto close_object = kDomainCloseObject;
+    close_object[5] = root;
+    const std::array<std::uint32_t, 14> child_size{4, 12, 0, 0, 0x00100001, child, 0, 0, kSfci, 0, 4, 0, 0, 0};
+    auto copy_child = kCopyFromDomain;
+    copy_child[8] = child;
+    if (!send(domain, close_object) || reply[10] != 0 ||
+        !send(domain, child_size) || reply[10] != 0 || reply[12] != (*image_size & UINT32_MAX) ||
+        reply[13] != (*image_size >> 32) || !send(domain, copy_child) || !moved()) {
+        return Failure("Closing the domain root must leave storage children usable and copyable");
+    }
+    const auto copied = reply[3];
+    const auto plain_size = [&](std::uint32_t handle) {
+        return send(handle, get_size) && reply[1] == 8 && reply[6] == 0 &&
+               reply[8] == (*image_size & UINT32_MAX) && reply[9] == (*image_size >> 32);
+    };
+    if (!close(domain) || !plain_size(storage) || !plain_size(copied)) {
+        return Failure("Moved and copied storage sessions must survive their parent");
+    }
+
+    constexpr std::array<std::uint32_t, 17> read{0x01000004, 12, 0, 0, 0, 0, 0, 0, kSfci, 0, 0, 0, 0x44, 0, 4, 0, 0};
+    std::array<std::uint32_t, 2> received{UINT32_MAX, UINT32_MAX};
+    const auto output = cpu->sp - 32;
+    const auto bytes_match = [&] {
+        return context->read(context->state, output, received.data(), sizeof(received)) &&
+               received[0] == 0x07060504 && received[1] == UINT32_MAX;
+    };
+    if (!context->write(context->state, output, received.data(), sizeof(received)) ||
+        !send(storage, BindReceive(read, output, sizeof(received))) || reply[6] != 0 || !bytes_match()) {
+        return Failure("IStorage must fill only the requested bytes in a writable receive buffer");
+    }
+    auto outside = BindReceive(read, output, sizeof(received), 1);
+    outside[12] = static_cast<std::uint32_t>(*image_size);
+    outside[13] = static_cast<std::uint32_t>(*image_size >> 32);
+    auto negative = outside;
+    negative[12] = negative[13] = UINT32_MAX;
+    if (!send(copied, outside) || reply[6] != fs_result(3005) ||
+        !send(copied, negative) || reply[6] != fs_result(6061) ||
+        !send(copied, BindReceive(read, output, 3)) || reply[6] != fs_result(6062) ||
+        !send(copied, BindReceive(read, context->base, 4), 0xd401) || !bytes_match()) {
+        return Failure("Invalid IStorage reads must report the error and preserve guest memory");
+    }
+    outside[14] = 0;
+    if (!send(copied, outside) || reply[6] != 0 || !bytes_match()) {
+        return Failure("A zero-length read at end of storage must leave the output unchanged");
+    }
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -351,6 +468,25 @@ int main(int argc, char** argv) {
             std::cerr << "Invalid settings language code accepted\n";
             return 1;
         }
+    }
+    const BiwaNsoBlock filesystem_entry{0, ExerciseFilesystem};
+    program.blocks = &filesystem_entry;
+    options.settings_language_code = "en-US";
+    std::uint64_t image_size = std::filesystem::file_size(argv[1]);
+    for (const bool has_image : {false, true}) {
+        options.romfs_image = has_image ? std::filesystem::path(argv[1]) : std::filesystem::path{};
+        options.port_data = has_image ? &image_size : nullptr;
+        const auto boot = biwa::runtime::BootNso(argv[1], program, options);
+        if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
+            std::cerr << "The filesystem sequence must reach ExitProcess\n";
+            return 1;
+        }
+    }
+    options.romfs_image /= "romfs.bin";  // The NSO path is a file, so it cannot contain an image.
+    const auto missing = biwa::runtime::BootNso(argv[1], program, options);
+    if (missing || !missing.error().message().contains("romfs.bin")) {
+        std::cerr << "Boot must report an unreadable configured RomFS image\n";
+        return 1;
     }
     return 0;
 }

@@ -16,6 +16,7 @@
 #include "biwa/a64/interpreter.h"
 #include "biwa/a64/lowering.h"
 #include "biwa/lift/module.h"
+#include "biwa/nx/storage.h"
 #include "horizon_result.h"
 #include "ipc.h"
 
@@ -592,6 +593,14 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, kThreadLocalPageSize, kReadWrite, {},
                                              GuestMemoryType::kThreadLocal));
     BIWA_RETURN_IF_ERROR(process->memory.ReserveHeap(options.heap_base, options.heap_capacity));
+    nx::StoragePtr romfs;
+    if (!options.romfs_image.empty()) {
+        auto input = nx::OpenFileStorage(options.romfs_image);
+        if (!input) {
+            return std::unexpected(std::move(input).error().WithContext("opening RomFS image"));
+        }
+        romfs = std::move(*input);
+    }
     BootReport report;
     report.cpu.sp = kStackBase + kStackSize;
     report.cpu.x[1] = options.identity.thread_handle;
@@ -599,7 +608,8 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     Execution execution{
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
-        .thread_handle = options.identity.thread_handle, .ipc = Ipc(options.identity.thread_handle, language_code),
+        .thread_handle = options.identity.thread_handle,
+        .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs)),
         .coverage = {},
     };
     BiwaNsoContext context{

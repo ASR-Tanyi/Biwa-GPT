@@ -53,6 +53,7 @@ struct BootOptions {
     std::uint64_t heap_capacity = 256 * UINT64_C(1024) * 1024;
     // LanguageCode returned by the headless settings service, at most seven bytes.
     std::string_view settings_language_code = "en-US";
+    std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.
 };
 
 struct BootReport {

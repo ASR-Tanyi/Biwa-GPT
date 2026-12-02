@@ -172,7 +172,7 @@ def build_boot_nso():
 
 
 def add_peer_ipc(instructions, rodata_base):
-    """Connect to sm:, convert set to a CMIF domain, and return LanguageCode in X19."""
+    """Return a RomFS word in X2, a list language in X4, and the configured language in X19."""
     cursor, failure = 0x12C, 0x124
     rodata = bytearray(b"sm:\0".ljust(16, b"\0"))
 
@@ -202,16 +202,20 @@ def add_peer_ipc(instructions, rodata_base):
             scaled = (offset // 8) << 15
             emit(0xA9401965 | scaled)  # ldp x5, x6, [x11, #offset]
             emit(0xA9001B45 | scaled)  # stp x5, x6, [x26, #offset]
+        descriptor_start = 5 if packet[1] & 0x80000000 else 2
         if receive:
-            emit(0xB9000F44)  # str w4, [x26, #0xc] (receive address low)
+            emit(0xB9000344 | ((descriptor_start + 1) << 10))  # store receive address low
             emit(0xD360FC85)  # lsr x5, x4, #32
             emit(0x53040CA6)  # lsl w6, w5, #28 (address bits 32–35)
             emit(0x53047CA5)  # lsr w5, w5, #4 (address bits 36+)
             emit(0x2A0508C6)  # orr w6, w6, w5, lsl #2
-            emit(0xB9001346)  # str w6, [x26, #0x10]
+            if packet[descriptor_start + 2] & 3:
+                emit(0x110004C6)  # add w6, w6, #1 (NonSecure mode)
+            emit(0xB9000346 | ((descriptor_start + 2) << 10))  # store receive address high and mode
         if domain:
-            # The extra descriptor moves the aligned domain header to 0x20.
-            emit(0xB9002743 if receive else 0xB9001743)  # str w3, [x26, #0x24 or #0x14]
+            raw_start = descriptor_start + (3 if receive else 0)
+            object_word = ((raw_start + 3) & ~3) + 1
+            emit(0xB9000343 | (object_word << 10))  # store domain object ID after alignment
         emit(0x2A0003E0 | (handle << 16))  # mov w0, whandle
         svc(0x21)
         if result_offset is not None:
@@ -230,8 +234,31 @@ def add_peer_ipc(instructions, rodata_base):
     send(19, (0x10, 0x80000000, 1, 0, 0), 0x8)  # TIPC RegisterClient
     send(19, (0x11, 2, 0x00746573, 0), 0x10)  # TIPC GetServiceHandle("set")
     emit(0xB9400F47)  # ldr w7, [x26, #0xc] (moved handle)
+    send(19, (0x11, 2, 0x2D707366, 0x00767273), 0x10)  # TIPC GetServiceHandle("fsp-srv")
+    emit(0xB9400F48)  # ldr w8, [x26, #0xc] (moved handle)
     send(19, (0x14, 0x80000000, 1, 0, 0), 0x8)  # TIPC DetachClient
     close(19)
+
+    send(8, (5, 8, 0, 0, sfci, 0, 0, 0, 0, 0), 0x18)  # ConvertCurrentObjectToDomain
+    emit(0xB9402343)  # ldr w3, [x26, #0x20] (root object ID)
+    initialize = (4, 0x8000000E, 1, 0, 0, 0, 0, 0, 0x00180001, 0, 0, 0, sfci, 0, 1, 0, 0, 0, 0)
+    send(8, initialize, 0x28, domain=True)  # SetCurrentProcess
+    send(8, (4, 12, 0, 0, 0x00100001, 0, 0, 0, sfci, 0, 200, 0, 0, 0), 0x28, domain=True)
+    emit(0xB9403343)  # ldr w3, [x26, #0x30] (IStorage object from OpenDataStorageByCurrentProcess)
+    send(8, (4, 12, 0, 0, 0x00100001, 0, 0, 0, sfci, 0, 4, 0, 0, 0), 0x28, domain=True)  # GetSize
+    emit(0xB9403340)  # ldr w0, [x26, #0x30] (image size)
+    emit(0x51000000 | (len(build_boot_nso()) << 10))  # sub w0, w0, #main NSO size
+    check_result()
+    emit(0xD10043FF)  # sub sp, sp, #16 (output buffer)
+    emit(0x910003E4)  # mov x4, sp
+    read = (0x01000004, 16, 4, 0, 1, 0, 0, 0, 0x00200001, 0, 0, 0, sfci, 0, 0, 0, 0x44, 0, 4, 0, 0)
+    send(8, read, 0x28, domain=True, receive=True)  # IStorage::Read
+    emit(0xB9400082)  # ldr w2, [x4] (main NSO build ID bytes at 0x44)
+    emit(0x910043FF)  # add sp, sp, #16
+    send(8, (4, 8, 0, 0, 2, 0, 0, 0, 0, 0), domain=True)  # Close storage object
+    close(8)
+    emit(0x2A1F03E8)  # mov w8, wzr
+
     send(7, (5, 8, 0, 0, sfci, 0, 0, 0, 0, 0), 0x18)  # CMIF ConvertCurrentObjectToDomain
     emit(0xB9402343)  # ldr w3, [x26, #0x20] (root object ID)
     send(7, (4, 12, 0, 0, 0x00100001, 0, 0, 0, sfci, 0, 0, 0, 0, 0), 0x28, domain=True)  # GetLanguageCode

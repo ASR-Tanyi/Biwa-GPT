@@ -68,11 +68,13 @@ The lifter takes a profile, a revision name, and one prepared `main` NSO. It emi
 
 When a revision lists additional NSOs under `modules`, pass `--module <name>` to lift one of them. Its generated program descriptor uses the module name as a suffix. The launcher supplies each companion's NSO path, guest base, and descriptor through `BootOptions::companions`.
 
-The synthetic linked boot runs the companion's `DT_INIT`, two relocated `DT_INIT_ARRAY` functions, and then the main initializer. Main checks the combined result before calling the companion's `biwa_fixture_tick` export. Main allocates the heap with `SetHeapSize` and reads its capacity with `GetInfo`. The companion inspects the heap with `QueryMemory`, obtains a `set` session from `sm:` over TIPC, and converts it to a CMIF domain. It reads the configured language and uses a HIPC receive descriptor to request a short list of language codes on the guest stack before closing the root. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
+The synthetic linked boot runs the companion's `DT_INIT`, two relocated `DT_INIT_ARRAY` functions, and then the main initializer. Main checks the combined result before calling the companion's `biwa_fixture_tick` export. Main allocates the heap with `SetHeapSize` and reads its capacity with `GetInfo`. The companion inspects the heap with `QueryMemory` and opens `set` and `fsp-srv` over TIPC. It reads the configured language and a short language list through `set`. It also opens a CMIF domain `IStorage` object through `fsp-srv`, queries the backing file's size, and reads four bytes at offset `0x44` into the guest stack. The synthetic launcher uses its main NSO as the backing file so the packaged demo needs only the two fixtures. Both modules are compiled in this command, which prints `ExitProcess x0=42 interpreted=0`.
 
 ```sh
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso --peer build/linux/boot-peer.nso
 ```
+
+A port launcher can set `BootOptions::romfs_image` to a local, raw RomFS image. The guest opens it through `fsp-srv` and reads its contents through `IStorage`.
 
 Inspect a local NSO before configuring a port. The command reports the segment layout and counts of symbols, imports, relocations by AArch64 ABI type, and unwind entries. It also shows initializer metadata when present. With `--analyze`, it also reports entry and function discovery. The first discovered entry is ordered by address.
 
@@ -100,7 +102,7 @@ Pass an output path to the launcher to save a coverage snapshot from that run. F
 
 ```sh
 ./build/linux/biwa-demo-boot build/linux/boot-main.nso build/linux/captured-coverage.json
-./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-11 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
+./build/linux/biwa lift-nso ports/synthetic/boot/port.json boot-12 build/linux/boot-main.nso build/linux/replayed.c --coverage build/linux/captured-coverage.json
 ./build/linux/biwa-demo-boot-covered build/linux/boot-main.nso
 ```
 

@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
         if (link_peer) {
             companions[0] = {"peer", argv[3], UINT64_C(0x7200000000), &biwa_nso_program_peer};
             options.companions = companions;
+            options.romfs_image = input;
         } else {
             options.thunk_base = UINT64_C(0x7fff100000);
             options.thunks = kThunks;
@@ -86,6 +87,10 @@ int main(int argc, char** argv) {
                 if (report->cpu.x[23] != options.heap_capacity || report->cpu.x[27] != options.heap_base ||
                     (link_peer && (report->cpu.x[28] != 0x200000 || report->cpu.x[29] != 5))) {
                     std::cerr << "Unexpected heap mapping reported by the guest\n";
+                    return 1;
+                }
+                if (link_peer && report->cpu.x[2] != 0x07060504) {
+                    std::cerr << "The guest did not read the fixture bytes from its RomFS storage\n";
                     return 1;
                 }
                 constexpr auto english_us = UINT64_C(0x53552d6e65);
