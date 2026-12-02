@@ -22,11 +22,15 @@ struct WorkspaceModule {
     std::string name;
     Sha256Digest build_id;
     Sha256Digest sha256;
+
+    bool operator==(const WorkspaceModule&) const = default;
 };
 
 struct WorkspaceRomfs {
     std::uint64_t size;
     Sha256Digest sha256;
+
+    bool operator==(const WorkspaceRomfs&) const = default;
 };
 
 struct Workspace {

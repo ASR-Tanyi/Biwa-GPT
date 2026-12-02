@@ -181,10 +181,8 @@ void InspectNso(const std::filesystem::path& input, bool analyze) {
 
 }  // namespace
 
-void biwa::tools::LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
-                            const std::filesystem::path& output, const std::filesystem::path& coverage) {
-    CheckDestination(input, output);
-
+std::string biwa::tools::LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
+                                    const std::filesystem::path& coverage) {
     auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256, port.module));
     const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
     auto seeds = biwa::lift::SeedEntries(module);
@@ -201,7 +199,6 @@ void biwa::tools::LiftModule(const lift::PortRevision& port, const std::filesyst
         seeds.push_back({.address = offset, .source = source, .from = 0});
     };
     if (!coverage.empty()) {
-        CheckDestination(coverage, output);
         for (const auto offset : Checked(biwa::ReadCoverage(coverage, port.build_id, port.sha256))) {
             add_seed(offset, biwa::lift::EntrySource::kCoverage);
         }
@@ -213,9 +210,10 @@ void biwa::tools::LiftModule(const lift::PortRevision& port, const std::filesyst
         add_seed(offset, biwa::lift::EntrySource::kProfile);
     }
     const auto analysis = biwa::lift::Analyze(module, seeds);
-    WriteSource(output, biwa::lift::EmitModule(module, analysis, port));
+    auto source = biwa::lift::EmitModule(module, analysis, port);
     std::cout << std::format("{}: {} functions, {} rejected entries\n", port.module, analysis.functions.size(),
                              analysis.rejected.size());
+    return source;
 }
 
 int main(int argc, char** argv) {
@@ -251,7 +249,11 @@ int main(int argc, char** argv) {
             }
             CheckDestination(argv[2], argv[5]);
             const auto port = biwa::lift::ReadPortRevision(argv[2], argv[3], module.value_or("main"));
-            biwa::tools::LiftModule(port, argv[4], argv[5], coverage);
+            CheckDestination(argv[4], argv[5]);
+            if (!coverage.empty()) {
+                CheckDestination(coverage, argv[5]);
+            }
+            WriteSource(argv[5], biwa::tools::LiftModule(port, argv[4], coverage));
             return 0;
         }
     } catch (const std::exception& error) {

@@ -31,6 +31,9 @@ class InputFile {
     [[nodiscard]] std::uint64_t Size() const { return size_; }
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
 
+    // File identity, size, and modification/change timestamps for local cache validation.
+    [[nodiscard]] Result<std::string> Stamp() const;
+
     // Fills `out` from `offset`. A range past the end of the file is Errc::kCorrupt.
     [[nodiscard]] Status ReadAt(std::uint64_t offset, std::span<std::byte> out) const;
 

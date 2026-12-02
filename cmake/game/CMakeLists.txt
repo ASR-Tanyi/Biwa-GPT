@@ -32,7 +32,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 find_package(Threads REQUIRED)
-file(GLOB generated_modules "${BIWA_GENERATED}/*.c")
+# Archives are explicit link dependencies. Some linkers split paths with spaces in their depfiles.
+set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)
+foreach(module IN LISTS BIWA_MODULES)
+    list(APPEND generated_modules "${BIWA_GENERATED}/${module}.c")
+endforeach()
 add_executable(biwa-game ${generated_modules} "${BIWA_GENERATED}/game.cpp" "${BIWA_PORT}/port.cpp")
 target_include_directories(biwa-game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 

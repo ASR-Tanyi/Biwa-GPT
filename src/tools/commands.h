@@ -20,8 +20,8 @@ T Checked(Result<T> result) {
     return *std::move(result);
 }
 
-void LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
-                const std::filesystem::path& output, const std::filesystem::path& coverage = {});
+std::string LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
+                       const std::filesystem::path& coverage = {});
 void BuildGame(std::span<char* const> arguments);
 
 }  // namespace biwa::tools

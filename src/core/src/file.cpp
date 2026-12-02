@@ -155,6 +155,34 @@ Result<InputFile> InputFile::Open(const std::filesystem::path& path) {
 #endif
 }
 
+Result<std::string> InputFile::Stamp() const {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO times{};
+    if (!GetFileInformationByHandle(AsHandle(handle_), &info) ||
+        !GetFileInformationByHandleEx(AsHandle(handle_), FileBasicInfo, &times, sizeof(times))) {
+        return SystemFailure("cannot read metadata for", path_);
+    }
+    const auto size = (std::uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
+    if (size != size_) {
+        return Failf(Errc::kIo, "{} changed size while open", PathText(path_));
+    }
+    return std::format("win {} {} {} {} {} {} {}", info.dwVolumeSerialNumber, info.nFileIndexHigh,
+                       info.nFileIndexLow, size, times.CreationTime.QuadPart,
+                       times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart);
+#else
+    struct stat info{};
+    if (fstat(static_cast<int>(handle_), &info) != 0) {
+        return SystemFailure("cannot read metadata for", path_);
+    }
+    if (static_cast<std::uint64_t>(info.st_size) != size_) {
+        return Failf(Errc::kIo, "{} changed size while open", PathText(path_));
+    }
+    return std::format("posix {} {} {} {} {} {} {}", info.st_dev, info.st_ino, size_, info.st_mtim.tv_sec,
+                       info.st_mtim.tv_nsec, info.st_ctim.tv_sec, info.st_ctim.tv_nsec);
+#endif
+}
+
 Status InputFile::ReadAt(std::uint64_t offset, std::span<std::byte> out) const {
     if (offset > size_ || out.size() > size_ - offset) {
         return Failf(Errc::kCorrupt, "{}: read of {:#x} bytes at {:#x} ends past the end of the file (size {:#x})",

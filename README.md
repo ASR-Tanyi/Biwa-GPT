@@ -33,7 +33,7 @@ Build the packaged workspace and launch the resulting Windows executable.
 .\play\frame\frame.exe
 ```
 
-On Linux, use `./biwa` and `./play/frame/frame --offscreen`. The launcher's `data` directory travels with the executable. Biwa publishes the play folder after a successful build. Choose a new output directory for each build of this version.
+On Linux, use `./biwa` and `./play/frame/frame --offscreen`. Run the same build command again after editing the port or updating the SDK. The prepared files in `play/frame/data` travel with the executable. Biwa reuses generated C and native objects in the sibling `play/frame.biwa-build` directory. A successful link replaces the game executable.
 
 The prepared workspace supplies a manifest and pinned ExeFS modules. The port supplies the profile and native hooks. Direct import of a dumped NSP is the next input path. [Workspace format and player workflow](docs/player-workflow.md)
 
