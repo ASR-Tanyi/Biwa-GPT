@@ -105,7 +105,11 @@ jobs:
           mkdir packaged
           cd packaged
           cmake -E tar xf "../dist/$PACKAGE_NAME.tar.zst"
-          "./biwa$EXE_SUFFIX" build --port ports/synthetic/frame --workspace examples/first-frame --out "built frame"
+          args=(build --port ports/synthetic/frame --nsp examples/first-frame/base.nsp --out "built frame")
+          "./biwa$EXE_SUFFIX" "${args[@]}" --keys examples/first-frame/synthetic.keys
+          output=$("./biwa$EXE_SUFFIX" "${args[@]}")
+          printf '%s\n' "$output"
+          [[ "$output" == *"Reusing NSP extraction"* && "$output" == *"ninja: no work to do"* ]]
           cmake "-DFRAME=$PWD/built frame/frame$EXE_SUFFIX" "-DREQUIRE_FRAME=$REQUIRE_FRAME" -P ../tests/frame_readback.cmake
 
       - name: Upload commit archive

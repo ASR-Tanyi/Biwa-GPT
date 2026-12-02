@@ -33,9 +33,12 @@ add_library(biwa_core STATIC
 target_include_directories(biwa_core PUBLIC src/core/include)
 target_link_libraries(biwa_core PUBLIC nlohmann_json::nlohmann_json PRIVATE MbedTLS::mbedcrypto)
 
-add_library(biwa_nx STATIC src/nx/src/nso.cpp src/nx/src/storage.cpp)
+add_library(biwa_nx STATIC
+    src/nx/src/bucket_tree.cpp src/nx/src/cnmt.cpp src/nx/src/compressed.cpp src/nx/src/content.cpp
+    src/nx/src/crypto.cpp src/nx/src/hash.cpp src/nx/src/keys.cpp src/nx/src/nca.cpp src/nx/src/nso.cpp
+    src/nx/src/nsp.cpp src/nx/src/pfs0.cpp src/nx/src/section.cpp src/nx/src/storage.cpp src/nx/src/ticket.cpp)
 target_include_directories(biwa_nx PUBLIC src/nx/include)
-target_link_libraries(biwa_nx PUBLIC biwa_core PRIVATE biwa_lz4 Threads::Threads)
+target_link_libraries(biwa_nx PUBLIC biwa_core PRIVATE biwa_lz4 MbedTLS::mbedcrypto Threads::Threads)
 
 add_library(biwa_module STATIC src/lift/src/module.cpp)
 target_include_directories(biwa_module PUBLIC src/lift/include)
@@ -178,12 +181,27 @@ file(READ "${biwa_frame_profile}" frame_profile)
 string(JSON frame_title GET "${frame_profile}" title_id)
 string(JSON frame_modules GET "${frame_profile}" revisions 0 modules)
 set(biwa_frame_manifest "${CMAKE_CURRENT_BINARY_DIR}/frame-workspace.json")
+set(biwa_frame_nsp_dir "${CMAKE_CURRENT_BINARY_DIR}/frame-nsp")
 file(GENERATE OUTPUT "${biwa_frame_manifest}" CONTENT
     "{\n  \"schema_version\": 1,\n  \"title_id\": \"${frame_title}\",\n  \"modules\": ${frame_modules}\n}\n")
 
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
+endif()
+
+if(TARGET biwa_nsp_fixture)
+    set(biwa_base_nsp "${biwa_frame_nsp_dir}/base.nsp")
+    set(biwa_synthetic_keys "${biwa_frame_nsp_dir}/synthetic.keys")
+    add_custom_command(OUTPUT "${biwa_base_nsp}" "${biwa_synthetic_keys}"
+        BYPRODUCTS "${biwa_frame_nsp_dir}/update.nsp" "${biwa_frame_nsp_dir}/damaged.nsp"
+                   "${biwa_frame_nsp_dir}/romfs.expected"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${biwa_frame_nsp_dir}"
+        COMMAND biwa_nsp_fixture "${biwa_frame_fixture}" "${biwa_frame_nsp_dir}"
+        DEPENDS biwa_nsp_fixture "${biwa_frame_fixture}"
+        VERBATIM)
+    add_custom_target(biwa_frame_nsp ALL DEPENDS "${biwa_base_nsp}" "${biwa_synthetic_keys}")
+    install(FILES "${biwa_base_nsp}" "${biwa_synthetic_keys}" DESTINATION examples/first-frame)
 endif()
 
 install(TARGETS biwa RUNTIME DESTINATION .)

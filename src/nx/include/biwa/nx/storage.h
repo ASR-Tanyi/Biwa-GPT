@@ -12,8 +12,10 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "biwa/core/error.h"
@@ -37,6 +39,20 @@ class Storage {
 };
 
 using StoragePtr = std::shared_ptr<const Storage>;
+
+class FileStorage final : public Storage {
+   public:
+    explicit FileStorage(InputFile file) : file_(std::move(file)) {}
+
+    [[nodiscard]] std::uint64_t Size() const override { return file_.Size(); }
+    [[nodiscard]] Status Read(std::uint64_t offset, std::span<std::byte> out) const override {
+        return file_.ReadAt(offset, out);
+    }
+    [[nodiscard]] Result<std::string> Stamp() const { return file_.Stamp(); }
+
+   private:
+    InputFile file_;
+};
 
 // True if [offset, offset + size) lies within [0, total), without overflow.
 constexpr bool RangeFits(std::uint64_t offset, std::uint64_t size, std::uint64_t total) {

@@ -4,7 +4,7 @@ Biwa is a Nintendo Switch static recompilation framework targeting Windows x64. 
 
 The [architecture](docs/architecture.md) describes the pipeline, port contract, reuse from the original Biwa, and bring-up milestones.
 
-The planned Windows release builds one game executable from a local NSP and a matching port. [Player workflow design](docs/player-workflow.md)
+The build driver accepts a local base NSP or a prepared workspace for a matching port. The synthetic frame example exercises the path to a Windows game executable. [Player workflow](docs/player-workflow.md)
 
 ## Development downloads
 
@@ -35,7 +35,27 @@ Build the packaged workspace and launch the resulting Windows executable.
 
 On Linux, use `./biwa` and `./play/frame/frame --offscreen`. Run the same build command again after editing the port or updating the SDK. The prepared files in `play/frame/data` travel with the executable. Biwa reuses generated C and native objects in the sibling `play/frame.biwa-build` directory. A successful link replaces the game executable.
 
-The prepared workspace supplies a manifest and pinned ExeFS modules. The port supplies the profile and native hooks. Direct import of a dumped NSP is the next input path. [Workspace format and player workflow](docs/player-workflow.md)
+The prepared workspace supplies a manifest and pinned ExeFS modules. The port supplies the profile and native hooks. [Workspace format](docs/player-workflow.md#prepared-workspaces)
+
+## Build from a base NSP
+
+Use a local base NSP and its matching port. Biwa reads the NCA3 headers and verifies the section hashes. It checks the title and ExeFS revision before copying RomFS into the play folder. Supply the local key file on the first import.
+
+```powershell
+.\biwa.exe build --port .\ports\example --nsp "D:\Dumps\Example Game.nsp" `
+  --keys "D:\Dumps\prod.keys" --out .\play\example
+.\play\example\example.exe
+```
+
+Repeat the build with the same NSP and output folder to reuse its extraction. A cached build can run without opening the key file. The direct import path takes one base NSP. Update and DLC import are future milestones. [NSP import and iteration](docs/player-workflow.md)
+
+The native `dev` archives include an encrypted synthetic NSP and its test keys. This command builds the frame example from that package.
+
+```powershell
+.\biwa.exe build --port .\ports\synthetic\frame --nsp .\examples\first-frame\base.nsp `
+  --keys .\examples\first-frame\synthetic.keys --out .\play\frame-from-nsp
+.\play\frame-from-nsp\frame.exe
+```
 
 ## Current milestone
 

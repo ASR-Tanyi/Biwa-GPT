@@ -77,8 +77,22 @@ add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(frame_readback PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
 
 if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(biwa_nsp_fixture nsp_fixture.cpp)
+    target_include_directories(biwa_nsp_fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(biwa_nsp_fixture PRIVATE biwa_nx)
     find_program(biwa_ninja ninja)
     if(biwa_ninja)
+        add_test(NAME nsp_build COMMAND "${CMAKE_COMMAND}"
+            "-DBUILD=${PROJECT_BINARY_DIR}"
+            "-DCONFIG=$<CONFIG>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/nsp build"
+            "-DCC=${CMAKE_C_COMPILER}"
+            "-DCXX=${CMAKE_CXX_COMPILER}"
+            "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}"
+            "-DSUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+            "-DNSP_FIXTURES=${biwa_frame_nsp_dir}"
+            "-DFRAME_NSO=${biwa_frame_fixture}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/nsp_build.cmake")
         add_test(NAME workspace_build COMMAND "${CMAKE_COMMAND}"
             "-DBUILD=${PROJECT_BINARY_DIR}"
             "-DCONFIG=$<CONFIG>"

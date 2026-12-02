@@ -113,4 +113,6 @@ The original Biwa already has extraction, an NSO parser and module analysis, a t
 
 N64Recomp and XenonRecomp show how literal translation, address-driven dispatch, and per-port analysis metadata can work in an ahead-of-time pipeline. Biwa targets AArch64 and owns the Switch-facing runtime as part of its shared core. [N64Recomp](https://github.com/N64Recomp/N64Recomp) · [XenonRecomp](https://github.com/hedge-dev/XenonRecomp)
 
+The base NSP importer reuses PFS0, CNMT, NCA3, key-file, ticket, encryption, compression, and integrity-layer code from the same pinned Biwa revision. It streams the selected program data into the workspace format consumed by the build and launcher. [Original extraction design](https://github.com/ASR-Tanyi/Biwa/blob/dbc15bb86e83720f61a0eb0dc0ef5ef8f85cc90e/docs/design/03-extract.md)
+
 Keep retail binaries, assets, keys, firmware, lifted retail C, shader records, and generated game executables local. Use synthetic or redistributable homebrew fixtures in CI.

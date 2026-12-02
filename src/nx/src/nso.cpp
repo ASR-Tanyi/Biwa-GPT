@@ -18,6 +18,7 @@ namespace biwa::nx {
 namespace {
 
 constexpr std::size_t kHeaderSize = 0x100;
+constexpr std::size_t kBuildIdOffset = 0x40;
 constexpr std::array<std::string_view, 3> kNames = {"text", "rodata", "data"};
 
 template <class T>
@@ -42,10 +43,10 @@ std::optional<Mod0> ReadMod0(std::span<const std::byte> image) {
     return Mod0{at, field(0x04), field(0x08), field(0x0C), field(0x10), field(0x14), field(0x18)};
 }
 
-}  // namespace
+using NsoHeader = std::array<std::byte, kHeaderSize>;
 
-Result<Nso> ReadNso(const Storage& file) {
-    std::array<std::byte, kHeaderSize> header{};
+Result<NsoHeader> ReadHeader(const Storage& file) {
+    NsoHeader header{};
     if (file.Size() < kHeaderSize) {
         return Fail(Errc::kInvalidArgument, "not an NSO: too small");
     }
@@ -53,11 +54,29 @@ Result<Nso> ReadNso(const Storage& file) {
     if (std::memcmp(header.data(), "NSO0", 4) != 0) {
         return Fail(Errc::kInvalidArgument, "not an NSO: bad magic");
     }
-    const std::span<const std::byte> h(header);
+    return header;
+}
+
+}  // namespace
+
+Result<Sha256Digest> ReadNsoBuildId(const Storage& file) {
+    auto header = ReadHeader(file);
+    if (!header) {
+        return std::unexpected(std::move(header).error());
+    }
+    return Load<Sha256Digest>(*header, kBuildIdOffset);
+}
+
+Result<Nso> ReadNso(const Storage& file) {
+    auto header = ReadHeader(file);
+    if (!header) {
+        return std::unexpected(std::move(header).error());
+    }
+    const std::span<const std::byte> h(*header);
     const auto flags = Load<std::uint32_t>(h, 0x0C);
 
     Nso nso;
-    std::memcpy(nso.build_id.data(), header.data() + 0x40, nso.build_id.size());
+    nso.build_id = Load<Sha256Digest>(h, kBuildIdOffset);
     nso.bss_size = Load<std::uint32_t>(h, 0x3C);
     std::uint64_t image_size = 0;
     for (std::size_t i = 0; i < 3; ++i) {
@@ -68,7 +87,7 @@ Result<Nso> ReadNso(const Storage& file) {
         segment.compressed = (flags & (1u << i)) != 0;
         segment.hashed = (flags & (1u << (i + 3))) != 0;
         segment.file_size = segment.compressed ? Load<std::uint32_t>(h, 0x60 + i * 4) : segment.size;
-        std::memcpy(segment.hash.data(), header.data() + 0xA0 + i * 0x20, segment.hash.size());
+        segment.hash = Load<Sha256Digest>(h, 0xA0 + i * 0x20);
 
         const std::uint64_t previous_end =
             i == 0 ? 0 : std::uint64_t{nso.segments[i - 1].memory_offset} + nso.segments[i - 1].size;

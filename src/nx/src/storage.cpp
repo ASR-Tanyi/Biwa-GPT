@@ -13,20 +13,6 @@
 namespace biwa::nx {
 namespace {
 
-class FileStorage final : public Storage {
-   public:
-    explicit FileStorage(InputFile file) : file_(std::move(file)) {}
-
-    [[nodiscard]] std::uint64_t Size() const override { return file_.Size(); }
-
-    [[nodiscard]] Status Read(std::uint64_t offset, std::span<std::byte> out) const override {
-        return file_.ReadAt(offset, out);
-    }
-
-   private:
-    InputFile file_;
-};
-
 class MemoryStorage final : public Storage {
    public:
     explicit MemoryStorage(std::vector<std::byte> data) : data_(std::move(data)) {}
