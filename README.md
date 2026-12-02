@@ -58,6 +58,22 @@ The native `dev` archives include an encrypted synthetic base NSP, its update, a
 .\play\frame-updated\frame.exe
 ```
 
+## Prepare an NSP for port development
+
+`biwa prepare` reads a base NSP and optional update before a port exists. It writes the effective ExeFS modules and RomFS to a workspace. Its `manifest.json` supplies the title ID, module build IDs, and SHA-256 digests for `port.json`.
+
+Use the prepared workspace for repeated builds. The kit includes synthetic archives to try this workflow.
+
+```powershell
+.\biwa.exe prepare --nsp .\examples\first-frame\base.nsp `
+  --update .\examples\first-frame\update.nsp --keys .\examples\first-frame\synthetic.keys `
+  --out .\workspaces\frame-updated
+.\biwa.exe build --port .\ports\synthetic\frame --workspace .\workspaces\frame-updated --out .\play\frame-dev
+.\play\frame-dev\frame.exe
+```
+
+Preparation uses the CLI and local keys. The compiler is only needed for the build. Repeat `prepare` with the same archives to reuse the workspace without reopening the key file. [Prepared workspaces](docs/player-workflow.md#prepared-workspaces)
+
 ## Current milestone
 
 Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN command sequence through the shared Vulkan backend. The frame port pins its NSO revision and binds the NVN bootstrap to a host takeover. Guest code resolves the remaining procedures by name, calls them through guest addresses, and owns object initialization and teardown. [Frame port profile](ports/synthetic/frame/port.json)

@@ -38,6 +38,10 @@ The NSP path accepts one base application and an optional update. It selects the
 
 ## Prepared workspaces
 
+Run `biwa prepare --nsp <base.nsp> [--update <update.nsp>] [--keys <file>] --out <workspace>` to extract the effective ExeFS and RomFS without a port or compiler. Use the title and module identities in the resulting manifest to draft a port profile. Build from that workspace while iterating on the port, or use its extracted modules with `biwa inspect-nso`.
+
+Biwa publishes the workspace after extraction succeeds. Repeating the same command with unchanged archives and workspace data skips extraction and the key file. Use a different workspace output when the effective modules or RomFS change.
+
 The implemented `biwa build --port <port> --workspace <workspace> --out <play-folder>` uses the installed kit and the same launcher on Windows and Linux. The workspace directory holds `manifest.json`, `exefs/main`, any named companions under `exefs/`, and `romfs.bin` when declared. The manifest contains the following fields.
 
 | Field | Value |
@@ -87,6 +91,8 @@ Keep the flat, hook, takeover, and boot launchers as build-tree fixtures for CTe
 ## Implementation and acceptance
 
 The prepared-workspace build lifts and links the frame fixture through the common launcher. The NSP tests use encrypted base and update archives with synthetic keys. They check update ownership, effective ExeFS and RomFS bytes, integrity of ranges inherited from the base, and a no-op rebuild. The `dev` archive smoke tests build the included base and update pair. Linux checks the resulting frame pixels.
+
+The same tests use `prepare` without the SDK, check that the resulting workspace matches the selected port, and verify that failed or changed imports preserve the workspace output.
 
 Retail validation targets a supported title revision. The player builds from its local NSP, opens the resulting executable, and sees a frame submitted by the guest on the monitor.
 

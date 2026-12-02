@@ -3,7 +3,7 @@
 #include "commands.h"
 
 #include <algorithm>
-#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
@@ -43,24 +43,21 @@ namespace biwa::tools {
 namespace {
 
 namespace fs = std::filesystem;
-using namespace std::string_view_literals;
 
-struct BuildPaths {
-    fs::path port;
-    fs::path workspace;
+struct ImportPaths {
     fs::path nsp;
     fs::path update;
     fs::path keys;
     fs::path output;
 };
 
-BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
-    BuildPaths paths;
-    const std::array options{
-        std::pair{"--port"sv, &paths.port}, std::pair{"--workspace"sv, &paths.workspace},
-        std::pair{"--nsp"sv, &paths.nsp}, std::pair{"--update"sv, &paths.update},
-        std::pair{"--keys"sv, &paths.keys}, std::pair{"--out"sv, &paths.output},
-    };
+struct BuildPaths : ImportPaths {
+    fs::path port;
+    fs::path workspace;
+};
+
+void ParsePaths(std::span<char* const> arguments,
+                std::initializer_list<std::pair<std::string_view, fs::path*>> options) {
     for (std::size_t i = 0; i < arguments.size(); i += 2) {
         const std::string_view flag = arguments[i];
         const auto option = std::ranges::find_if(options, [&](const auto& item) { return item.first == flag; });
@@ -70,12 +67,38 @@ BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
         }
         *option->second = arguments[i + 1];
     }
+}
+
+BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
+    BuildPaths paths;
+    ParsePaths(arguments, {{"--port", &paths.port}, {"--workspace", &paths.workspace},
+                           {"--nsp", &paths.nsp}, {"--update", &paths.update},
+                           {"--keys", &paths.keys}, {"--out", &paths.output}});
     if (paths.port.empty() || paths.output.empty() || paths.workspace.empty() == paths.nsp.empty() ||
         (paths.nsp.empty() && (!paths.keys.empty() || !paths.update.empty()))) {
         throw std::runtime_error("usage: biwa build --port <directory> --out <directory> "
                                  "(--workspace <directory> | --nsp <base.nsp> [--update <update.nsp>] [--keys <file>])");
     }
     return paths;
+}
+
+ImportPaths ParsePreparePaths(std::span<char* const> arguments) {
+    ImportPaths paths;
+    ParsePaths(arguments, {{"--nsp", &paths.nsp}, {"--update", &paths.update},
+                           {"--keys", &paths.keys}, {"--out", &paths.output}});
+    if (paths.nsp.empty() || paths.output.empty()) {
+        throw std::runtime_error("usage: biwa prepare --nsp <base.nsp> [--update <update.nsp>] "
+                                 "[--keys <file>] --out <directory>");
+    }
+    return paths;
+}
+
+fs::path ResolveOutput(const fs::path& path) {
+    auto output = fs::weakly_canonical(fs::absolute(path));
+    if (!output.has_filename() && output != output.root_path()) {
+        output = output.parent_path();
+    }
+    return output;
 }
 
 const lift::PortModules& SelectRevision(const lift::PortProfile& profile, Workspace& workspace) {
@@ -216,6 +239,16 @@ bool SameGameData(const Workspace& a, const Workspace& b) {
     return SameExefs(a, b) && a.romfs == b.romfs;
 }
 
+template <typename Prepare>
+void ForEachWorkspaceFile(const Workspace& workspace, Prepare prepare) {
+    for (const auto& module : workspace.modules) {
+        prepare("exefs/" + module.name, module.sha256, std::nullopt, module.name + " NSO");
+    }
+    if (const auto& romfs = workspace.romfs) {
+        prepare("romfs.bin", romfs->sha256, romfs->size, "romfs.bin");
+    }
+}
+
 void ResetStagedGame(const fs::path& product, std::initializer_list<fs::path> inputs) {
     if (fs::exists(product)) {
         for (const auto& input : inputs) {
@@ -267,12 +300,7 @@ Workspace PrepareGameData(const fs::path& source, const Workspace& workspace, co
             staged = ToHex(digest) + " " + FileStamp(target);
         }
     };
-    for (const auto& module : workspace.modules) {
-        prepare("exefs/" + module.name, module.sha256, std::nullopt, module.name + " NSO");
-    }
-    if (const auto& romfs = workspace.romfs) {
-        prepare("romfs.bin", romfs->sha256, romfs->size, "romfs.bin");
-    }
+    ForEachWorkspaceFile(workspace, prepare);
     if (!same_data) {
         Checked(WriteWorkspace(data, workspace));
         return Checked(ReadWorkspace(data));
@@ -298,50 +326,58 @@ Sha256Digest DigestNspFile(const nx::Storage& storage, const fs::path& destinati
     return hash.Finish();
 }
 
-Workspace PrepareNspData(const BuildPaths& paths, const lift::PortProfile& profile, const fs::path& product,
-                         bool installed, Json& receipts) {
-    const auto archive = std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.nsp)));
-    const auto stamp = Checked(archive->Stamp());
-    const auto update = paths.update.empty() ? nullptr :
-                         std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.update)));
-    const auto update_stamp = update ? Checked(update->Stamp()) : std::string{};
-    const auto receipt = [&](const Workspace& workspace) {
+class NspInputs {
+   public:
+    explicit NspInputs(const ImportPaths& paths)
+        : base_(std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.nsp)))),
+          base_stamp_(Checked(base_->Stamp())),
+          update_(paths.update.empty() ? nullptr :
+                  std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.update)))),
+          update_stamp_(update_ ? Checked(update_->Stamp()) : std::string{}) {}
+
+    nx::NspProgram OpenProgram(const fs::path& key_file, std::optional<std::uint64_t> title = std::nullopt) const {
+        const auto keys = key_file.empty() ? nx::KeySet{} : Checked(nx::KeySet::Load(key_file));
+        return Checked(nx::OpenBaseNsp(base_, keys, title, update_));
+    }
+
+    Json Receipt(const Workspace& workspace) const {
         // Keep the existing receipt format for base-only builds.
-        auto value = Json::array({stamp});
-        if (update) {
-            value.push_back(update_stamp);
+        auto value = Json::array({base_stamp_});
+        if (update_) {
+            value.push_back(update_stamp_);
         }
         value.push_back(ToHex(workspace.manifest_sha256));
         return value;
-    };
-    const auto data = product / "data";
-    auto previous = ReadWorkspace(data);
-    if (installed && !previous) {
-        throw std::runtime_error("the output folder needs a valid data manifest to rebuild in place");
-    }
-    if (previous && receipts["nsp"] == receipt(*previous)) {
-        std::cout << "Reusing NSP extraction\n";
-        return *std::move(previous);
     }
 
-    const auto keys = paths.keys.empty() ? nx::KeySet{} : Checked(nx::KeySet::Load(paths.keys));
-    const auto program = Checked(nx::OpenBaseNsp(archive, keys, profile.title_id, update));
-    if (!installed) {
-        // Work directly in the unpublished play folder so the extracted data is moved into place.
-        ResetStagedGame(product, {paths.nsp, paths.update, paths.keys});
+    void CheckUnchanged() const {
+        if (Checked(base_->Stamp()) != base_stamp_ || (update_ && Checked(update_->Stamp()) != update_stamp_)) {
+            throw std::runtime_error("an NSP changed during extraction");
+        }
     }
+
+   private:
+    std::shared_ptr<nx::FileStorage> base_;
+    std::string base_stamp_;
+    std::shared_ptr<nx::FileStorage> update_;
+    std::string update_stamp_;
+};
+
+// Read the effective files in both modes. An empty destination checks existing data without overwriting it.
+Workspace ExtractNspWorkspace(const nx::NspProgram& program, const fs::path& destination, Json& receipts,
+                              const lift::PortProfile* profile = nullptr, const Workspace* previous = nullptr) {
     const auto prepare = [&](const nx::Storage& file, const std::string& relative) {
-        const auto target = installed ? fs::path{} : data / relative;
-        std::cout << (installed ? "Checking NSP " : "Extracting NSP ") << relative << '\n' << std::flush;
+        const auto target = destination.empty() ? fs::path{} : destination / relative;
+        std::cout << (target.empty() ? "Checking NSP " : "Extracting NSP ") << relative << '\n' << std::flush;
         const auto digest = DigestNspFile(file, target);
-        if (!installed) {
+        if (!target.empty()) {
             receipts["data/" + relative] = ToHex(digest) + " " + FileStamp(target);
         }
         return digest;
     };
 
     Workspace workspace{};
-    workspace.title_id = profile.title_id;
+    workspace.title_id = program.title_id;
     for (const auto& entry : program.exefs.entries()) {
         const auto file = Checked(program.exefs.OpenEntry(entry));
         auto build_id = nx::ReadNsoBuildId(*file);
@@ -359,25 +395,51 @@ Workspace PrepareNspData(const BuildPaths& paths, const lift::PortProfile& profi
         throw std::runtime_error("the NSP has no main NSO");
     }
     std::rotate(workspace.modules.begin(), main, main + 1);
-    SelectRevision(profile, workspace);
-    if (installed && !SameExefs(*previous, workspace)) {
-        throw std::runtime_error("the output folder has a different ExeFS revision. Choose a new --out directory.");
+    if (profile) {
+        SelectRevision(*profile, workspace);
+    } else if (previous) {
+        workspace.revision = previous->revision;
+    }
+    if (previous && !SameExefs(*previous, workspace)) {
+        throw std::runtime_error("the output folder has a different title or ExeFS revision. Choose a new --out directory.");
     }
     if (program.romfs) {
         workspace.romfs = WorkspaceRomfs{program.romfs->Size(), prepare(*program.romfs, "romfs.bin")};
     }
-    if (Checked(archive->Stamp()) != stamp || (update && Checked(update->Stamp()) != update_stamp)) {
-        throw std::runtime_error("an NSP changed during extraction");
-    }
-    if (installed && previous->romfs != workspace.romfs) {
+    if (previous && previous->romfs != workspace.romfs) {
         throw std::runtime_error("the output folder has different prepared data. Choose a new --out directory.");
     }
+    return workspace;
+}
+
+Workspace PrepareNspData(const BuildPaths& paths, const lift::PortProfile& profile, const fs::path& product,
+                         bool installed, Json& receipts) {
+    const NspInputs input(paths);
+    const auto data = product / "data";
+    auto previous = ReadWorkspace(data);
+    if (installed && !previous) {
+        throw std::runtime_error("the output folder needs a valid data manifest to rebuild in place");
+    }
+    if (previous && receipts["nsp"] == input.Receipt(*previous)) {
+        input.CheckUnchanged();
+        std::cout << "Reusing NSP extraction\n";
+        return *std::move(previous);
+    }
+
+    const auto program = input.OpenProgram(paths.keys, profile.title_id);
+    if (!installed) {
+        // Work directly in the unpublished play folder so the extracted data is moved into place.
+        ResetStagedGame(product, {paths.nsp, paths.update, paths.keys});
+    }
+    const auto workspace = ExtractNspWorkspace(program, installed ? fs::path{} : data, receipts,
+                                               &profile, installed ? &*previous : nullptr);
+    input.CheckUnchanged();
     if (!installed) {
         Checked(WriteWorkspace(data, workspace));
         previous = ReadWorkspace(data);
     }
     auto result = Checked(std::move(previous));
-    receipts["nsp"] = receipt(result);
+    receipts["nsp"] = input.Receipt(result);
     return result;
 }
 
@@ -569,9 +631,63 @@ void PublishExecutable(const fs::path& native, const fs::path& output, const fs:
 
 }  // namespace
 
+void PrepareWorkspace(std::span<char* const> arguments) {
+    const auto paths = ParsePreparePaths(arguments);
+    const auto output = ResolveOutput(paths.output);
+    const NspInputs input(paths);
+    constexpr auto kReceiptName = ".biwa-import.json";
+    if (fs::exists(fs::symlink_status(output))) {
+        const auto workspace = Checked(ReadWorkspace(output));
+        const auto saved = ReadJson(output / kReceiptName);
+        auto receipts = saved && saved->is_object() ? *saved : Json::object();
+        const auto receipt = input.Receipt(workspace);
+        if (receipts["nsp"] != receipt) {
+            const auto program = input.OpenProgram(paths.keys);
+            ExtractNspWorkspace(program, {}, receipts, nullptr, &workspace);
+        }
+        ForEachWorkspaceFile(workspace, [&](const std::string& relative, const Sha256Digest& digest,
+                                           std::optional<std::uint64_t> size, std::string_view name) {
+            VerifyPreparedFile(output / relative, digest, size, name, receipts["data/" + relative]);
+        });
+        input.CheckUnchanged();
+        receipts["nsp"] = receipt;
+        if (!saved || receipts != *saved) {
+            Checked(WriteJson(output / kReceiptName, receipts));
+        }
+        std::cout << "Reusing NSP extraction in " << output << '\n';
+        return;
+    }
+
+    const auto program = input.OpenProgram(paths.keys);
+    fs::create_directories(output.parent_path());
+    auto staging = output;
+    staging += std::format(".biwa-tmp-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    if (!fs::create_directory(staging)) {
+        throw std::runtime_error("cannot create a temporary workspace at " + staging.string());
+    }
+    try {
+        fs::create_directory(staging / "exefs");
+        auto receipts = Json::object();
+        const auto workspace = ExtractNspWorkspace(program, staging, receipts);
+        input.CheckUnchanged();
+        Checked(WriteWorkspace(staging, workspace));
+        receipts["nsp"] = input.Receipt(Checked(ReadWorkspace(staging)));
+        Checked(WriteJson(staging / kReceiptName, receipts));
+        if (fs::exists(fs::symlink_status(output))) {
+            throw std::runtime_error("output appeared during extraction at " + output.string());
+        }
+        fs::rename(staging, output);
+    } catch (...) {
+        std::error_code cleanup_error;
+        fs::remove_all(staging, cleanup_error);
+        throw;
+    }
+    std::cout << std::format("Prepared title {:016x} in ", program.title_id) << output << '\n';
+}
+
 void BuildGame(std::span<char* const> arguments) {
     const auto paths = ParseBuildPaths(arguments);
-    const auto output = fs::weakly_canonical(fs::absolute(paths.output));
+    const auto output = ResolveOutput(paths.output);
     const auto port = fs::canonical(paths.port);
     const auto name = port.filename().string();
     if (!IsWorkspaceName(name) || !fs::is_regular_file(port / "port.cpp")) {

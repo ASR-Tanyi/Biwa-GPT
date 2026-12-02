@@ -147,7 +147,8 @@ Result<StoragePtr> OpenEffectiveFilesystem(const OpenedNca& base, const OpenedNc
 
 }  // namespace
 
-Result<NspProgram> OpenBaseNsp(StoragePtr storage, const KeySet& keys, std::uint64_t title_id, StoragePtr update) {
+Result<NspProgram> OpenBaseNsp(StoragePtr storage, const KeySet& keys, std::optional<std::uint64_t> expected_title_id,
+                               StoragePtr update) {
     TicketMap tickets;
     auto base = OpenPackage(std::move(storage), keys, tickets);
     if (!base) {
@@ -157,9 +158,10 @@ Result<NspProgram> OpenBaseNsp(StoragePtr storage, const KeySet& keys, std::uint
         return Failf(Errc::kUnsupported, "provide a base application NSP. The supplied package is {}",
                      ContentMetaTypeName(base->cnmt.type));
     }
-    if (base->cnmt.title_id != title_id) {
+    const auto title_id = base->cnmt.title_id;
+    if (expected_title_id && title_id != *expected_title_id) {
         return Failf(Errc::kInvalidArgument, "NSP title {:016x} does not match the port title {:016x}",
-                     base->cnmt.title_id, title_id);
+                     title_id, *expected_title_id);
     }
     const auto program = FindPrimaryProgram(*base, title_id);
     if (!program) {
@@ -211,7 +213,7 @@ Result<NspProgram> OpenBaseNsp(StoragePtr storage, const KeySet& keys, std::uint
     if (!romfs) {
         return std::unexpected(std::move(romfs).error());
     }
-    return NspProgram{std::move(*exefs), std::move(*romfs)};
+    return NspProgram{title_id, std::move(*exefs), std::move(*romfs)};
 }
 
 }  // namespace biwa::nx

@@ -23,5 +23,6 @@ T Checked(Result<T> result) {
 std::string LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
                        const std::filesystem::path& coverage = {});
 void BuildGame(std::span<char* const> arguments);
+void PrepareWorkspace(std::span<char* const> arguments);
 
 }  // namespace biwa::tools

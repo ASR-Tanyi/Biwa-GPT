@@ -223,6 +223,10 @@ int main(int argc, char** argv) {
             biwa::tools::BuildGame(std::span(argv + 2, static_cast<std::size_t>(argc - 2)));
             return 0;
         }
+        if (command == "prepare") {
+            biwa::tools::PrepareWorkspace(std::span(argv + 2, static_cast<std::size_t>(argc - 2)));
+            return 0;
+        }
         if (command == "lift-words" && argc == 4) {
             LiftWords(argv[2], argv[3]);
             return 0;
@@ -263,6 +267,7 @@ int main(int argc, char** argv) {
 
     std::cerr << "Usage: biwa build --port <directory> --out <directory> "
                  "(--workspace <directory> | --nsp <base.nsp> [--update <update.nsp>] [--keys <file>])\n"
+                 "       biwa prepare --nsp <base.nsp> [--update <update.nsp>] [--keys <file>] --out <directory>\n"
                  "       biwa lift-words <input.hex> <output.c>\n"
                  "       biwa inspect-nso <main.nso> [--analyze]\n"
                  "       biwa lift-nso <port.json> <revision> <module.nso> <output.c> [--module <name>] [--coverage <coverage.json>]\n";

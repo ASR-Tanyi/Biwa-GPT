@@ -27,6 +27,21 @@ function(build expected output)
     set(build_log "${log}" PARENT_SCOPE)
 endfunction()
 
+# Preparation runs with the standalone CLI and a working directory that has no SDK.
+file(COPY "${kit}/biwa${SUFFIX}" DESTINATION "${WORK}")
+function(prepare expected output)
+    execute_process(COMMAND "${WORK}/biwa${SUFFIX}" prepare --out "${output}" ${ARGN}
+        WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE err)
+    if(expected STREQUAL "")
+        if(NOT status STREQUAL "0")
+            message(FATAL_ERROR "NSP preparation failed (exit ${status}): ${log} ${err}")
+        endif()
+    elseif(NOT status STREQUAL "1" OR NOT err MATCHES "${expected}")
+        message(FATAL_ERROR "Expected '${expected}' (exit ${status}): ${log} ${err}")
+    endif()
+    set(prepare_log "${log}" PARENT_SCOPE)
+endfunction()
+
 build("header_key is not in the key files" "${rejected}" --nsp "${archive}")
 build("provide a base application NSP" "${rejected}" --nsp "${update}" --keys "${keys}")
 build("provide a patch NSP as the update" "${rejected}" --nsp "${archive}" --update "${archive}" --keys "${keys}")
@@ -111,8 +126,44 @@ if(NOT build_log MATCHES "Reusing NSP extraction" OR NOT build_log MATCHES "ninj
     message(FATAL_ERROR "An unchanged base and update must reuse the effective extraction: ${build_log}")
 endif()
 
+set(prepared "${WORK}/prepared title")
+prepare("does not match its hash" "${prepared}/" --nsp "${NSP_FIXTURES}/damaged.nsp"
+    --update "${update}" --keys "${keys}")
+file(GLOB temporary_workspaces "${prepared}.biwa-tmp-*")
+if(EXISTS "${prepared}" OR temporary_workspaces)
+    message(FATAL_ERROR "A failed preparation left workspace files behind")
+endif()
+prepare("" "${prepared}/" --nsp "${archive}" --update "${update}" --keys "${keys}")
+file(READ "${prepared}/manifest.json" prepared_manifest)
+string(JSON title GET "${profile}" title_id)
+string(JSON prepared_title GET "${prepared_manifest}" title_id)
+string(JSON expected_pin GET "${profile}" revisions 1 modules main sha256)
+string(JSON prepared_pin GET "${prepared_manifest}" modules main sha256)
+if(NOT prepared_title STREQUAL title OR NOT prepared_pin STREQUAL expected_pin OR prepared_manifest MATCHES "\"revision\"")
+    message(FATAL_ERROR "Preparation must record the effective title and pins independently of a port")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${prepared}/exefs/main" "${NSP_FIXTURES}/update-main.expected"
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${prepared}/romfs.bin" "${NSP_FIXTURES}/update-romfs.expected"
+    COMMAND_ERROR_IS_FATAL ANY)
+prepare("" "${prepared}" --nsp "${archive}" --update "${update}" --keys "${WORK}/missing.keys")
+if(NOT prepare_log MATCHES "Reusing NSP extraction" OR prepare_log MATCHES "Extracting NSP|Checking NSP|Verifying")
+    message(FATAL_ERROR "Preparation must reuse unchanged archives and workspace files: ${prepare_log}")
+endif()
+
+build("" "${updated_game}" --workspace "${prepared}")
+if(NOT build_log MATCHES "ninja: no work to do" OR build_log MATCHES "Copying|Extracting NSP")
+    message(FATAL_ERROR "The prepared workspace must match and reuse the existing play data: ${build_log}")
+endif()
+file(APPEND "${prepared}/romfs.bin" "modified")
+prepare("romfs.bin size does not match" "${prepared}" --nsp "${archive}" --update "${update}")
+file(COPY_FILE "${NSP_FIXTURES}/update-romfs.expected" "${prepared}/romfs.bin")
+
 # Change the update at the same path. The new package supplies code and leaves the base RomFS in place.
 file(COPY_FILE "${NSP_FIXTURES}/code-only.nsp" "${update}")
+prepare("different prepared data" "${prepared}" --nsp "${archive}" --update "${update}" --keys "${keys}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${prepared}/romfs.bin" "${NSP_FIXTURES}/update-romfs.expected"
+    COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${kit}/biwa${SUFFIX}" build --port "${port}" --out "${updated_game}"
     --nsp "${archive}" --update "${update}" --keys "${keys}" WORKING_DIRECTORY "${WORK}"
     RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE err)
