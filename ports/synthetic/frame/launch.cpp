@@ -5,6 +5,7 @@
 #include <iostream>
 #include <string_view>
 
+#include "biwa/game/launch.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/boot.h"
 
@@ -13,7 +14,6 @@ extern "C" const BiwaNsoProgram biwa_nso_program;
 namespace {
 
 using biwa::graphics::FrameMode;
-using biwa::graphics::FramePipeline;
 using biwa::graphics::NvnFrame;
 
 #ifdef _WIN32
@@ -24,10 +24,6 @@ constexpr auto kDefaultMode = FrameMode::kOffscreen;
 
 }  // namespace
 
-extern "C" BiwaNsoResult biwa_port_nvn_bootstrap(BiwaCpu* cpu, BiwaNsoContext* context) {
-    return NvnFrame::Bootstrap(cpu, context);
-}
-
 int main(int argc, char** argv) {
     if ((argc != 2 && argc != 3) || (argc == 3 && std::string_view(argv[2]) != "--offscreen")) {
         std::cerr << "Usage: biwa-demo-frame <frame-main.nso> [--offscreen]\n";
@@ -36,7 +32,7 @@ int main(int argc, char** argv) {
     try {
         const auto mode = argc == 3 ? FrameMode::kOffscreen : kDefaultMode;
         biwa::runtime::BootOptions options;
-        NvnFrame port(mode, FramePipeline::kPositionColor);
+        NvnFrame port(mode, biwa::game::kPortPipeline);
         options.port_data = &port;
         options.thunk_base = UINT64_C(0x7fff100000);
         options.thunks = NvnFrame::Thunks();

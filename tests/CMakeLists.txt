@@ -75,3 +75,21 @@ add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
     "-DNSO=${biwa_frame_fixture}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/frame_readback.cmake")
 set_tests_properties(frame_readback PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
+
+if(NOT CMAKE_CROSSCOMPILING)
+    find_program(biwa_ninja ninja)
+    if(biwa_ninja)
+        add_test(NAME workspace_build COMMAND "${CMAKE_COMMAND}"
+            "-DBUILD=${PROJECT_BINARY_DIR}"
+            "-DCONFIG=$<CONFIG>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/workspace build"
+            "-DCC=${CMAKE_C_COMPILER}"
+            "-DCXX=${CMAKE_CXX_COMPILER}"
+            "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}"
+            "-DSUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+            "-DBOOT=${biwa_boot_fixture}"
+            "-DPEER=${biwa_peer_fixture}"
+            "-DBOOT_PROFILE=${biwa_boot_profile}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/workspace_build.cmake")
+    endif()
+endif()

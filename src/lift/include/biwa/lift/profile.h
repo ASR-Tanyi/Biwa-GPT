@@ -29,7 +29,15 @@ struct PortRevision {
     std::string module = "main";
 };
 
+using PortModules = std::map<std::string, PortRevision, std::less<>>;
+
+struct PortProfile {
+    std::uint64_t title_id;
+    std::map<std::string, PortModules, std::less<>> revisions;
+};
+
 bool IsPortModuleName(std::string_view name);
+PortProfile ReadPortProfile(const std::filesystem::path& path);
 PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version,
                               std::string_view module = "main");
 

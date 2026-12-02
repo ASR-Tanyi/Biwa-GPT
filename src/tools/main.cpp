@@ -25,10 +25,12 @@
 #include "biwa/lift/emitter.h"
 #include "biwa/lift/integer.h"
 #include "biwa/nx/nso.h"
+#include "commands.h"
 
 namespace {
 
 constexpr std::size_t kMaxWords = 4096;
+using biwa::tools::Checked;
 
 std::vector<std::uint32_t> ReadWords(const std::filesystem::path& path) {
     std::ifstream input(path);
@@ -111,14 +113,6 @@ void WriteSource(const std::filesystem::path& path, const std::string& source) {
     }
 }
 
-template <typename T>
-T Checked(biwa::Result<T> result) {
-    if (!result) {
-        throw std::runtime_error(result.error().message());
-    }
-    return std::move(*result);
-}
-
 void CheckDestination(const std::filesystem::path& input, const std::filesystem::path& output) {
     if (std::filesystem::exists(output) && std::filesystem::equivalent(input, output)) {
         throw std::runtime_error("input and output refer to the same file");
@@ -185,11 +179,11 @@ void InspectNso(const std::filesystem::path& input, bool analyze) {
     }
 }
 
-void LiftNso(const std::filesystem::path& profile, std::string_view version, const std::filesystem::path& input,
-             const std::filesystem::path& output, const std::filesystem::path& coverage, std::string_view module_name) {
-    CheckDestination(profile, output);
+}  // namespace
+
+void biwa::tools::LiftModule(const lift::PortRevision& port, const std::filesystem::path& input,
+                            const std::filesystem::path& output, const std::filesystem::path& coverage) {
     CheckDestination(input, output);
-    const auto port = biwa::lift::ReadPortRevision(profile, version, module_name);
 
     auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256, port.module));
     const auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
@@ -224,11 +218,13 @@ void LiftNso(const std::filesystem::path& profile, std::string_view version, con
                              analysis.rejected.size());
 }
 
-}  // namespace
-
 int main(int argc, char** argv) {
     const std::string_view command = argc > 1 ? argv[1] : "";
     try {
+        if (command == "build") {
+            biwa::tools::BuildGame(std::span(argv + 2, static_cast<std::size_t>(argc - 2)));
+            return 0;
+        }
         if (command == "lift-words" && argc == 4) {
             LiftWords(argv[2], argv[3]);
             return 0;
@@ -253,7 +249,9 @@ int main(int argc, char** argv) {
                     throw std::runtime_error(std::format("unknown or repeated option '{}'", flag));
                 }
             }
-            LiftNso(argv[2], argv[3], argv[4], argv[5], coverage, module.value_or("main"));
+            CheckDestination(argv[2], argv[5]);
+            const auto port = biwa::lift::ReadPortRevision(argv[2], argv[3], module.value_or("main"));
+            biwa::tools::LiftModule(port, argv[4], argv[5], coverage);
             return 0;
         }
     } catch (const std::exception& error) {
@@ -261,7 +259,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cerr << "Usage: biwa lift-words <input.hex> <output.c>\n"
+    std::cerr << "Usage: biwa build --port <directory> --workspace <directory> --out <directory>\n"
+                 "       biwa lift-words <input.hex> <output.c>\n"
                  "       biwa inspect-nso <main.nso> [--analyze]\n"
                  "       biwa lift-nso <port.json> <revision> <module.nso> <output.c> [--module <name>] [--coverage <coverage.json>]\n";
     return 2;

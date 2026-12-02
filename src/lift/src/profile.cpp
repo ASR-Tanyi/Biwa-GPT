@@ -80,9 +80,7 @@ const Json& ReadArray(const Json& value, std::string_view field) {
     return value;
 }
 
-using Modules = std::map<std::string, PortRevision, std::less<>>;
-
-PortRevision& BindingModule(Modules& modules, const Json& binding) {
+PortRevision& BindingModule(PortModules& modules, const Json& binding) {
     const auto name = ReadString(binding, "module");
     const auto found = modules.find(name);
     if (found == modules.end()) {
@@ -91,7 +89,7 @@ PortRevision& BindingModule(Modules& modules, const Json& binding) {
     return found->second;
 }
 
-void ReadBindings(const Json& revision, std::string_view field, Modules& modules,
+void ReadBindings(const Json& revision, std::string_view field, PortModules& modules,
                   std::map<std::uint64_t, PortBinding> PortRevision::* destination) {
     if (const auto list = revision.find(field); list != revision.end()) {
         for (const auto& binding : ReadArray(*list, field)) {
@@ -117,13 +115,13 @@ void ReadBindings(const Json& revision, std::string_view field, Modules& modules
     }
 }
 
-Modules ParseRevision(const Json& revision) {
+PortModules ParseRevision(const Json& revision) {
     const auto& modules = Required(revision, "modules");
     if (!modules.is_object() || !modules.contains("main")) {
         Invalid("modules must be an object with a 'main' module");
     }
 
-    Modules parsed;
+    PortModules parsed;
     for (const auto& [name, metadata] : modules.items()) {
         if (!IsPortModuleName(name)) {
             Invalid(std::format("invalid module name '{}'", name));
@@ -162,7 +160,7 @@ bool IsPortModuleName(std::string_view name) {
     return !name.empty() && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string_view::npos;
 }
 
-PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version, std::string_view module) {
+PortProfile ReadPortProfile(const std::filesystem::path& path) {
     const auto profile = ReadJson(path);
     if (!profile) {
         Invalid(profile.error().message());
@@ -172,29 +170,33 @@ PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_vie
     if (!schema.is_number_integer() || schema != 1) {
         Invalid("schema_version must be 1");
     }
-    static_cast<void>(ReadHex<8>(*profile, "title_id"));
+    PortProfile parsed{};
+    for (const auto byte : ReadHex<8>(*profile, "title_id")) {
+        parsed.title_id = (parsed.title_id << 8) | byte;
+    }
 
-    std::optional<PortRevision> selected;
-    std::set<std::string_view> versions;
     for (const auto& revision : ReadArray(Required(*profile, "revisions"), "revisions")) {
         CheckFields(revision, {"version", "modules", "entries", "hooks", "takeovers"}, "revision");
         const auto name = ReadString(revision, "version");
-        if (!versions.insert(name).second) {
+        if (parsed.revisions.contains(name)) {
             Invalid(std::format("duplicate revision '{}'", name));
         }
-        auto parsed = ParseRevision(revision);
-        if (name == version) {
-            const auto found = parsed.find(module);
-            if (found == parsed.end()) {
-                Invalid(std::format("unknown module '{}' in revision '{}'", module, version));
-            }
-            selected = std::move(found->second);
-        }
+        parsed.revisions.emplace(name, ParseRevision(revision));
     }
-    if (!selected) {
+    return parsed;
+}
+
+PortRevision ReadPortRevision(const std::filesystem::path& path, std::string_view version, std::string_view module) {
+    auto profile = ReadPortProfile(path);
+    const auto revision = profile.revisions.find(version);
+    if (revision == profile.revisions.end()) {
         Invalid(std::format("unknown revision '{}'", version));
     }
-    return std::move(*selected);
+    const auto selected = revision->second.find(module);
+    if (selected == revision->second.end()) {
+        Invalid(std::format("unknown module '{}' in revision '{}'", module, version));
+    }
+    return std::move(selected->second);
 }
 
 }  // namespace biwa::lift

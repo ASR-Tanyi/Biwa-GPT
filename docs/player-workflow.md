@@ -34,7 +34,21 @@ Generated C, object files, and build logs live in a local build directory. The l
 | Lift and link | Feed each configured module and its revision into the existing lifter. Compile the generated C and the port's hooks. Link them with the Biwa runtime and Windows backends into the single game executable. |
 | Finish the play folder | Stage new outputs until preparation and linking succeed so a failed rebuild leaves the previous playable output intact. Reuse generated code on a repeated build when the input identities, port sources, Biwa and compiler versions, and build options match. |
 
-The first import path accepts one base NSP. For a port that requires an update, the planned `--update` input supplies the local update NSP. Preparation resolves the effective ExeFS and RomFS before checking the port's pinned revision. Port developers can pass prepared ExeFS and RomFS through `--workspace` on the same build command.
+The first NSP import milestone accepts one base NSP. For a port that requires an update, the planned `--update` input supplies the local update NSP. Preparation resolves the effective ExeFS and RomFS before checking the port's pinned revision.
+
+## Prepared workspaces
+
+The implemented `biwa build --port <port> --workspace <workspace> --out <new-folder>` uses the installed kit and the same launcher on Windows and Linux. The workspace directory holds `manifest.json`, `exefs/main`, any named companions under `exefs/`, and `romfs.bin` when declared. The manifest contains the following fields.
+
+| Field | Value |
+| --- | --- |
+| `schema_version` | `1` |
+| `title_id` | A string of 16 hexadecimal digits. |
+| `modules` | An object keyed by module name. Each module supplies 64-digit hexadecimal `build_id` and `sha256` strings. `main` loads first, then companions in manifest order. |
+| `revision` | Optional input revision name to resolve ambiguity. The play folder records the selected revision. |
+| `romfs` | Optional object with a byte `size` and hexadecimal `sha256` for `romfs.bin`. Biwa hashes the image while copying it. The launcher verifies the installed size at startup. |
+
+The port directory has a lowercase executable name and contains `port.json` and `port.cpp`. The profile supplies supported module identities and hook bindings. `port.cpp` defines the hooks and frame pipeline. The kit uses its own headers and static libraries to build the game with CMake and Ninja. It stages the build beside the output and publishes a fresh play folder on success. Choosing an existing output path returns an error.
 
 ## How the game reaches the monitor
 
@@ -50,16 +64,16 @@ The launcher reports startup failures with the port revision and the missing fil
 | --- | --- |
 | Biwa build kit | `biwa.exe` for setup and the lower-level tooling commands. |
 | Local game build | One `<port>.exe` alongside that title's data. |
-| Windows and Linux `dev` archives | The Biwa CLI and one documented synthetic frame example under `examples/first-frame/` for testing the commit. |
+| Windows and Linux `dev` archives | The Biwa CLI and one synthetic frame example under `examples/first-frame/`, including its prepared workspace. |
 
 Keep the flat, hook, takeover, and boot launchers as build-tree fixtures for CTest. A port release can distribute its profile, hooks, and build files. Players generate the game executable and data from their local dump.
 
 ## Implementation and acceptance
 
-Today Biwa's CLI starts with prepared NSOs. The linked boot fixture validates module loading, initializer order, and RomFS reads. The separate frame fixture supports a Win32 window and verifies Vulkan readback on Linux. The one-command build from NSP is the next integration target.
+The prepared-workspace build now lifts and links the frame fixture through the common launcher. Tests launch the generated game from a different working directory, compare its Vulkan readback when a driver is available, and boot the linked fixture with its RomFS. The `dev` archive smoke tests build the example after extraction.
 
-1. Add the prepared workspace and build driver first. Use the existing frame fixture to prove that the driver emits one runnable game folder with the common launcher. Launch from a different working directory and check the Linux offscreen pixels through the same output. Exercise the packaged launcher on Windows and verify visible presentation on a Vulkan-capable Windows machine.
-2. Bring the original extractor behind the workspace boundary and feed a generated NSP fixture through the same build. Check wrong-title and unsupported-revision errors before lifting. Repeat the build to verify reuse and check that a failed rebuild preserves the last good output.
-3. Use a supported title revision to validate the full Windows path. The player builds from its local NSP and opens the resulting executable. A frame submitted by that guest appears on the monitor. Package the single frame example for `dev` after it exercises the common path.
+1. Bring the original extractor behind the workspace boundary and feed a generated NSP fixture through the same build. Verify the title and revision before lifting.
+2. Add rebuild reuse and verify that a failed rebuild preserves the last good play folder.
+3. Use a supported title revision to validate the full Windows path. The player builds from its local NSP, opens the resulting executable, and sees a frame submitted by the guest on the monitor.
 
 [Current runtime and port design](architecture.md) · [Original Biwa extraction design](https://github.com/ASR-Tanyi/Biwa/blob/dbc15bb86e83720f61a0eb0dc0ef5ef8f85cc90e/docs/design/03-extract.md)

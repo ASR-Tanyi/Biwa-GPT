@@ -28,8 +28,8 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_subdirectory(src/a64)
 
 add_library(biwa_core STATIC
-    src/core/src/coverage.cpp src/core/src/error.cpp src/core/src/file.cpp src/core/src/hex.cpp
-    src/core/src/json.cpp src/core/src/sha256.cpp)
+    src/core/src/coverage.cpp src/core/src/error.cpp src/core/src/executable.cpp src/core/src/file.cpp
+    src/core/src/hex.cpp src/core/src/json.cpp src/core/src/sha256.cpp src/core/src/workspace.cpp)
 target_include_directories(biwa_core PUBLIC src/core/include)
 target_link_libraries(biwa_core PUBLIC nlohmann_json::nlohmann_json PRIVATE MbedTLS::mbedcrypto)
 
@@ -60,7 +60,11 @@ if(WIN32)
     target_link_libraries(biwa_graphics PRIVATE user32)
 endif()
 
-add_executable(biwa src/tools/main.cpp)
+add_library(biwa_game STATIC src/game/src/main.cpp)
+target_include_directories(biwa_game PUBLIC src/game/include)
+target_link_libraries(biwa_game PRIVATE biwa_boot biwa_graphics biwa_nx)
+
+add_executable(biwa src/tools/main.cpp src/tools/build.cpp)
 target_link_libraries(biwa PRIVATE biwa_lift)
 
 set(BIWA_HOST_LIFTER "" CACHE FILEPATH "Path to a native biwa executable for cross builds")
@@ -165,21 +169,38 @@ add_custom_command(OUTPUT "${biwa_frame_source}"
     COMMAND "${biwa_lifter}" lift-nso "${biwa_frame_profile}" frame-5 "${biwa_frame_fixture}" "${biwa_frame_source}"
     DEPENDS "${biwa_frame_profile}" "${biwa_frame_fixture}" ${biwa_lifter_dependency}
     VERBATIM)
-add_executable(biwa-demo-frame "${biwa_frame_source}" "${biwa_frame_port_dir}/launch.cpp")
+add_executable(biwa-demo-frame "${biwa_frame_source}" "${biwa_frame_port_dir}/launch.cpp" "${biwa_frame_port_dir}/port.cpp")
+target_include_directories(biwa-demo-frame PRIVATE src/game/include)
 target_link_libraries(biwa-demo-frame PRIVATE biwa_boot biwa_graphics)
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${biwa_frame_profile}")
+file(READ "${biwa_frame_profile}" frame_profile)
+string(JSON frame_title GET "${frame_profile}" title_id)
+string(JSON frame_modules GET "${frame_profile}" revisions 0 modules)
+set(biwa_frame_manifest "${CMAKE_CURRENT_BINARY_DIR}/frame-workspace.json")
+file(GENERATE OUTPUT "${biwa_frame_manifest}" CONTENT
+    "{\n  \"schema_version\": 1,\n  \"title_id\": \"${frame_title}\",\n  \"modules\": ${frame_modules}\n}\n")
 
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
 
-install(TARGETS biwa biwa-demo-plain biwa-demo-hook biwa-demo-takeover
-    biwa-demo-nso biwa-demo-boot biwa-demo-boot-covered biwa-demo-frame
-    RUNTIME DESTINATION .)
-install(FILES "${biwa_nso_fixture}" "${biwa_boot_fixture}" "${biwa_peer_fixture}" "${biwa_frame_fixture}"
-    LICENSE README.md DESTINATION .)
+install(TARGETS biwa RUNTIME DESTINATION .)
+install(TARGETS biwa-demo-frame RUNTIME DESTINATION examples/first-frame)
+install(FILES LICENSE README.md DESTINATION .)
 install(FILES docs/architecture.md docs/player-workflow.md DESTINATION docs)
 install(DIRECTORY ports/synthetic DESTINATION ports FILES_MATCHING PATTERN "*.json" PATTERN "*.hex")
+install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
+install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)
+install(FILES "${biwa_frame_fixture}" DESTINATION examples/first-frame/exefs RENAME main)
+
+install(TARGETS biwa_game biwa_boot biwa_graphics biwa_module biwa_nx biwa_lz4 biwa_runtime
+    biwa_a64 biwa_core mbedcrypto everest p256m ARCHIVE DESTINATION sdk/lib)
+install(DIRECTORY src/a64/include/ src/core/include/ src/game/include/ src/graphics/include/ src/nx/include/
+    src/runtime/include/ "${CMAKE_CURRENT_BINARY_DIR}/src/a64/generated/" "${nlohmann_json_SOURCE_DIR}/include/"
+    DESTINATION sdk/include)
+install(FILES cmake/game/CMakeLists.txt DESTINATION sdk)
 install(FILES third_party/dynarmic/LICENSE.txt DESTINATION licenses RENAME Dynarmic.txt)
 install(FILES "${lz4_SOURCE_DIR}/lib/LICENSE" DESTINATION licenses RENAME LZ4.txt)
 install(FILES "${mbedtls_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME Mbed-TLS.txt)

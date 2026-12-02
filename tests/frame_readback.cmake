@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-execute_process(COMMAND ${EMULATOR} "${FRAME}" "${NSO}" --offscreen
+set(arguments --offscreen)
+if(DEFINED NSO)
+    list(PREPEND arguments "${NSO}")
+endif()
+execute_process(COMMAND ${EMULATOR} "${FRAME}" ${arguments}
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(status STREQUAL "77")
+if(status STREQUAL "77" AND NOT REQUIRE_FRAME)
     message("Biwa Vulkan test skipped: ${err}")
     return()
 endif()

@@ -94,12 +94,19 @@ jobs:
       - name: Package and smoke-test the archive
         env:
           EXE_SUFFIX: ${{ matrix.suffix }}
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          REQUIRE_FRAME: ${{ runner.os == 'Linux' }}
         run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export CXXFLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14
+          fi
           cpack --config build/CPackConfig.cmake -B dist -D "CPACK_PACKAGE_FILE_NAME=$PACKAGE_NAME"
           mkdir packaged
           cd packaged
           cmake -E tar xf "../dist/$PACKAGE_NAME.tar.zst"
-          "./biwa-demo-boot-covered$EXE_SUFFIX" boot-main.nso --peer boot-peer.nso
+          "./biwa$EXE_SUFFIX" build --port ports/synthetic/frame --workspace examples/first-frame --out "built frame"
+          cmake "-DFRAME=$PWD/built frame/frame$EXE_SUFFIX" "-DREQUIRE_FRAME=$REQUIRE_FRAME" -P ../tests/frame_readback.cmake
 
       - name: Upload commit archive
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

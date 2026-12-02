@@ -10,17 +10,32 @@ The planned Windows release builds one game executable from a local NSP and a ma
 
 The [dev prerelease](https://github.com/ASR-Tanyi/Biwa-GPT/releases/tag/dev) contains Windows x64 and Linux x64 `.tar.zst` archives for the latest published build from `main`. The archive names identify the source commit. Each branch push also keeps its packages in the corresponding [Actions run](https://github.com/ASR-Tanyi/Biwa-GPT/actions/workflows/dev.yml).
 
-Extract the archive for your platform and run the linked boot demo from the extracted directory. The archive includes the CLI, demo executables, and synthetic NSO fixtures.
+Extract the archive for your platform. It contains the Biwa CLI, native build kit, and one first-frame example. From the extracted directory, run the example on Windows with a Vulkan 1.3 driver.
 
 ```powershell
-.\biwa-demo-boot-covered.exe boot-main.nso --peer boot-peer.nso
+.\examples\first-frame\biwa-demo-frame.exe .\examples\first-frame\exefs\main
 ```
+
+On Linux, the example renders offscreen and prints the sampled pixel colors.
 
 ```sh
-./biwa-demo-boot-covered boot-main.nso --peer boot-peer.nso
+./examples/first-frame/biwa-demo-frame examples/first-frame/exefs/main --offscreen
 ```
 
-Both commands should print `ExitProcess x0=42 interpreted=0`.
+## Build a game folder
+
+Use the installed kit with CMake 3.28 or newer, Ninja, and native x64 Clang on `PATH`. Use llvm-mingw with its C++23 standard library for the Windows kit. From a source build, `cmake --install build/linux --prefix build/kit` creates a local Linux kit with the same layout.
+
+Build the packaged workspace and launch the resulting Windows executable.
+
+```powershell
+.\biwa.exe build --port .\ports\synthetic\frame --workspace .\examples\first-frame --out .\play\frame
+.\play\frame\frame.exe
+```
+
+On Linux, use `./biwa` and `./play/frame/frame --offscreen`. The launcher's `data` directory travels with the executable. Biwa publishes the play folder after a successful build. Choose a new output directory for each build of this version.
+
+The prepared workspace supplies a manifest and pinned ExeFS modules. The port supplies the profile and native hooks. Direct import of a dumped NSP is the next input path. [Workspace format and player workflow](docs/player-workflow.md)
 
 ## Current milestone
 

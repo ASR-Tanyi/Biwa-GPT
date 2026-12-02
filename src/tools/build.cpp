@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "commands.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <format>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "biwa/core/executable.h"
+#include "biwa/core/file.h"
+#include "biwa/core/workspace.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
+#endif
+
+namespace biwa::tools {
+namespace {
+
+namespace fs = std::filesystem;
+
+struct BuildPaths {
+    fs::path port;
+    fs::path workspace;
+    fs::path output;
+};
+
+BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
+    BuildPaths paths;
+    for (std::size_t i = 0; i < arguments.size(); i += 2) {
+        const std::string_view flag = arguments[i];
+        auto* path = flag == "--port" ? &paths.port : flag == "--workspace" ? &paths.workspace :
+                     flag == "--out" ? &paths.output : nullptr;
+        if (!path || !path->empty() || i + 1 >= arguments.size() || arguments[i + 1][0] == '\0') {
+            throw std::runtime_error(std::format("unknown, repeated, or missing value for '{}'", flag));
+        }
+        *path = arguments[i + 1];
+    }
+    if (paths.port.empty() || paths.workspace.empty() || paths.output.empty()) {
+        throw std::runtime_error("usage: biwa build --port <directory> --workspace <directory> --out <directory>");
+    }
+    return paths;
+}
+
+const lift::PortModules& SelectRevision(const lift::PortProfile& profile, Workspace& workspace) {
+    if (profile.title_id != workspace.title_id) {
+        throw std::runtime_error(std::format("workspace title {:016x} does not match the port title {:016x}",
+                                             workspace.title_id, profile.title_id));
+    }
+    const std::string* version = nullptr;
+    const lift::PortModules* selected = nullptr;
+    std::string supported;
+    for (const auto& [name, modules] : profile.revisions) {
+        if (!supported.empty()) {
+            supported += ", ";
+        }
+        supported += name;
+        if ((!workspace.revision.empty() && workspace.revision != name) || modules.size() != workspace.modules.size()) {
+            continue;
+        }
+        const bool matches = std::ranges::all_of(workspace.modules, [&](const auto& module) {
+            const auto pin = modules.find(module.name);
+            return pin != modules.end() && pin->second.build_id == module.build_id && pin->second.sha256 == module.sha256;
+        });
+        if (matches) {
+            if (selected) {
+                throw std::runtime_error(std::format("workspace matches both '{}' and '{}'. Specify its revision.",
+                                                     *version, name));
+            }
+            version = &name;
+            selected = &modules;
+        }
+    }
+    if (!selected) {
+        throw std::runtime_error(std::format("workspace modules do not match a supported revision (supported: {})", supported));
+    }
+    workspace.revision = *version;
+    return *selected;
+}
+
+class StagingFolder {
+   public:
+    explicit StagingFolder(const fs::path& output) : path_(output) {
+        path_ += ".biwa-build";
+        fs::create_directories(output.parent_path());
+        if (!fs::create_directory(path_)) {
+            throw std::runtime_error("another build is using the staging directory " + path_.string());
+        }
+    }
+    StagingFolder(const StagingFolder&) = delete;
+    StagingFolder& operator=(const StagingFolder&) = delete;
+    ~StagingFolder() {
+        std::error_code error;
+        fs::remove_all(path_, error);
+    }
+    const fs::path& path() const { return path_; }
+
+   private:
+    fs::path path_;
+};
+
+void CopyRomfs(const fs::path& source, const fs::path& destination, const WorkspaceRomfs& romfs) {
+    const auto input = Checked(InputFile::Open(source));
+    if (input.Size() != romfs.size) {
+        throw std::runtime_error("romfs.bin size does not match the workspace manifest");
+    }
+    auto output = Checked(OutputFile::Create(destination));
+    Sha256 hash;
+    std::vector<std::byte> buffer(1024 * 1024);
+    for (std::uint64_t offset = 0; offset < romfs.size;) {
+        const auto size = std::min<std::uint64_t>(buffer.size(), romfs.size - offset);
+        const auto chunk = std::span(buffer).first(static_cast<std::size_t>(size));
+        Checked(input.ReadAt(offset, chunk));
+        hash.Update(chunk);
+        Checked(output.WriteAt(offset, chunk));
+        offset += size;
+    }
+    Checked(output.Close());
+    if (hash.Finish() != romfs.sha256) {
+        throw std::runtime_error("romfs.bin SHA-256 does not match the workspace manifest");
+    }
+}
+
+void GenerateLauncherInputs(const Workspace& workspace, const fs::path& output) {
+    std::string source = "/* Generated by Biwa. */\n#include \"biwa/game/launch.h\"\n\n";
+    std::string programs;
+    for (const auto& module : workspace.modules) {
+        const auto symbol = module.name == "main" ? "biwa_nso_program" : "biwa_nso_program_" + module.name;
+        source += std::format("extern \"C\" const BiwaNsoProgram {};\n", symbol);
+        programs += std::format("    &{},\n", symbol);
+    }
+    source += "\nnamespace biwa::game {\n\nconst Sha256Digest kGameManifest{\n    ";
+    for (const auto byte : workspace.manifest_sha256) {
+        source += std::format("0x{:02x}, ", byte);
+    }
+    source += "\n};\n\n";
+    source += "static const BiwaNsoProgram* const programs[]{\n" + programs + "};\n";
+    source += "const std::span<const BiwaNsoProgram* const> kGamePrograms = programs;\n\n}  // namespace biwa::game\n";
+    Checked(WriteFileAtomic(output, std::as_bytes(std::span(source))));
+}
+
+#ifdef _WIN32
+
+std::wstring QuoteArgument(std::wstring_view argument) {
+    std::wstring quoted(1, L'"');
+    std::size_t backslashes = 0;
+    for (const auto ch : argument) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        quoted.append(ch == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
+        quoted.push_back(ch);
+        backslashes = 0;
+    }
+    quoted.append(2 * backslashes, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
+void RunCmake(const std::vector<fs::path>& arguments) {
+    std::wstring command = L"cmake.exe";
+    for (const auto& argument : arguments) {
+        command += L' ';
+        command += QuoteArgument(argument.native());
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    // CTest and other parents can redirect the standard handles.
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
+        throw std::runtime_error(std::format("cannot start CMake from PATH (Windows error {})", GetLastError()));
+    }
+    CloseHandle(process.hThread);
+    DWORD exit_code = 0;
+    const bool finished = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                          GetExitCodeProcess(process.hProcess, &exit_code);
+    CloseHandle(process.hProcess);
+    if (!finished || exit_code != 0) {
+        throw std::runtime_error(std::format("CMake failed (exit code {})", exit_code));
+    }
+}
+
+constexpr std::string_view kExeSuffix = ".exe";
+#else
+
+void RunCmake(const std::vector<fs::path>& arguments) {
+    std::vector<std::string> strings{"cmake"};
+    for (const auto& argument : arguments) {
+        strings.push_back(argument.native());
+    }
+    std::vector<char*> argv;
+    for (auto& string : strings) {
+        argv.push_back(string.data());
+    }
+    argv.push_back(nullptr);
+    pid_t pid;
+    if (const auto error = posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ); error != 0) {
+        throw std::system_error(error, std::generic_category(), "cannot start CMake from PATH");
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            throw std::system_error(errno, std::generic_category(), "waiting for CMake");
+        }
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        throw std::runtime_error(WIFEXITED(status) ? std::format("CMake failed (exit code {})", WEXITSTATUS(status)) :
+                                                   "CMake terminated before the build completed");
+    }
+}
+
+constexpr std::string_view kExeSuffix;
+#endif
+
+void RequireNewOutput(const fs::path& output) {
+    if (fs::exists(fs::symlink_status(output))) {
+        throw std::runtime_error("output already exists at " + output.string() + ". Choose a new --out directory.");
+    }
+}
+
+}  // namespace
+
+void BuildGame(std::span<char* const> arguments) {
+    const auto paths = ParseBuildPaths(arguments);
+    const auto output = fs::weakly_canonical(fs::absolute(paths.output));
+    RequireNewOutput(output);
+    const auto port = fs::canonical(paths.port);
+    const auto name = port.filename().string();
+    if (!IsWorkspaceName(name) || !fs::is_regular_file(port / "port.cpp")) {
+        throw std::runtime_error("the port needs a lowercase directory name and a port.cpp file");
+    }
+    const auto sdk = Checked(ExecutablePath()).parent_path() / "sdk";
+    if (!fs::is_regular_file(sdk / "CMakeLists.txt")) {
+        throw std::runtime_error("the build kit's sdk directory must be next to the installed Biwa executable");
+    }
+
+    auto workspace = Checked(ReadWorkspace(paths.workspace));
+    const auto profile = lift::ReadPortProfile(port / "port.json");
+    const auto& modules = SelectRevision(profile, workspace);
+    std::cout << std::format("Building {} revision {}\n", name, workspace.revision) << std::flush;
+
+    const StagingFolder staging(output);
+    const auto generated = staging.path() / "generated";
+    const auto product = staging.path() / "game";
+    const auto data = product / "data";
+    fs::create_directory(generated);
+    fs::create_directories(data / "exefs");
+    for (const auto& module : workspace.modules) {
+        const auto exefs = data / "exefs" / module.name;
+        fs::copy_file(paths.workspace / "exefs" / module.name, exefs);
+        LiftModule(modules.at(module.name), exefs, generated / (module.name + ".c"));
+    }
+    if (workspace.romfs) {
+        CopyRomfs(paths.workspace / "romfs.bin", data / "romfs.bin", *workspace.romfs);
+    }
+    Checked(WriteWorkspace(data, workspace));
+    GenerateLauncherInputs(Checked(ReadWorkspace(data)), generated / "game.cpp");
+
+    const auto build = staging.path() / "build";
+    auto generated_arg = fs::path("-DBIWA_GENERATED:PATH=");
+    auto port_arg = fs::path("-DBIWA_PORT:PATH=");
+    generated_arg += generated;
+    port_arg += port;
+    std::cout << std::flush;
+    RunCmake({"-S", sdk, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", generated_arg, port_arg});
+    RunCmake({"--build", build});
+    const auto exe_name = name + std::string(kExeSuffix);
+    fs::rename(build / ("biwa-game" + std::string(kExeSuffix)), product / exe_name);
+    RequireNewOutput(output);
+    fs::rename(product, output);
+    std::cout << "Built " << (output / exe_name) << '\n';
+}
+
+}  // namespace biwa::tools
