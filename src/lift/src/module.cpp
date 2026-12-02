@@ -607,6 +607,7 @@ Result<Module> LoadModule(nx::Nso nso) {
     module.data = SegmentRange(nso, nx::NsoSegmentKind::kData);
     module.bss = {mod0.bss_start, mod0.bss_end};
     module.zero_fill = {module.data.end, module.data.end + nso.bss_size};
+    module.mod0 = {mod0.offset, std::uint64_t{mod0.offset} + nx::Mod0::kSize};
     if (module.zero_fill.end > nx::kMaxNsoImageSize || module.bss.end > module.zero_fill.end ||
         module.bss.begin > module.bss.end ||
         (module.bss.Size() != 0 && module.bss.begin < module.zero_fill.begin)) {

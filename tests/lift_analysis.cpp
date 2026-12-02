@@ -108,12 +108,29 @@ bool CheckHintsAndPatches() {
     return source.contains("c->pc = sem_x(c, 30)") && source.contains(".patches = code_patches");
 }
 
+bool CheckLibnxText() {
+    const std::array<std::uint32_t, 14> words{
+        0x10000040, kRet,  // ADR X0, 8; RET.
+        0x30444f4d, 0, 0, 0, 0, 0, 0,  // The MOD0 magic also decodes as an instruction.
+        0xd503241f, 0xd503245f, 0xd503249f, 0xd50324df, kRet,
+    };
+    auto module = MakeText(words);
+    module.mod0 = {8, 8 + biwa::nx::Mod0::kSize};
+    const auto analysis = Analyze(module, {{.address = 0}, {.address = 0x24}});
+    if (analysis.entries.size() != 2 || analysis.entries[1].address != 0x24 ||
+        EmitModule(module, analysis, PortRevision{.module = "main"}).empty()) {
+        std::cerr << "The lifter must skip MOD0 data in .text and lower BTI hints\n";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
     constexpr std::uint32_t adrp_x0 = 0x90000000;
     constexpr std::uint32_t add_x0 = 0x91040001;  // ADD X1, X0, #0x100
-    return CheckReturnAddress() && CheckChunkEmission() && CheckHintsAndPatches() &&
+    return CheckReturnAddress() && CheckChunkEmission() && CheckHintsAndPatches() && CheckLibnxText() &&
            CheckAddress({adrp_x0, add_x0, kRet}, 0x100, true) &&
            CheckAddress({adrp_x0, 0xd2800000, add_x0, kRet}, 0x100, false) &&  // MOVZ X0
            CheckAddress({adrp_x0, 0xf9400040, add_x0, kRet}, 0x100, false) &&  // LDR X0

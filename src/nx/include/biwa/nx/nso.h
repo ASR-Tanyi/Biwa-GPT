@@ -34,6 +34,8 @@ struct NsoSegment {
 
 // The MOD0 header, with every offset made relative to the module's base.
 struct Mod0 {
+    static constexpr std::uint32_t kSize = 0x1c;
+
     std::uint32_t offset = 0;
     std::uint32_t dynamic = 0;
     std::uint32_t bss_start = 0;

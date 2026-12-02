@@ -46,6 +46,7 @@ int Launch(const std::filesystem::path& data, FrameMode mode) {
     ConfigurePortBoot(options);
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
+    options.debug_output = &std::cerr;
     if (workspace->romfs) {
         options.romfs_image = data / "romfs.bin";
         const auto file = InputFile::Open(options.romfs_image);

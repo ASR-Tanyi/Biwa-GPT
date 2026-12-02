@@ -34,7 +34,7 @@ std::optional<Mod0> ReadMod0(std::span<const std::byte> image) {
         return std::nullopt;
     }
     const auto at = Load<std::uint32_t>(image, 4);
-    if (!RangeFits(at, 0x1C, image.size()) || std::memcmp(image.data() + at, "MOD0", 4) != 0) {
+    if (!RangeFits(at, Mod0::kSize, image.size()) || std::memcmp(image.data() + at, "MOD0", 4) != 0) {
         return std::nullopt;
     }
     auto field = [&](std::size_t offset) {

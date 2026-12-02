@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <iostream>
 #include <span>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "biwa/core/file.h"
@@ -789,6 +791,46 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
     return true;
 }
 
+constexpr std::size_t kDebugMessageSize = 4101;
+
+BiwaNsoResult ExerciseDebugString(BiwaCpu* cpu, BiwaNsoContext* context) {
+    const auto print = [&](std::uint64_t address, std::uint64_t length, std::uint64_t result) {
+        cpu->x[0] = address;
+        cpu->x[1] = length;
+        return biwa_nso_svc(cpu, context, 0x27) == BIWA_NSO_OK && context->svc == 0 && cpu->x[0] == result;
+    };
+    std::array<char, kDebugMessageSize> message{};
+    message.front() = 'B';
+    message.back() = '\n';
+    const auto address = cpu->sp - message.size();
+    if (!context->write(context->state, address, message.data(), message.size()) ||
+        !print(address, message.size() + 1, 0xe601) ||
+        !print(UINT64_MAX, 2, 0xd401) || !print(UINT64_MAX, 0, 0) ||
+        !print(address, message.size(), 0)) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
+bool TestDebugString(const std::filesystem::path& path) {
+    const BiwaNsoBlock blocks[] = {{0, ExerciseDebugString}};
+    auto program = biwa_nso_program;
+    program.blocks = blocks;
+    program.block_count = 1;
+    std::ostringstream output;
+    const auto boot = biwa::runtime::BootNso(path, program, {
+        .base = kBase, .run_main_initializers = false, .debug_output = &output,
+    });
+    std::string expected(kDebugMessageSize, '\0');
+    expected.front() = 'B';
+    expected.back() = '\n';
+    if (!boot || boot->svc != biwa::runtime::kSvcExitProcess || output.str() != expected) {
+        std::cerr << "OutputDebugString must validate the entire range and write exactly the requested bytes\n";
+        return false;
+    }
+    return true;
+}
+
 bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem::path& temporary) {
     auto image = biwa::ReadFileBytes(path);
     constexpr std::size_t kFileOffset = 0x100 + 0xa0;  // .text offset plus the missed entry
@@ -831,7 +873,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
-           TestMemorySvcs(argv[1]) &&
+           TestMemorySvcs(argv[1]) && TestDebugString(argv[1]) &&
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
            TestInterposition(argv[1], argv[2], argv[3]) &&
            TestLinkedModules(argv[1], argv[2], argv[3]) && TestInvalidInitializers(argv[1], argv[2], argv[3]) &&

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <map>
 #include <span>
 #include <string>
@@ -58,6 +59,7 @@ struct BootOptions {
     // LanguageCode returned by the headless settings service, at most seven bytes.
     std::string_view settings_language_code = "en-US";
     std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.
+    std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
 };
 
 struct BootReport {

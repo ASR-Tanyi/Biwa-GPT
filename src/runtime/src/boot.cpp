@@ -8,6 +8,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <span>
 #include <utility>
@@ -39,9 +40,11 @@ constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
 constexpr std::uint16_t kSvcSendSyncRequest = 0x21;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
 constexpr std::uint16_t kSvcGetThreadId = 0x25;
+constexpr std::uint16_t kSvcOutputDebugString = 0x27;
 constexpr std::uint16_t kSvcGetInfo = 0x29;
 constexpr std::uint32_t kResultInvalidSize = KernelResult(101);
 constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
+constexpr std::uint32_t kResultInvalidCurrentMemory = KernelResult(106);
 constexpr std::uint32_t kResultInvalidCombination = KernelResult(116);
 constexpr std::uint32_t kResultInvalidEnumValue = KernelResult(120);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
@@ -116,6 +119,35 @@ BiwaNsoResult QueryMemory(BiwaCpu& cpu, GuestMemory& memory) {
     cpu.x[0] = written ? 0 : kResultInvalidPointer;
     cpu.x[1] = 0;  // PageInfo.
     return BIWA_NSO_OK;
+}
+
+std::uint32_t OutputDebugString(const GuestMemory& memory, std::ostream* output, std::uint64_t address,
+                                std::uint64_t size) {
+    if (size == 0) {
+        return 0;
+    }
+    if (address >= kAddressSpaceSize || size > kAddressSpaceSize - address) {
+        return kResultInvalidCurrentMemory;
+    }
+    if (!std::in_range<std::size_t>(size) ||
+        !memory.CanAccess(address, static_cast<std::size_t>(size), GuestAccess::kRead)) {
+        return kResultInvalidPointer;
+    }
+    if (output != nullptr) {
+        std::array<char, 4096> buffer;
+        while (size != 0) {
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(size, buffer.size()));
+            if (!memory.Read(address, std::as_writable_bytes(std::span(buffer).first(count)))) {
+                return kResultInvalidPointer;
+            }
+            if (!output->write(buffer.data(), static_cast<std::streamsize>(count))) {
+                break;
+            }
+            address += count;
+            size -= count;
+        }
+    }
+    return 0;
 }
 
 enum class InfoType : std::uint32_t {
@@ -222,6 +254,9 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
         case kSvcGetThreadId:
             cpu->x[0] = is_thread ? 0 : kResultInvalidHandle;
             cpu->x[1] = is_thread ? identity.thread_id : 0;
+            return BIWA_NSO_OK;
+        case kSvcOutputDebugString:
+            cpu->x[0] = OutputDebugString(execution.memory, execution.options.debug_output, cpu->x[0], cpu->x[1]);
             return BIWA_NSO_OK;
         case kSvcGetInfo:
             return GetInfo(*cpu, execution);

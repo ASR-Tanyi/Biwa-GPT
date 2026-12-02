@@ -87,6 +87,7 @@ struct Module {
     Range data;
     Range bss;        // Logical BSS from MOD0.
     Range zero_fill;  // The NSO header reserves this writable tail after the file-backed data.
+    Range mod0;       // The mandatory MOD0 header fields, which may be embedded in .text.
     std::optional<std::uint64_t> init;  // DT_INIT, relative to the module base.
     Range init_array;                  // DT_INIT_ARRAY, an array of guest pointers.
     std::uint64_t dynamic = 0;            // .dynamic

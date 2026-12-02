@@ -798,6 +798,9 @@ Lowered ThreadRegister(B& b, Op op, std::uint32_t word) {
 template <class B>
 Lowered LowerRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (op) {
+        case Op::HINT:
+            // BTI, BTI c, BTI j and BTI jc are hints in Biwa's unguarded guest code mappings.
+            return (word & UINT32_C(0xffffff3f)) == UINT32_C(0xd503241f) ? Lowered::kDone : Lowered::kOther;
         case Op::MRS:
         case Op::MSR_reg:
             return ThreadRegister(b, op, word);

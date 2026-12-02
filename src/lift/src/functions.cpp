@@ -167,7 +167,8 @@ class Code {
         const std::uint64_t back = address - std::min<std::uint64_t>(address, 4 * kSliceLength);
         const auto after_data = std::ranges::upper_bound(hints_.data_ranges, address, {}, &Range::end);
         const auto last_data_end = after_data == hints_.data_ranges.begin() ? 0 : std::prev(after_data)->end;
-        return std::max({floor, back, last_data_end});
+        const auto mod0_end = address >= module_.mod0.end ? module_.mod0.end : 0;
+        return std::max({floor, back, last_data_end, mod0_end});
     }
 
     // Whether `address` lies inside an FDE, past its start: a label of that function.
@@ -198,6 +199,9 @@ class Code {
 
    private:
     [[nodiscard]] bool IsData(std::uint64_t address) const {
+        if (module_.mod0.Contains(address)) {
+            return true;
+        }
         const auto next = std::ranges::upper_bound(hints_.data_ranges, address, {}, &Range::begin);
         return next != hints_.data_ranges.begin() && std::prev(next)->Contains(address);
     }
