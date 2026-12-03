@@ -46,7 +46,7 @@ python3 ports/homebrew/libnx-probe/prepare.py probe-threads --threads
 ./probe-threads/play/libnx-threads --offscreen
 ```
 
-The probe starts a guest worker on a supplied stack, waits for preemption in an atomic load loop, and checks mutex handoff, condition signaling, timeout, thread-local memory and join. It also sends a libnx `fsp-srv` content-path request with an HIPC X descriptor. The expected output includes `Biwa libnx threads probe passed` and `ExitProcess frames=0`. Development CI runs the unwind and thread probes on both hosts.
+The probe starts a guest worker on a supplied stack. While `main` polls in an atomic load loop, the dispatcher's block budget lets the worker run on the same host thread. The probe checks mutex handoff, condition signaling, timeout, thread-local memory and join. It also sends a libnx `fsp-srv` content-path request with an HIPC X descriptor. The expected output includes `Biwa libnx threads probe passed` and `ExitProcess frames=0`. Development CI runs the unwind and thread probes on both hosts. The retail roadmap requires tests for concurrent host execution and cross-thread exclusives. [Guest thread roadmap](architecture.md#guest-threads)
 
 ## Startup scope
 
@@ -54,7 +54,17 @@ The guest selects `AppletType_None` and a single filesystem session. Libnx's def
 
 The generated profile gives the guest CRT ownership of relative relocations and initializers. It passes a bootstrap thread handle in X1 and runs the original NSO bytes. The module opts into checked fallback for instructions that Biwa cannot yet lower. Execution reports the guest PC if an unported path is reached.
 
-## Application framebuffer
+## Application window
+
+```sh
+python3 ports/homebrew/libnx-probe/prepare.py probe-window-startup --window-startup
+./biwa build --port probe-window-startup/libnx-window-startup --workspace probe-window-startup/workspace --out probe-window-startup/play
+./probe-window-startup/play/libnx-window-startup --offscreen
+```
+
+The startup probe uses `AppletType_Application` and opens APM, the applet proxy, HID, the default VI display, and its Binder buffer producer through stock libnx initialization. At `main` it validates the default window and polls the applet event. Development CI checks for `Biwa libnx window-startup probe passed` and `ExitProcess frames=0` on both hosts.
+
+The framebuffer variant uses the same startup and then requests `nvdrv` to set up a double-buffered checkerboard.
 
 ```sh
 python3 ports/homebrew/libnx-probe/prepare.py probe-window --window
@@ -62,6 +72,4 @@ python3 ports/homebrew/libnx-probe/prepare.py probe-window --window
 ./probe-window/play/libnx-window --offscreen
 ```
 
-The application probe selects `AppletType_Application` and draws an animated checkerboard into a double-buffered libnx framebuffer. Stock initialization opens APM, the applet proxy, HID, the default VI display, and its Binder buffer producer. The probe reaches `main` and checks that the default window is valid. It currently reports `Biwa libnx framebuffer needs nvdrv` and returns through libnx to `ExitProcess`. The presentation marker is `Biwa libnx presented a frame`.
-
-Development CI uses `--window-startup` to check the stock application initialization and window teardown on both hosts. That variant exits after validating the default window and polling the applet event.
+With the current runtime, it reports `Biwa libnx framebuffer needs nvdrv` and exits with `frames=0`. Use the synthetic NVN port to test Vulkan frame presentation. [Graphics boundary](architecture.md#graphics-boundary)
