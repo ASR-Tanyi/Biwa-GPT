@@ -1550,9 +1550,26 @@ static inline SemVector sem_vector_low64(SemVector value) {
 }
 
 static inline SemVector sem_vector_dup(uint64_t value, unsigned size) {
-    const unsigned bits = 8u << size;
-    const uint64_t repeated = sem_replicate(value & (UINT64_MAX >> (64 - bits)), bits);
-    return sem_vector_halves(repeated, repeated);
+    /* A scalar cast to a Clang lane vector broadcasts the lane. */
+    switch (size) {
+        case 0: {
+            typedef uint8_t Bytes __attribute__((ext_vector_type(16)));
+            const Bytes lanes = (Bytes)(uint8_t)value;
+            return (SemVector)lanes;
+        }
+        case 1: {
+            typedef uint16_t Halfwords __attribute__((ext_vector_type(8)));
+            const Halfwords lanes = (Halfwords)(uint16_t)value;
+            return (SemVector)lanes;
+        }
+        case 2: {
+            typedef uint32_t Words __attribute__((ext_vector_type(4)));
+            const Words lanes = (Words)(uint32_t)value;
+            return (SemVector)lanes;
+        }
+        default:
+            return sem_vector_halves(value, value);
+    }
 }
 
 static inline uint64_t sem_vector_extract(SemVector value, unsigned size, unsigned lane) {
