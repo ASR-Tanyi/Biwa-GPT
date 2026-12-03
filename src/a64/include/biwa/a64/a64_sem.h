@@ -1549,6 +1549,10 @@ static inline SemVector sem_vector_low64(SemVector value) {
     return sem_vector_halves(value[0], 0);
 }
 
+static inline SemVector sem_vector_cmge_zero_d(SemVector value) {
+    return sem_vector_halves((value[0] >> 63) == 0 ? UINT64_MAX : 0, 0);
+}
+
 static inline SemVector sem_vector_dup(uint64_t value, unsigned size) {
     /* A scalar cast to a Clang lane vector broadcasts the lane. */
     switch (size) {

@@ -22,11 +22,13 @@ typedef enum BiwaNsoResult {
     BIWA_NSO_MEMORY_FAULT,
     BIWA_NSO_UNSUPPORTED_INSTRUCTION,
     BIWA_NSO_SUPERVISOR_CALL,
-    BIWA_NSO_HOST_CALLBACK_FAILED
+    BIWA_NSO_HOST_CALLBACK_FAILED,
+    BIWA_NSO_TRANSFER /* Internal result. Retire native continuations and dispatch the current PC. */
 } BiwaNsoResult;
 
 typedef struct BiwaNsoContext BiwaNsoContext;
 typedef BiwaNsoResult (*BiwaGuestThunk)(BiwaCpu* cpu, BiwaNsoContext* context);
+typedef BiwaNsoResult (*BiwaNsoNative)(BiwaCpu* cpu, uint64_t ret);
 struct BiwaNsoContext {
     uint64_t base;
     void* state;
@@ -67,6 +69,8 @@ static inline bool biwa_nso_next_block(BiwaNsoContext* ctx) {
 typedef struct BiwaNsoBlock {
     uint64_t offset;
     BiwaNsoResult (*run)(BiwaCpu* cpu, BiwaNsoContext* context);
+    BiwaNsoNative native;
+    bool resume; /* A call return address or a guest exception landing pad. */
 } BiwaNsoBlock;
 
 typedef struct BiwaNsoProgram {
@@ -84,6 +88,28 @@ typedef struct BiwaNsoLoadedModule {
     const BiwaNsoProgram* program;
     uint64_t base;
 } BiwaNsoLoadedModule;
+
+struct BiwaThread {
+    BiwaNsoContext* context;
+    const BiwaNsoLoadedModule* modules;
+    size_t module_count;
+    uint64_t return_pc;
+    unsigned native_depth;
+};
+
+/* Cap non-tail native recursion independently of the guest stack and dispatch budget. The
+   dispatcher can resume at the guest callee with full architectural state when this fills. */
+static inline bool biwa_nso_push_call(BiwaCpu* cpu) {
+    if (cpu->thread->native_depth == 128) {
+        return false;
+    }
+    ++cpu->thread->native_depth;
+    return true;
+}
+
+static inline void biwa_nso_pop_call(BiwaCpu* cpu) { --cpu->thread->native_depth; }
+
+BiwaNsoResult rt_jump(BiwaCpu* cpu, uint64_t ret);
 
 typedef struct BiwaNsoStartup {
     const uint64_t* initializers;  /* Resolved guest PCs in invocation order. */

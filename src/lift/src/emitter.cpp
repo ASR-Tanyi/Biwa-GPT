@@ -7,6 +7,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 #include "biwa/lift/integer.h"
@@ -25,6 +26,8 @@ struct Plan {
     std::uint64_t chunk_size;
     std::vector<Range> coverage;
     std::map<std::uint64_t, std::uint64_t> owners;  // block offset to one of its guest functions
+    std::set<std::uint64_t> resume;
+    std::map<std::uint64_t, std::set<std::uint64_t>> calls;  // source chunk to direct call targets
 
     std::uint64_t Chunk(std::uint64_t offset) const {
         return chunk_size ? offset - offset % chunk_size : 0;
@@ -61,8 +64,19 @@ std::string Bytes(const Sha256Digest& bytes) {
     return result;
 }
 
+std::uint64_t BranchTarget(Op op, std::uint32_t word, std::uint64_t pc, unsigned bits) {
+    const auto imm = std::uint64_t{a64::Field(op, word, 'i')};
+    const auto sign = UINT64_C(1) << (bits - 1);
+    return pc + ((imm ^ sign) - sign) * 4;
+}
+
+std::string FunctionName(const Plan& plan, std::uint64_t chunk, std::uint64_t owner) {
+    return std::format("biwa_nso_fn_{}_b{:x}_f{:x}", plan.module, chunk, owner);
+}
+
 Plan MakePlan(const Module& module, const Analysis& analysis, std::string_view name, std::uint64_t chunk_size) {
     Plan plan{.image = module, .module = name, .chunk_size = chunk_size};
+    plan.resume.insert(module.landing_pads.begin(), module.landing_pads.end());
     std::vector<Range> ranges;
     for (const auto& function : analysis.functions) {
         for (const auto& block : function.blocks) {
@@ -72,7 +86,14 @@ Plan MakePlan(const Module& module, const Analysis& analysis, std::string_view n
                 if (chunk_size && pc % chunk_size == 0) {
                     plan.owners.try_emplace(pc, function.entry);
                 }
-                const auto op = a64::Decode(plan.Word(pc));
+                const auto word = plan.Word(pc);
+                const auto op = a64::Decode(word);
+                if (op == Op::BL || op == Op::BLR) {
+                    plan.resume.insert(pc + 4);
+                }
+                if (op == Op::BL) {
+                    plan.calls[plan.Chunk(pc)].insert(BranchTarget(*op, word, pc, 26));
+                }
                 if ((op == Op::BL || op == Op::BLR || op == Op::SVC) && pc + 4 < block.end) {
                     plan.owners.try_emplace(pc + 4, function.entry);
                 }
@@ -93,6 +114,10 @@ Plan MakePlan(const Module& module, const Analysis& analysis, std::string_view n
     return plan;
 }
 
+std::string TailJump(std::string_view indent = kIndent) {
+    return std::format("{}[[clang::musttail]] return rt_jump(c, ret);\n", indent);
+}
+
 std::string EmitJump(const Plan& plan, std::uint64_t start, std::uint64_t target, std::string_view indent = kIndent) {
     const auto destination = plan.owners.find(target);
     if (destination != plan.owners.end() && destination->second == plan.owners.at(start) &&
@@ -104,13 +129,7 @@ std::string EmitJump(const Plan& plan, std::uint64_t start, std::uint64_t target
             "{}}}\n"
             "{}goto block_{:x};\n", indent, indent, GuestPc(target), indent, indent, indent, target);
     }
-    return std::format("{}c->pc = {};\n{}return BIWA_NSO_OK;\n", indent, GuestPc(target), indent);
-}
-
-std::uint64_t BranchTarget(Op op, std::uint32_t word, std::uint64_t pc, unsigned bits) {
-    const auto imm = std::uint64_t{a64::Field(op, word, 'i')};
-    const auto sign = UINT64_C(1) << (bits - 1);
-    return pc + ((imm ^ sign) - sign) * 4;
+    return std::format("{}c->pc = {};\n", indent, GuestPc(target)) + TailJump(indent);
 }
 
 std::string EmitConditional(Op op, std::uint32_t word, std::uint64_t pc, const Plan& plan, std::uint64_t start) {
@@ -131,14 +150,44 @@ std::string EmitConditional(Op op, std::uint32_t word, std::uint64_t pc, const P
                        EmitJump(plan, start, target, "        "), kIndent, EmitJump(plan, start, next));
 }
 
+std::string EmitCall(Op op, std::uint32_t word, std::uint64_t pc, const Plan& plan, std::uint64_t start) {
+    std::string code;
+    std::string callee = "rt_jump";
+    if (op == Op::BL) {
+        const auto target = BranchTarget(op, word, pc, 26);
+        code = std::format("    c->pc = {};\n", GuestPc(target));
+        if (const auto dest = plan.owners.find(target); dest != plan.owners.end()) {
+            callee = FunctionName(plan, plan.Chunk(target), dest->second);
+        }
+    } else {
+        // BLR X30 must read its target before updating the link register.
+        code = std::format("    c->pc = sem_x(c, {});\n", a64::Field(op, word, 'n'));
+    }
+    code += std::format("    c->x[30] = {};\n", GuestPc(pc + 4));
+    code += "    const uint64_t next_pc = c->x[30];\n"
+            "    const uint64_t call_sp = c->sp;\n"
+            "    const uint64_t caller_base = ctx->base;\n"
+            "    if (!biwa_nso_push_call(c)) return BIWA_NSO_TRANSFER;\n";
+    if (callee != "rt_jump") {
+        code += "    if (!biwa_nso_next_block(ctx)) {\n"
+                "        biwa_nso_pop_call(c);\n"
+                "        return BIWA_NSO_BLOCK_LIMIT;\n"
+                "    }\n";
+    }
+    code += std::format("    const BiwaNsoResult result = {}(c, next_pc);\n", callee);
+    code += "    biwa_nso_pop_call(c);\n"
+            "    if (result != BIWA_NSO_OK) return result;\n"
+            "    if (c->pc != next_pc || c->sp != call_sp) return BIWA_NSO_TRANSFER;\n"
+            "    ctx->base = caller_base;\n";
+    return code + EmitJump(plan, start, pc + 4);
+}
+
 std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t pc, const Plan& plan,
                                         std::uint64_t start) {
     switch (op) {
-        case Op::BL: {
-            const auto target = BranchTarget(op, word, pc, 26);
-            return std::format("{}c->x[30] = {};\n{}c->pc = {};\n{}return BIWA_NSO_OK;\n",
-                                kIndent, GuestPc(pc + 4), kIndent, GuestPc(target), kIndent);
-        }
+        case Op::BL:
+        case Op::BLR:
+            return EmitCall(op, word, pc, plan, start);
         case Op::B_uncond:
             return EmitJump(plan, start, BranchTarget(op, word, pc, 26));
         case Op::B_cond:
@@ -148,14 +197,12 @@ std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t
         case Op::TBNZ:
             return EmitConditional(op, word, pc, plan, start);
         case Op::BR:
-        case Op::BLR:
         case Op::RET: {
-            // BLR X30 must read its target before updating X30 with the return address.
             auto code = std::format("{}c->pc = sem_x(c, {});\n", kIndent, a64::Field(op, word, 'n'));
-            if (op == Op::BLR) {
-                code += std::format("{}c->x[30] = {};\n", kIndent, GuestPc(pc + 4));
+            if (op == Op::RET) {
+                code += "    if (c->pc == ret) return BIWA_NSO_OK;\n";
             }
-            return code + std::format("{}return BIWA_NSO_OK;\n", kIndent);
+            return code + TailJump();
         }
         default:
             return std::nullopt;
@@ -176,7 +223,7 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
     auto source = std::format("block_{:x}: {{\n", start);
     if (const auto takeover = port.takeovers.find(start); takeover != port.takeovers.end()) {
         return source + EmitCallback(takeover->second, start) +
-               std::format("{}c->pc = c->x[30];\n{}return BIWA_NSO_OK;\n}}\n", kIndent, kIndent);
+               "    c->pc = c->x[30];\n    if (c->pc == ret) return BIWA_NSO_OK;\n" + TailJump() + "}\n";
     }
     const auto next_block = plan.owners.upper_bound(start);
     const auto covered_end = plan.CoveredThrough(start);
@@ -195,9 +242,12 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
             }
         }
         if (op == Op::SVC) {
-            source += std::format("{}c->pc = {};\n{}return biwa_nso_svc(c, ctx, {});\n}}\n",
-                                  kIndent, GuestPc(pc), kIndent, a64::Field(*op, word, 'i'));
-            return source;
+            source += std::format("    c->pc = {};\n"
+                                  "    const BiwaNsoResult result = biwa_nso_svc(c, ctx, {});\n"
+                                  "    if (result != BIWA_NSO_OK) return result;\n"
+                                  "    if (c->pc != {}) {{\n",
+                                  GuestPc(pc), a64::Field(*op, word, 'i'), GuestPc(pc + 4));
+            return source + TailJump("        ") + "    }\n" + EmitJump(plan, start, pc + 4) + "}\n";
         }
         if (op == Op::MRS && a64::ReadsSystemCounter(word)) {
             source += std::format(
@@ -214,11 +264,12 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                             : memory ? EmitMemory(*op, word, pc, "        ")
                                      : EmitInteger(*op, word, pc, kIndent, "ctx->base");
             if (!code) {
-                if (op && code.error() == IntegerEmitError::kUnsupported && port.fallback_on_unsupported) {
+                if (code.error() == IntegerEmitError::kUnsupported && port.fallback_on_unsupported) {
                     return source + std::format(
                         "{}c->pc = {};\n"
-                        "{}return ctx->fallback ? ctx->fallback(c, ctx, true) : BIWA_NSO_UNSUPPORTED_INSTRUCTION;\n}}\n",
-                        kIndent, GuestPc(pc), kIndent);
+                        "{}const BiwaNsoResult result = ctx->fallback ? ctx->fallback(c, ctx, true) : BIWA_NSO_UNSUPPORTED_INSTRUCTION;\n"
+                        "{}if (result != BIWA_NSO_OK) return result;\n",
+                        kIndent, GuestPc(pc), kIndent, kIndent) + TailJump() + "}\n";
                 }
                 const auto kind = code.error() == IntegerEmitError::kInvalidEncoding
                                       ? "invalid instruction encoding" : "unsupported instruction";
@@ -229,10 +280,6 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
         }
     }
     return source + EmitJump(plan, start, end) + "}\n";
-}
-
-std::string FunctionName(const Plan& plan, std::uint64_t chunk, std::uint64_t owner) {
-    return std::format("biwa_nso_fn_{}_b{:x}_f{:x}", plan.module, chunk, owner);
 }
 
 std::string Emit(const Module& module, const Analysis& analysis, const PortRevision& port,
@@ -292,10 +339,26 @@ std::string Emit(const Module& module, const Analysis& analysis, const PortRevis
         }
         for (const auto& [owner, offsets] : functions) {
             const auto name = FunctionName(plan, chunk, owner);
+            body += std::format("{}BiwaNsoResult {}(BiwaCpu* __restrict, uint64_t);\n", write_chunk ? "" : "static ", name);
             if (write_chunk) {
-                source += std::format("extern BiwaNsoResult {}(BiwaCpu*, BiwaNsoContext*);\n", name);
+                source += std::format("extern BiwaNsoResult {}(BiwaCpu* __restrict, uint64_t);\n", name);
             }
-            body += std::format("\n{}BiwaNsoResult {}(BiwaCpu* c, BiwaNsoContext* ctx) {{\n"
+        }
+        if (const auto calls = plan.calls.find(chunk); calls != plan.calls.end()) {
+            std::set<std::string> external;
+            for (const auto target : calls->second) {
+                if (const auto dest = plan.owners.find(target); plan.Chunk(target) != chunk && dest != plan.owners.end()) {
+                    external.insert(FunctionName(plan, plan.Chunk(target), dest->second));
+                }
+            }
+            for (const auto& name : external) {
+                body += std::format("extern BiwaNsoResult {}(BiwaCpu* __restrict, uint64_t);\n", name);
+            }
+        }
+        for (const auto& [owner, offsets] : functions) {
+            const auto name = FunctionName(plan, chunk, owner);
+            body += std::format("\n{}BiwaNsoResult {}(BiwaCpu* __restrict c, uint64_t ret) {{\n"
+                                "    BiwaNsoContext* const ctx = c->thread->context;\n"
                                 "    switch (c->pc - ctx->base) {{\n", write_chunk ? "" : "static ", name);
             for (const auto offset : offsets) {
                 body += std::format("        case {}: goto block_{:x};\n", Address(offset), offset);
@@ -314,7 +377,8 @@ std::string Emit(const Module& module, const Analysis& analysis, const PortRevis
     }
     source += "\nstatic const BiwaNsoBlock blocks[] = {\n";
     for (const auto& [offset, owner] : plan.owners) {
-        source += std::format("    {{{}, {}}},\n", Address(offset), FunctionName(plan, plan.Chunk(offset), owner));
+        source += std::format("    {{.offset = {}, .native = {}, .resume = {}}},\n", Address(offset),
+                              FunctionName(plan, plan.Chunk(offset), owner), plan.resume.contains(offset));
     }
     source += "};\n\n";
     std::string patch_fields;

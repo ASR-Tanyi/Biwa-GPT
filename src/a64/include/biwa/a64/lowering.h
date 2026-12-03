@@ -964,6 +964,30 @@ Lowered VectorImmediate(B& b, std::uint32_t word) {
 }
 
 template <class B>
+Lowered FpMoveGeneral(B& b, std::uint32_t word) {
+    const bool sf = (word >> 31) != 0;
+    const unsigned type = (word >> 22) & 3;
+    const unsigned rmode = (word >> 19) & 3;
+    const bool to_vector = ((word >> 16) & 1) != 0;
+    const bool single = !sf && type == 0 && rmode == 0;
+    const bool dbl = sf && type == 1 && rmode == 0;
+    const bool upper = sf && type == 2 && rmode == 1;
+    if (!single && !dbl && !upper) {
+        return Lowered::kUndefined;
+    }
+    const unsigned n = (word >> 5) & 31;
+    const unsigned d = word & 31;
+    if (!to_vector) {
+        b.WriteX(d, b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(n), single ? 2u : 3u, upper ? 1u : 0u));
+    } else if (upper) {
+        b.WriteV(d, b.Call(BIWA_SEM(sem_vector_insert), b.ReadV(d), 3u, 1u, b.ReadX(n)));
+    } else {
+        b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), b.Call(BIWA_SEM(sem_width), sf, b.ReadX(n)), 0u));
+    }
+    return Lowered::kDone;
+}
+
+template <class B>
 Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
     const bool q = ((word >> 30) & 1) != 0;
     const unsigned d = word & 31;
@@ -980,6 +1004,14 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
         case Op::MOVI:
         case Op::FMOV_2:
             return VectorImmediate(b, word);
+        case Op::FMOV_float_gen:
+            return FpMoveGeneral(b, word);
+        case Op::CMGE_zero_1:
+            if (((word >> 22) & 3) != 3) {
+                return Lowered::kUndefined;
+            }
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_cmge_zero_d), b.ReadV(n)));
+            return Lowered::kDone;
         case Op::AND_asimd:
         case Op::BIC_asimd_reg:
         case Op::ORR_asimd_reg:
@@ -1007,8 +1039,10 @@ template <class B>
 Lowered LowerGeneralRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (op) {
         case Op::HINT:
-            // BTI, BTI c, BTI j and BTI jc are hints in Biwa's unguarded guest code mappings.
-            return (word & UINT32_C(0xffffff3f)) == UINT32_C(0xd503241f) ? Lowered::kDone : Lowered::kOther;
+            // Unguarded BTI, XPACLRI without pointer authentication, and CHKFEAT without GCS.
+            return (word & UINT32_C(0xffffff3f)) == UINT32_C(0xd503241f) ||
+                   word == UINT32_C(0xd50320ff) || word == UINT32_C(0xd503251f)
+                       ? Lowered::kDone : Lowered::kOther;
         case Op::MRS:
         case Op::MSR_reg:
             return SystemRegister(b, op, word);

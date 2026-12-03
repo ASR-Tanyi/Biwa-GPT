@@ -23,6 +23,7 @@ if(WIN32)
 endif()
 
 include(cmake/Dependencies.cmake)
+add_compile_options($<$<COMPILE_LANGUAGE:C>:-fexceptions>)
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_subdirectory(src/a64)
@@ -109,10 +110,10 @@ add_custom_command(OUTPUT "${biwa_nso_generated}"
     COMMAND "${biwa_lifter}" lift-nso "${biwa_nso_profile}" fixture-1 "${biwa_nso_fixture}" "${biwa_nso_generated}"
     DEPENDS "${biwa_nso_profile}" "${biwa_nso_fixture}" ${biwa_lifter_dependency}
     VERBATIM)
-add_library(biwa_synthetic_nso OBJECT "${biwa_nso_generated}" "${biwa_nso_port_dir}/hooks.c")
+add_library(biwa_synthetic_nso OBJECT "${biwa_nso_generated}")
 target_link_libraries(biwa_synthetic_nso PRIVATE biwa_runtime)
 
-add_executable(biwa-demo-nso "${biwa_nso_port_dir}/launch.c")
+add_executable(biwa-demo-nso "${biwa_nso_port_dir}/launch.c" "${biwa_nso_port_dir}/hooks.c")
 target_link_libraries(biwa-demo-nso PRIVATE biwa_synthetic_nso biwa_runtime)
 
 set(biwa_boot_port_dir "${CMAKE_CURRENT_SOURCE_DIR}/ports/synthetic/boot")
@@ -212,6 +213,7 @@ install(FILES LICENSE README.md DESTINATION .)
 install(FILES docs/architecture.md docs/libnx-probe.md docs/player-workflow.md DESTINATION docs)
 install(DIRECTORY ports/synthetic DESTINATION ports FILES_MATCHING PATTERN "*.json" PATTERN "*.hex")
 install(FILES ports/homebrew/libnx-probe/main.c ports/homebrew/libnx-probe/port.cpp ports/homebrew/libnx-probe/prepare.py
+    ports/homebrew/libnx-probe/unwind.cpp ports/homebrew/libnx-probe/unwind_port.cpp
     DESTINATION ports/homebrew/libnx-probe)
 install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
 install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)

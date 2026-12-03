@@ -10,8 +10,9 @@
 namespace biwa::lift {
 
 std::string_view EntrySourceName(EntrySource source) {
-    static constexpr std::array<std::string_view, 9> kNames = {
+    static constexpr std::array<std::string_view, 10> kNames = {
         "module entry", "initializer", "symbol", "FDE", "call", "relocation", "address", "coverage", "profile",
+        "landing pad",
     };
     return kNames[static_cast<std::size_t>(source)];
 }
@@ -39,6 +40,9 @@ std::vector<Entry> SeedEntries(const Module& module) {
     }
     for (std::size_t i = 0; i < module.fdes.size(); ++i) {
         add(module.fdes[i].begin, EntrySource::kFde, i);
+    }
+    for (const auto address : module.landing_pads) {
+        add(address, EntrySource::kLandingPad, address);
     }
     for (const Relocation& relocation : module.relocations) {
         const auto target = static_cast<std::uint64_t>(relocation.addend);

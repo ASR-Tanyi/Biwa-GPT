@@ -23,6 +23,7 @@ enum class EntrySource : std::uint8_t {
     kAddress,      // an ADR or ADRP + ADD constant
     kCoverage,     // an address an earlier run entered the interpreter at
     kProfile,      // an extra entry from the game profile
+    kLandingPad,   // an exception continuation in the LSDA
 };
 
 std::string_view EntrySourceName(EntrySource source);
@@ -37,7 +38,7 @@ struct Entry {
     bool operator==(const Entry&) const = default;
 };
 
-// The entries the module's own tables give: the module entry, DT_INIT, function symbols, FDE starts and
+// The entries the module's own tables give: the module entry, DT_INIT, function symbols, FDE starts, landing pads and
 // relocation targets (RELATIVE addends; ABS64, GLOB_DAT and JUMP_SLOT on symbols the module
 // defines). One per address, from its most trusted source (the first of that source), sorted by
 // address. Addresses outside .text or not a multiple of 4 are left out.

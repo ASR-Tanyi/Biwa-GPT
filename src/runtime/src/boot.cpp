@@ -39,6 +39,7 @@ constexpr std::uint16_t kSvcSetMemoryPermission = 0x02;
 constexpr std::uint16_t kSvcSetMemoryAttribute = 0x03;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcCloseHandle = 0x16;
+constexpr std::uint16_t kSvcSignalProcessWideKey = 0x1d;
 constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
 constexpr std::uint16_t kSvcSendSyncRequest = 0x21;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
@@ -289,6 +290,9 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             }
             return BIWA_NSO_OK;
         }
+        case kSvcSignalProcessWideKey:
+            // The bootstrap process has no other thread waiting on a condition variable.
+            return BIWA_NSO_OK;
         case kSvcConnectToNamedPort: {
             const auto connection = execution.ipc.ConnectToNamedPort(execution.memory, cpu->x[1]);
             cpu->x[0] = connection.result;

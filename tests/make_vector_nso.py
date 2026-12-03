@@ -38,6 +38,11 @@ def vector_words(rng):
                         word |= rng.randrange(16) << 11
                     yield word
 
+    for form in (0x1E260000, 0x1E270000, 0x9E660000, 0x9E670000, 0x9EAE0000, 0x9EAF0000, 0x7EE08800):
+        for sample in range(8):
+            d, n = code_registers(rng, sample)
+            yield form | (n << 5) | d
+
     for q in range(2):
         for kind in range(8):
             form = 0x0E201C00 | (q << 30) | ((kind & 4) << 27) | ((kind & 3) << 22)

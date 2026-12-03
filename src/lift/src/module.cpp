@@ -337,6 +337,9 @@ class Cursor {
         std::uint64_t value = 0;
         for (unsigned shift = 0; shift < 64; shift += 7) {
             const auto byte = Fixed<std::uint8_t>();
+            if (shift == 63 && byte > 1) {
+                break;
+            }
             value |= std::uint64_t{byte & 0x7Fu} << shift;
             if ((byte & 0x80) == 0) {
                 return value;
@@ -350,6 +353,9 @@ class Cursor {
         std::uint64_t value = 0;
         for (unsigned shift = 0; shift < 64; shift += 7) {
             const auto byte = Fixed<std::uint8_t>();
+            if (shift == 63 && byte != 0 && byte != 0x7f) {
+                break;
+            }
             value |= std::uint64_t{byte & 0x7Fu} << shift;
             if ((byte & 0x80) == 0) {
                 if (shift + 7 < 64 && (byte & 0x40) != 0) {
@@ -588,6 +594,66 @@ Result<std::vector<Fde>> ReadFdes(const Image& image, Range header, Range text) 
     return fdes;
 }
 
+Status ReadLandingPads(const Image& image, Module& module) {
+    const std::array segments{module.rodata, module.data, module.text};
+    for (const auto& fde : module.fdes) {
+        if (fde.lsda == 0) {
+            continue;
+        }
+        const auto segment = std::ranges::find_if(segments, [&](Range range) { return range.Contains(fde.lsda); });
+        if (segment == segments.end()) {
+            return Failf(Errc::kCorrupt, "LSDA at {:#x} is outside the NSO segments", fde.lsda);
+        }
+        Cursor header(image, fde.lsda, segment->end);
+        const auto pad_encoding = header.Fixed<std::uint8_t>();
+        if (!Supported(pad_encoding, false)) {
+            return Failf(Errc::kUnsupported, "unsupported LSDA landing-pad encoding at {:#x}", fde.lsda);
+        }
+        const auto pad_base = pad_encoding == kPointerOmit ? fde.begin : header.Pointer(pad_encoding, 0);
+        const auto type_encoding = header.Fixed<std::uint8_t>();
+        auto table_limit = segment->end;
+        if (type_encoding != kPointerOmit) {
+            // The type table pointer can use indirect encodings. We only need its boundary.
+            const auto type_offset = header.Uleb();
+            if (header.failed() || type_offset > segment->end - header.at()) {
+                return Failf(Errc::kCorrupt, "LSDA type table at {:#x} exceeds its segment", fde.lsda);
+            }
+            table_limit = header.at() + type_offset;
+        }
+        const auto call_encoding = header.Fixed<std::uint8_t>();
+        if ((call_encoding & 0xf0) != 0 || !Supported(call_encoding, false)) {
+            return Failf(Errc::kUnsupported, "unsupported LSDA call-site encoding at {:#x}", fde.lsda);
+        }
+        const auto size = header.Uleb();
+        if (header.failed() || header.at() > table_limit || size > table_limit - header.at()) {
+            return Failf(Errc::kCorrupt, "LSDA call-site table at {:#x} exceeds its bounds", fde.lsda);
+        }
+        const auto end = header.at() + size;
+        Cursor calls(image, header.at(), end);
+        while (calls.at() < end) {
+            const auto start = calls.Pointer(call_encoding, 0);
+            const auto length = calls.Pointer(call_encoding, 0);
+            const auto landing = calls.Pointer(call_encoding, 0);
+            calls.Uleb();  // action record, interpreted by the guest personality routine
+            if (calls.failed() || start > fde.size || length > fde.size - start) {
+                return Failf(Errc::kCorrupt, "invalid LSDA call site at {:#x}", fde.lsda);
+            }
+            if (landing == 0) {
+                continue;
+            }
+            const auto address = pad_base + landing;
+            if (address < pad_base || !module.text.Contains(address) || address % 4 != 0) {
+                return Failf(Errc::kCorrupt, "invalid LSDA landing pad at {:#x}", fde.lsda);
+            }
+            module.landing_pads.push_back(address);
+        }
+    }
+    std::ranges::sort(module.landing_pads);
+    const auto duplicates = std::ranges::unique(module.landing_pads);
+    module.landing_pads.erase(duplicates.begin(), duplicates.end());
+    return {};
+}
+
 Range SegmentRange(const nx::Nso& nso, nx::NsoSegmentKind kind) {
     const nx::NsoSegment& segment = nso.segment(kind);
     return {segment.memory_offset, std::uint64_t{segment.memory_offset} + segment.size};
@@ -632,6 +698,7 @@ Result<Module> LoadModule(nx::Nso nso) {
         return std::unexpected(std::move(fdes).error());
     }
     module.fdes = std::move(*fdes);
+    BIWA_RETURN_IF_ERROR(ReadLandingPads(image, module));
     return module;
 }
 

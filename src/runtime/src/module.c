@@ -63,34 +63,88 @@ static const BiwaNsoLoadedModule* find_module(const BiwaNsoLoadedModule* modules
     return NULL;
 }
 
+static BiwaNsoResult run_thunk(BiwaCpu* cpu, BiwaNsoContext* context) {
+    const BiwaGuestThunk thunk = context->thunks[(cpu->pc - context->thunk_base) / 4];
+    if (!thunk) {
+        return BIWA_NSO_MISSING_BLOCK;
+    }
+    const BiwaNsoResult result = thunk(cpu, context);
+    if (result == BIWA_NSO_OK) {
+        cpu->pc = cpu->x[30];
+    }
+    return result;
+}
+
+BiwaNsoResult rt_jump(BiwaCpu* restrict cpu, uint64_t ret) {
+    struct BiwaThread* const thread = cpu->thread;
+    BiwaNsoContext* const context = thread->context;
+    const uint64_t pc = cpu->pc;
+    if (pc == ret) {
+        return BIWA_NSO_OK;
+    }
+    if (pc == thread->return_pc) {
+        return BIWA_NSO_TRANSFER;
+    }
+    if (pc % 4 != 0) {
+        return BIWA_NSO_MISSING_BLOCK;
+    }
+    if (in_range(pc, context->thunk_base, context->thunk_count * UINT64_C(4))) {
+        if (!biwa_nso_next_block(context)) {
+            return BIWA_NSO_BLOCK_LIMIT;
+        }
+        const BiwaNsoResult result = run_thunk(cpu, context);
+        return result == BIWA_NSO_OK && cpu->pc != ret ? BIWA_NSO_TRANSFER : result;
+    }
+    const BiwaNsoLoadedModule* active = find_module(thread->modules, thread->module_count, pc);
+    const BiwaNsoBlock* block = active ? find_block(active->program, pc - active->base) : NULL;
+    // A transfer to a different return site or LSDA landing pad retires the C call
+    // chain. The dispatcher enters the exact compiled site before considering fallback.
+    if (!block || !block->native || block->resume) {
+        return BIWA_NSO_TRANSFER;
+    }
+    if (!biwa_nso_next_block(context)) {
+        return BIWA_NSO_BLOCK_LIMIT;
+    }
+    context->base = active->base;
+    [[clang::musttail]] return block->native(cpu, ret);
+}
+
+typedef struct RunBinding {
+    BiwaCpu* cpu;
+    struct BiwaThread* previous;
+    BiwaNsoContext* context;
+    uint64_t* previous_budget;
+} RunBinding;
+
+static void restore_binding(RunBinding* binding) {
+    binding->cpu->thread = binding->previous;
+    binding->context->block_budget = binding->previous_budget;
+}
+
 static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
                                const BiwaNsoLoadedModule* active, uint64_t entry, BiwaCpu* cpu, BiwaNsoContext* context,
                                uint64_t return_pc, uint64_t* remaining) {
+    struct BiwaThread thread = {.context = context, .modules = modules, .module_count = count, .return_pc = return_pc};
+    RunBinding binding __attribute__((cleanup(restore_binding))) = {cpu, cpu->thread, context, context->block_budget};
+    cpu->thread = &thread;
+    context->block_budget = remaining;
     context->base = active->base;
     cpu->pc = entry;
     cpu->x[30] = return_pc;
     bool interpreted = false;
     uint64_t fallthrough = 0;
     while (cpu->pc != return_pc) {
-        if (remaining && *remaining == 0) {
+        if (!biwa_nso_next_block(context)) {
             return BIWA_NSO_BLOCK_LIMIT;
-        }
-        if (remaining) {
-            --*remaining;
         }
         if (cpu->pc % 4 != 0) {
             return BIWA_NSO_MISSING_BLOCK;
         }
         if (in_range(cpu->pc, context->thunk_base, context->thunk_count * UINT64_C(4))) {
-            const BiwaGuestThunk thunk = context->thunks[(cpu->pc - context->thunk_base) / 4];
-            if (!thunk) {
-                return BIWA_NSO_MISSING_BLOCK;
-            }
-            const BiwaNsoResult result = thunk(cpu, context);
+            const BiwaNsoResult result = run_thunk(cpu, context);
             if (result != BIWA_NSO_OK) {
                 return result;
             }
-            cpu->pc = cpu->x[30];
             interpreted = false;
             continue;
         }
@@ -104,12 +158,9 @@ static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
         context->base = active->base;
         const BiwaNsoBlock* block = find_block(active->program, cpu->pc - active->base);
         BiwaNsoResult result;
-        if (block && block->run) {
+        if (block && (block->native || block->run)) {
             interpreted = false;
-            uint64_t* saved_budget = context->block_budget;
-            context->block_budget = remaining;
-            result = block->run(cpu, context);
-            context->block_budget = saved_budget;
+            result = block->native ? block->native(cpu, return_pc) : block->run(cpu, context);
         } else if (context->fallback) {
             const uint64_t pc = cpu->pc;
             result = context->fallback(cpu, context, !interpreted || pc != fallthrough);
@@ -118,7 +169,7 @@ static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
         } else {
             return BIWA_NSO_MISSING_BLOCK;
         }
-        if (result != BIWA_NSO_OK) {
+        if (result != BIWA_NSO_OK && result != BIWA_NSO_TRANSFER) {
             return result;
         }
     }

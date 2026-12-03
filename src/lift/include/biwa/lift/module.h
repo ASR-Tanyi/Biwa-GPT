@@ -94,6 +94,7 @@ struct Module {
     std::vector<Symbol> symbols;          // .dynsym, the null symbol first
     std::vector<Relocation> relocations;  // DT_RELA, DT_RELR, then DT_JMPREL (the PLT's)
     std::vector<Fde> fdes;                // those .eh_frame_hdr's search table lists, by address
+    std::vector<std::uint64_t> landing_pads;  // distinct LSDA destinations, by address
 };
 
 // Reads the module's layout, .dynamic, symbols, relocations and FDEs. Errc::kCorrupt when MOD0,

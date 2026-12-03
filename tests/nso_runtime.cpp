@@ -6,10 +6,15 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <span>
 
 #include "biwa/a64/interpreter.h"
 #include "biwa/nx/nso.h"
 #include "biwa/runtime/module.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
 
@@ -17,6 +22,41 @@ namespace {
 
 constexpr std::uint64_t kReturnPc = 0x100000;
 constexpr std::uint64_t kLimit = 32;
+
+struct HostException {
+    unsigned depth;
+};
+
+bool TestHostUnwind() {
+#ifdef _WIN32
+    for (const std::uint64_t offset : {0x40, 0x80}) {
+        const auto blocks = std::span(biwa_nso_program.blocks, biwa_nso_program.block_count);
+        const auto block = std::ranges::find(blocks, offset, &BiwaNsoBlock::offset);
+        DWORD64 image_base = 0;
+        if (block == blocks.end() || !RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(block->native),
+                                                            &image_base, nullptr)) {
+            std::cerr << "The generated caller and callee must have Windows unwind entries\n";
+            return false;
+        }
+    }
+#endif
+    BiwaThread previous{};
+    std::uint64_t budget = 77;
+    BiwaCpu cpu{};
+    cpu.thread = &previous;
+    cpu.x[2] = 1;
+    BiwaNsoContext context{.block_budget = &budget};
+    try {
+        biwa_nso_execute(&biwa_nso_program, &cpu, &context, kReturnPc, kLimit);
+    } catch (const HostException& exception) {
+        if (exception.depth == 1 && cpu.x[30] == 0x48 && cpu.pc == 0x80 &&
+            cpu.thread == &previous && context.block_budget == &budget && budget == 77) {
+            return true;
+        }
+    }
+    std::cerr << "A host exception must unwind both generated frames and restore the previous run binding\n";
+    return false;
+}
 
 bool RunReference(const biwa::nx::Nso& nso, BiwaCpu& cpu) {
     cpu.x[30] = kReturnPc;
@@ -64,8 +104,19 @@ bool Agrees(const biwa::nx::Nso& nso, std::uint64_t x0, std::uint64_t target) {
 
 }  // namespace
 
+extern "C" void biwa_port_add_bonus(BiwaCpu* cpu) {
+    if (cpu->x[2] == 1) {
+        throw HostException{cpu->thread->native_depth};
+    }
+    cpu->x[0] += 4;
+}
+
+extern "C" void biwa_port_replace_function(BiwaCpu* cpu) {
+    cpu->x[0] = 7;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) {
+    if (argc != 2 || !TestHostUnwind()) {
         return 1;
     }
     const auto file = biwa::nx::OpenFileStorage(std::filesystem::path(argv[1]));
