@@ -214,7 +214,8 @@ install(FILES LICENSE README.md DESTINATION .)
 install(FILES docs/architecture.md docs/libnx-probe.md docs/player-workflow.md DESTINATION docs)
 install(DIRECTORY ports/synthetic DESTINATION ports FILES_MATCHING PATTERN "*.json" PATTERN "*.hex")
 install(FILES ports/homebrew/libnx-probe/main.c ports/homebrew/libnx-probe/port.cpp ports/homebrew/libnx-probe/prepare.py
-    ports/homebrew/libnx-probe/unwind.cpp ports/homebrew/libnx-probe/unwind_port.cpp ports/homebrew/libnx-probe/threads.c
+    ports/homebrew/libnx-probe/unwind.cpp ports/homebrew/libnx-probe/unwind_port.cpp
+    ports/homebrew/libnx-probe/threads.c ports/homebrew/libnx-probe/window.c
     DESTINATION ports/homebrew/libnx-probe)
 install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
 install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)

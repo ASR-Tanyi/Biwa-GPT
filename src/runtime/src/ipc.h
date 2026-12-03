@@ -13,7 +13,13 @@ namespace biwa::runtime {
 class GuestMemory;
 struct IpcRequest;
 struct IpcReply;
-enum class IpcService { kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone };
+inline constexpr std::uint64_t kHidSharedMemorySize = 0x40000;
+enum class IpcService {
+    kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone, kApm, kApmSession,
+    kAppletRoot, kAppletProxy, kAppletFunctions, kAppletLibrary, kAppletCommon, kAppletSelf, kAppletWindow,
+    kAppletAudio, kAppletDisplay, kAppletDebug, kAppletMessageEvent,
+    kHid, kHidResource, kHidSharedMemory,
+};
 
 // Sessions belong to one headless process and are shared by all its loaded modules.
 class Ipc {
@@ -23,11 +29,14 @@ class Ipc {
         std::uint32_t handle = 0;
     };
 
-    Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs);
+    Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs,
+        std::uint64_t process_id);
 
     [[nodiscard]] Connection ConnectToNamedPort(const GuestMemory& memory, std::uint64_t name_address);
     [[nodiscard]] std::uint32_t SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t buffer);
     [[nodiscard]] bool CloseHandle(std::uint32_t handle);
+    [[nodiscard]] bool IsIdleEvent(std::uint32_t handle) const;
+    [[nodiscard]] bool IsHidSharedMemory(std::uint32_t handle) const;
 
    private:
     struct Session {
@@ -45,6 +54,7 @@ class Ipc {
     };
 
     [[nodiscard]] Session* Find(std::uint32_t handle);
+    [[nodiscard]] bool HasHandle(std::uint32_t handle, IpcService service) const;
     [[nodiscard]] Connection Open(IpcService service, bool registered = false);
     [[nodiscard]] DomainObject* FindDomainObject(std::uint32_t owner, std::uint32_t id);
     [[nodiscard]] IpcReply StageDomainObject(IpcService service) const;
@@ -59,11 +69,13 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
                                                                         GuestMemory& memory) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchApplet(IpcService service, const IpcRequest& request);
 
     std::array<Session, 64> sessions_{};
     std::array<DomainObject, 128> objects_{};
     std::array<std::uint32_t, 2> language_code_{};
     nx::StoragePtr romfs_;
+    std::uint64_t process_id_;
     std::uint32_t bootstrap_thread_handle_;
     std::uint32_t next_handle_ = 0x10000;
     std::uint32_t next_domain_id_ = 1;

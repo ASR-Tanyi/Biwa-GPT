@@ -44,6 +44,11 @@ def vector_words(rng):
             yield form | (n << 5) | d
 
     for q in range(2):
+        for size in range(3 + q):
+            for sample in range(8):
+                d, n = code_registers(rng, sample)
+                m = d if sample in (0, 2) else rng.randrange(32)
+                yield 0x0E208400 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
         for kind in range(8):
             form = 0x0E201C00 | (q << 30) | ((kind & 4) << 27) | ((kind & 3) << 22)
             for sample in range(6):

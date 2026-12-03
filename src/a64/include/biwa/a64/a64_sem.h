@@ -1525,6 +1525,9 @@ static inline uint64_t sem_fp_from_half(BiwaCpu* cpu, bool dbl, uint64_t h) {
 /* The value used by typed lowering. The CPU's byte representation and ABI stay unchanged.
    The supported hosts and guest data are little-endian. */
 typedef uint64_t SemVector __attribute__((vector_size(16)));
+typedef uint8_t SemVectorBytes __attribute__((ext_vector_type(16)));
+typedef uint16_t SemVectorHalfwords __attribute__((ext_vector_type(8)));
+typedef uint32_t SemVectorWords __attribute__((ext_vector_type(4)));
 
 static inline SemVector sem_vector_from_bytes(const void* data, unsigned bytes) {
     SemVector value = {0, 0};
@@ -1556,23 +1559,27 @@ static inline SemVector sem_vector_cmge_zero_d(SemVector value) {
 static inline SemVector sem_vector_dup(uint64_t value, unsigned size) {
     /* A scalar cast to a Clang lane vector broadcasts the lane. */
     switch (size) {
-        case 0: {
-            typedef uint8_t Bytes __attribute__((ext_vector_type(16)));
-            const Bytes lanes = (Bytes)(uint8_t)value;
-            return (SemVector)lanes;
-        }
-        case 1: {
-            typedef uint16_t Halfwords __attribute__((ext_vector_type(8)));
-            const Halfwords lanes = (Halfwords)(uint16_t)value;
-            return (SemVector)lanes;
-        }
-        case 2: {
-            typedef uint32_t Words __attribute__((ext_vector_type(4)));
-            const Words lanes = (Words)(uint32_t)value;
-            return (SemVector)lanes;
-        }
+        case 0:
+            return (SemVector)(SemVectorBytes)(uint8_t)value;
+        case 1:
+            return (SemVector)(SemVectorHalfwords)(uint16_t)value;
+        case 2:
+            return (SemVector)(SemVectorWords)(uint32_t)value;
         default:
             return sem_vector_halves(value, value);
+    }
+}
+
+static inline SemVector sem_vector_add(SemVector left, SemVector right, unsigned size) {
+    switch (size) {
+        case 0:
+            return (SemVector)((SemVectorBytes)left + (SemVectorBytes)right);
+        case 1:
+            return (SemVector)((SemVectorHalfwords)left + (SemVectorHalfwords)right);
+        case 2:
+            return (SemVector)((SemVectorWords)left + (SemVectorWords)right);
+        default:
+            return left + right;
     }
 }
 

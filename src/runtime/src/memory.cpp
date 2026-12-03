@@ -40,6 +40,16 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
     return {};
 }
 
+bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryType type) {
+    const auto region = regions_.find(address);
+    if (region == regions_.end() || region->second.type != type || region->second.end - address != size) {
+        return false;
+    }
+    InvalidateReservation(address, size);
+    regions_.erase(region);
+    return true;
+}
+
 Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
     if (heap_ || capacity == 0 || !ContainsRange(address, capacity) ||
         capacity > std::vector<std::byte>{}.max_size() || OverlapsMappings(address, address + capacity)) {

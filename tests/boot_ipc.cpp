@@ -193,6 +193,89 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("time:u must report the host clock and release its sessions");
     }
 
+    auto get_applet = kGetSet;
+    get_applet[8] = 0x6c707061;
+    get_applet[9] = 0x454f7465;  // "appletOE"
+    if (!send(manager, get_applet) || !moved()) {
+        return Failure("SM must open the application applet service");
+    }
+    const auto applet = reply[3];
+    if (!send(applet, kConvertToDomain) || !response(0, 7) || reply[8] == 0) {
+        return Failure("The applet service must return a root domain object");
+    }
+    const auto applet_root = reply[8];
+    const std::array<std::uint32_t, 20> open_proxy{
+        4, 0x8000000e, 3, 0, 0, biwa::runtime::kCurrentProcessHandle, 0, 0,
+        0x00180001, applet_root, 0, 0, kSfci, 0, 0, 0, 0, 0,
+    };
+    auto wrong_process = open_proxy;
+    wrong_process[5] = biwa::runtime::kCurrentThreadHandle;
+    if (!rejected(applet, wrong_process, 0xe401) || !send(applet, open_proxy) ||
+        reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("The application proxy must validate its copied process handle");
+    }
+    auto open_controller = kDomainGetLanguage;
+    open_controller[5] = reply[12];
+    open_controller[10] = 1;  // GetSelfController.
+    if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("The application proxy must open its self controller");
+    }
+    const std::array<std::uint32_t, 15> notify{
+        4, 13, 0, 0, 0x00110001, reply[12], 0, 0, kSfci, 0, 11, 0, 1, 0, 0,
+    };
+    if (!send(applet, notify) || !domain_response(0)) {
+        return Failure("Domain input can carry one byte of Boolean data and word alignment padding");
+    }
+    open_controller[10] = 0;  // GetCommonStateGetter.
+    if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("The application proxy must open its common state getter");
+    }
+    auto applet_event = kDomainGetLanguage;
+    applet_event[5] = reply[12];
+    if (!send(applet, applet_event) || reply[2] != 2 || reply[3] == 0 || reply[10] != 0) {
+        return Failure("GetEventHandle must return a copied handle");
+    }
+    const auto event = reply[3];
+    cpu->x[1] = cpu->sp - 16;
+    cpu->x[2] = 1;
+    cpu->x[3] = 0;
+    if (!context->write(context->state, cpu->x[1], &event, sizeof(event)) || !invoke(0x18, 0xea01) ||
+        !with_handle(kCloseHandle, event, 0) || !with_handle(kCloseHandle, applet, 0)) {
+        return Failure("An idle applet event must time out when polled and release its handle");
+    }
+
+    auto get_hid = kGetSet;
+    get_hid[8] = 0x00646968;
+    if (!send(manager, get_hid) || !moved()) {
+        return Failure("SM must open the HID service");
+    }
+    const auto hid = reply[3];
+    auto create_resource = kRegister;
+    create_resource[12] = 1;  // The boot process's default applet resource user ID.
+    if (!send(hid, create_resource) || !moved()) {
+        return Failure("HID must create the current applet's resource session");
+    }
+    const auto resource = reply[3];
+    if (!send(resource, kGetLanguage) || !response(0, 0x80000004) || reply[2] != 2 || reply[3] == 0) {
+        return Failure("HID must return shared memory through a copied handle");
+    }
+    const auto shared = reply[3];
+    constexpr std::uint64_t mapped_address = 0x120000;
+    const auto map_hid = [&](std::uint16_t svc, std::uint32_t permission, std::uint32_t expected) {
+        cpu->x[1] = mapped_address;
+        cpu->x[2] = 0x40000;
+        cpu->x[3] = permission;
+        return with_handle(svc, shared, expected);
+    };
+    std::uint8_t hid_byte = 1;
+    if (!map_hid(0x13, 3, 0xd801) || !map_hid(0x13, 1, 0) ||
+        !context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) || hid_byte != 0 ||
+        context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
+        !map_hid(0x14, 0, 0) || context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
+        !with_handle(kCloseHandle, shared, 0) || !with_handle(kCloseHandle, resource, 0) || !with_handle(kCloseHandle, hid, 0)) {
+        return Failure("HID shared memory must map read-only and explicitly unmap before closing");
+    }
+
     if (!send(manager, kTipcGetSet) || !tipc_response(0x11, 0, true)) {
         return Failure("TIPC GetServiceHandle must use the existing CMIF registration and return a moved handle");
     }

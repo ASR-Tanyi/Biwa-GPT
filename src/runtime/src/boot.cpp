@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <ostream>
+#include <random>
 #include <set>
 #include <span>
 #include <utility>
@@ -40,6 +41,8 @@ constexpr std::uint16_t kSvcSetHeapSize = 0x01;
 constexpr std::uint16_t kSvcSetMemoryPermission = 0x02;
 constexpr std::uint16_t kSvcSetMemoryAttribute = 0x03;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
+constexpr std::uint16_t kSvcMapSharedMemory = 0x13;
+constexpr std::uint16_t kSvcUnmapSharedMemory = 0x14;
 constexpr std::uint16_t kSvcCloseHandle = 0x16;
 constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
 constexpr std::uint16_t kSvcSendSyncRequest = 0x21;
@@ -65,6 +68,7 @@ struct Execution {
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
     std::chrono::steady_clock::time_point counter_start = std::chrono::steady_clock::now();
+    std::optional<std::array<std::uint64_t, 4>> entropy;
 };
 
 BiwaCpu* Reschedule(void* state, BiwaCpu* cpu, bool returned) {
@@ -213,6 +217,7 @@ enum class InfoType : std::uint32_t {
     kHeapRegionSize = 5,
     kTotalMemorySize = 6,
     kUsedMemorySize = 7,
+    kRandomEntropy = 11,
     kAslrRegionAddress = 12,
     kAslrRegionSize = 13,
     kStackRegionAddress = 14,
@@ -248,15 +253,38 @@ std::optional<std::uint64_t> ProcessInfoValue(InfoType type, const Execution& ex
             return execution.options.stack_size;
         case InfoType::kProgramId:
             return execution.options.identity.program_id;
+        case InfoType::kRandomEntropy:
+            break;
     }
     return std::nullopt;
 }
 
-BiwaNsoResult GetInfo(BiwaCpu& cpu, const Execution& execution) {
+BiwaNsoResult GetInfo(BiwaCpu& cpu, Execution& execution) {
     const auto type = static_cast<InfoType>(cpu.x[1]);
     const auto handle = static_cast<std::uint32_t>(cpu.x[2]);
-    const auto value = ProcessInfoValue(type, execution);
     cpu.x[1] = 0;
+    if (type == InfoType::kRandomEntropy) {
+        const auto index = cpu.x[3];
+        if (handle != 0) {
+            cpu.x[0] = kResultInvalidHandle;
+        } else if (index >= 4) {
+            cpu.x[0] = kResultInvalidCombination;
+        } else {
+            if (!execution.entropy) {
+                std::random_device random;
+                std::uniform_int_distribution<std::uint64_t> word;
+                std::array<std::uint64_t, 4> entropy;
+                for (auto& value : entropy) {
+                    value = word(random);
+                }
+                execution.entropy = entropy;
+            }
+            cpu.x[0] = 0;
+            cpu.x[1] = (*execution.entropy)[index];
+        }
+        return BIWA_NSO_OK;
+    }
+    const auto value = ProcessInfoValue(type, execution);
     if (!value) {
         cpu.x[0] = kResultInvalidEnumValue;
     } else if (cpu.x[3] != 0) {
@@ -268,6 +296,29 @@ BiwaNsoResult GetInfo(BiwaCpu& cpu, const Execution& execution) {
         cpu.x[1] = *value;
     }
     return BIWA_NSO_OK;
+}
+
+std::uint32_t MapHidMemory(const BiwaCpu& cpu, Execution& execution, bool unmap) {
+    if (!execution.ipc.IsHidSharedMemory(static_cast<std::uint32_t>(cpu.x[0]))) {
+        return kResultInvalidHandle;
+    }
+    const auto address = cpu.x[1];
+    const auto size = cpu.x[2];
+    if (address == 0 || address % kPageSize != 0) {
+        return kResultInvalidAddress;
+    }
+    if (size != kHidSharedMemorySize) {
+        return kResultInvalidSize;
+    }
+    if (unmap) {
+        return execution.memory.Unmap(address, size, GuestMemoryType::kShared) ? 0 : kResultInvalidCurrentMemory;
+    }
+    if (static_cast<std::uint32_t>(cpu.x[3]) != static_cast<std::uint32_t>(GuestAccess::kRead)) {
+        return kResultInvalidNewMemoryPermission;
+    }
+    // With no attached guest input devices, the HID rings expose an empty state.
+    const auto mapped = execution.memory.Map(address, size, GuestAccess::kRead, {}, GuestMemoryType::kShared);
+    return mapped ? 0 : kResultInvalidCurrentMemory;
 }
 
 BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
@@ -283,6 +334,10 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             return BIWA_NSO_OK;
         case kSvcQueryMemory:
             return QueryMemory(*cpu, execution.memory);
+        case kSvcMapSharedMemory:
+        case kSvcUnmapSharedMemory:
+            cpu->x[0] = MapHidMemory(*cpu, execution, number == kSvcUnmapSharedMemory);
+            return BIWA_NSO_OK;
         case kSvcCloseHandle: {
             const auto closing = static_cast<std::uint32_t>(cpu->x[0]);
             const bool closed = execution.threads.Close(closing) || execution.ipc.CloseHandle(closing);
@@ -317,7 +372,7 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
         case kSvcGetInfo:
             return GetInfo(*cpu, execution);
         default:
-            return execution.threads.Call(*cpu, number);
+            return execution.threads.Call(*cpu, number, execution.ipc);
     }
 }
 
@@ -798,7 +853,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
         .threads = GuestThreads(process->memory, report.cpu, options.identity),
-        .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs)),
+        .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs), options.identity.process_id),
         .coverage = {},
     };
     BiwaNsoContext context{

@@ -808,6 +808,21 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
         std::cerr << "GetInfo must report the boot layout and return Horizon errors for invalid requests\n";
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
+    for (std::uint64_t index = 0; index < 4; ++index) {
+        if (!get_info(11, 0, index, 0)) {
+            std::cerr << "GetInfo must supply the process entropy words\n";
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
+        const auto value = cpu->x[1];
+        if (!get_info(11, 0, index, 0) || cpu->x[1] != value) {
+            std::cerr << "GetInfo must keep the process entropy stable during a boot\n";
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
+    }
+    if (!get_info(11, process, 0, 0xe401) || !get_info(11, 0, 4, 0xe801)) {
+        std::cerr << "GetInfo must validate the entropy handle and index\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
 
     if (!resize(kHeapChunk - 1, 0xca01) || !resize(UINT64_C(0x100200000), 0xca01) ||
         !inspect(kTestHeap) || info.fields[0] != 0 ||

@@ -53,3 +53,13 @@ The probe starts a guest worker on a supplied stack, waits for preemption in an 
 The guest selects `AppletType_None` and a single filesystem session. Libnx's default app lifecycle opens SM, time and filesystem sessions. The headless time implementation supplies host POSIX time and a monotonic 19.2 MHz counter. Libnx continues with its own defaults when optional firmware, timezone or SD-card requests fail.
 
 The generated profile gives the guest CRT ownership of relative relocations and initializers. It passes a bootstrap thread handle in X1 and runs the original NSO bytes. The module opts into checked fallback for instructions that Biwa cannot yet lower. Execution reports the guest PC if an unported path is reached.
+
+## Application framebuffer
+
+```sh
+python3 ports/homebrew/libnx-probe/prepare.py probe-window --window
+./biwa build --port probe-window/libnx-window --workspace probe-window/workspace --out probe-window/play
+./probe-window/play/libnx-window --offscreen
+```
+
+The application probe selects `AppletType_Application` and draws an animated checkerboard into a double-buffered libnx framebuffer. Its stock initializer opens APM, the application applet proxy, HID, time, and filesystem sessions. The current trace reaches the VI display service request during libnx initialization. A successful presentation will print `Biwa libnx presented a frame`.

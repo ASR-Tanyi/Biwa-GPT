@@ -11,6 +11,8 @@
 
 namespace biwa::runtime {
 
+class Ipc;
+
 class GuestThreads {
    public:
     GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootIdentity& identity);
@@ -18,7 +20,7 @@ class GuestThreads {
     [[nodiscard]] std::optional<std::uint64_t> Id(std::uint32_t handle);
     [[nodiscard]] bool Close(std::uint32_t handle);
     BiwaCpu* Schedule(BiwaCpu& cpu, bool returned);
-    BiwaNsoResult Call(BiwaCpu& cpu, std::uint16_t svc);
+    BiwaNsoResult Call(BiwaCpu& cpu, std::uint16_t svc, const Ipc& ipc);
 
    private:
     using Clock = std::chrono::steady_clock;
@@ -43,7 +45,7 @@ class GuestThreads {
 
     Thread* Find(std::uint32_t handle);
     BiwaNsoResult Create(BiwaCpu& cpu);
-    BiwaNsoResult Wait(BiwaCpu& cpu);
+    BiwaNsoResult Wait(BiwaCpu& cpu, const Ipc& ipc);
     BiwaNsoResult Lock(BiwaCpu& cpu);
     BiwaNsoResult WaitCondition(BiwaCpu& cpu);
     void SignalCondition(std::uint64_t address, std::int32_t count);

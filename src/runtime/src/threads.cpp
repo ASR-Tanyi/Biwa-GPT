@@ -12,11 +12,13 @@
 
 #include "biwa/a64/a64_sem.h"
 #include "horizon_result.h"
+#include "ipc.h"
 
 namespace biwa::runtime {
 namespace {
 
 constexpr std::size_t kMaxThreads = 64;
+constexpr std::uint8_t kIdleEvent = UINT8_MAX;
 constexpr std::uint64_t kPageSize = 4096;
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 constexpr std::uint32_t kWaiters = 0x40000000;
@@ -140,7 +142,7 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     return Complete(cpu, 0);
 }
 
-BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu) {
+BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu, const Ipc& ipc) {
     const auto count = static_cast<std::uint32_t>(cpu.x[2]);
     const auto delay = std::bit_cast<std::int64_t>(cpu.x[3]);
     std::array<std::uint32_t, kMaxWaitHandles> handles;
@@ -152,6 +154,10 @@ BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu) {
     }
     std::array<std::uint8_t, kMaxWaitHandles> joins{};
     for (std::size_t i = 0; i < count; ++i) {
+        if (ipc.IsIdleEvent(handles[i])) {
+            joins[i] = kIdleEvent;
+            continue;
+        }
         const auto target = std::ranges::find_if(threads_, [handle = handles[i]](const Thread& thread) {
             return thread.handle_open && thread.handle == handle;
         });
@@ -161,7 +167,7 @@ BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu) {
         joins[i] = static_cast<std::uint8_t>(target - threads_.begin());
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (threads_[joins[i]].state == State::kExited) {
+        if (joins[i] != kIdleEvent && threads_[joins[i]].state == State::kExited) {
             cpu.x[1] = i;
             return Complete(cpu, 0);
         }
@@ -313,7 +319,7 @@ GuestThreads::Clock::time_point GuestThreads::WakeReady() {
     for (auto& thread : threads_) {
         if (thread.state == State::kJoin) {
             for (std::size_t i = 0; i < thread.join_count; ++i) {
-                if (threads_[thread.joins[i]].state == State::kExited) {
+                if (thread.joins[i] != kIdleEvent && threads_[thread.joins[i]].state == State::kExited) {
                     thread.cpu->x[1] = i;
                     Wake(thread, 0);
                     break;
@@ -358,7 +364,7 @@ BiwaCpu* GuestThreads::Schedule(BiwaCpu& cpu, bool returned) {
     }
 }
 
-BiwaNsoResult GuestThreads::Call(BiwaCpu& cpu, std::uint16_t svc) {
+BiwaNsoResult GuestThreads::Call(BiwaCpu& cpu, std::uint16_t svc, const Ipc& ipc) {
     switch (svc) {
         case 0x08:  // CreateThread
             return Create(cpu);
@@ -392,7 +398,7 @@ BiwaNsoResult GuestThreads::Call(BiwaCpu& cpu, std::uint16_t svc) {
             return Complete(cpu, thread ? 0 : kResultInvalidHandle);
         }
         case 0x18:  // WaitSynchronization
-            return Wait(cpu);
+            return Wait(cpu, ipc);
         case 0x1a:  // ArbitrateLock
             return Lock(cpu);
         case 0x1b: {  // ArbitrateUnlock

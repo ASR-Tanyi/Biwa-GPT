@@ -30,6 +30,7 @@ enum class GuestMemoryType : std::uint32_t {
     kCode = 3,
     kCodeData = 4,
     kHeap = 5,
+    kShared = 6,
     kStack = 0xb,
     kThreadLocal = 0xc,
     kReserved = 0x10,
@@ -54,6 +55,7 @@ class GuestMemory {
 
     Status Map(std::uint64_t address, std::uint64_t size, GuestAccess access, std::span<const std::byte> initial = {},
                GuestMemoryType type = GuestMemoryType::kNormal);
+    [[nodiscard]] bool Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryType type);
     Status ReserveHeap(std::uint64_t address, std::uint64_t capacity);
     [[nodiscard]] std::optional<std::uint64_t> ResizeHeap(std::uint64_t size);
     [[nodiscard]] GuestProtectionResult UpdateCodeDataProtection(

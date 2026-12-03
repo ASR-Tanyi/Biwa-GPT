@@ -1012,6 +1012,15 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             }
             b.WriteV(d, b.Call(BIWA_SEM(sem_vector_cmge_zero_d), b.ReadV(n)));
             return Lowered::kDone;
+        case Op::ADD_vector: {
+            const auto size = (word >> 22) & 3;
+            if (!q && size == 3) {
+                return Lowered::kUndefined;
+            }
+            WriteVector(b, d, q,
+                        b.Call(BIWA_SEM(sem_vector_add), b.ReadV(n), b.ReadV((word >> 16) & 31), size));
+            return Lowered::kDone;
+        }
         case Op::AND_asimd:
         case Op::BIC_asimd_reg:
         case Op::ORR_asimd_reg:
