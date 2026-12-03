@@ -44,11 +44,21 @@ constexpr std::uint32_t SystemRegisterEncoding(std::uint32_t op0, std::uint32_t 
     return ((op0 & 1) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
 }
 
+// The caller has already identified an MRS instruction.
+constexpr bool ReadsSystemCounter(std::uint32_t word) {
+    const auto selector = (word >> 5) & 0x7fff;
+    return selector == SystemRegisterEncoding(3, 3, 14, 0, 1) ||
+           selector == SystemRegisterEncoding(3, 3, 14, 0, 2);
+}
+
 const OpInfo& Info(Op op);
 
 // The scalar memory forms implemented by the shared lowering layer.
 enum class GeneralMemoryForm { kOther, kHint, kLiteral, kImmediate, kRegisterOffset, kPair };
 GeneralMemoryForm ClassifyGeneralMemory(Op op);
+
+enum class VectorMemoryForm { kOther, kLiteral, kImmediate, kRegisterOffset, kPair };
+VectorMemoryForm ClassifyVectorMemory(Op op);
 
 enum class OrderedMemoryForm {
     kOther, kClearExclusive, kLoadAcquire, kStoreRelease,
@@ -58,7 +68,8 @@ enum class OrderedMemoryForm {
 OrderedMemoryForm ClassifyOrderedMemory(Op op);
 inline bool IsCheckedMemory(Op op) {
     return ClassifyGeneralMemory(op) != GeneralMemoryForm::kOther ||
-           ClassifyOrderedMemory(op) != OrderedMemoryForm::kOther;
+           ClassifyVectorMemory(op) != VectorMemoryForm::kOther ||
+           ClassifyOrderedMemory(op) != OrderedMemoryForm::kOther || op == Op::DC_ZVA;
 }
 
 // The instruction form `word` encodes; nullopt if it is unallocated or not an instruction Biwa

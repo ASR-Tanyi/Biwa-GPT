@@ -76,7 +76,7 @@ Preparation uses the CLI and local keys. The compiler is only needed for the bui
 
 ## Current milestone
 
-The [libnx kernel probe](docs/libnx-probe.md) builds a homebrew NSO with devkitA64 and runs it through the packaged Biwa launcher. The guest verifies its heap and process information and reports the result through `OutputDebugString`.
+The standard libnx probe builds a homebrew NSO with devkitA64 and runs it through the packaged Biwa launcher. It exercises guest relocation, libc memory routines, the default headless app lifecycle and settings IPC through `ExitProcess`. [Run the libnx probe](docs/libnx-probe.md)
 
 Biwa can boot a synthetic NSO at a nonzero guest address and run a small NVN command sequence through the shared Vulkan backend. The frame port pins its NSO revision and binds the NVN bootstrap to a host takeover. Guest code resolves the remaining procedures by name, calls them through guest addresses, and owns object initialization and teardown. [Frame port profile](ports/synthetic/frame/port.json)
 

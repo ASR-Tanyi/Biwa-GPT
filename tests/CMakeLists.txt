@@ -9,6 +9,22 @@ target_link_libraries(biwa_nso_runtime_test PRIVATE biwa_synthetic_nso biwa_runt
 add_executable(biwa_lift_analysis_test lift_analysis.cpp)
 target_link_libraries(biwa_lift_analysis_test PRIVATE biwa_lift)
 
+set(vector_fixture "${CMAKE_CURRENT_BINARY_DIR}/vectors.nso")
+set(vector_profile "${CMAKE_CURRENT_BINARY_DIR}/vectors.json")
+set(vector_source "${CMAKE_CURRENT_BINARY_DIR}/vectors.c")
+add_custom_command(OUTPUT "${vector_fixture}" "${vector_profile}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/make_vector_nso.py"
+        "${vector_fixture}" "${vector_profile}"
+    DEPENDS make_vector_nso.py "${PROJECT_SOURCE_DIR}/ports/synthetic/nso/make_nso.py"
+    VERBATIM)
+add_custom_command(OUTPUT "${vector_source}"
+    COMMAND "${biwa_lifter}" lift-nso "${vector_profile}" vectors "${vector_fixture}" "${vector_source}"
+    DEPENDS "${vector_fixture}" "${vector_profile}" "${biwa_lifter_dependency}"
+    VERBATIM)
+set_source_files_properties("${vector_source}" PROPERTIES COMPILE_OPTIONS "-O2")
+add_executable(biwa_vector_test "${vector_source}" vector_runtime.cpp)
+target_link_libraries(biwa_vector_test PRIVATE biwa_runtime biwa_nx biwa_a64)
+
 add_executable(biwa_boot_runtime_test boot_runtime.cpp)
 target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_peer_fixture biwa_boot)
 
@@ -41,6 +57,7 @@ biwa_check_port(takeover 7)
 biwa_check_port(nso 23)
 
 add_test(NAME nso_interpreter_comparison COMMAND biwa_nso_runtime_test "${biwa_nso_fixture}")
+add_test(NAME vector_interpreter_comparison COMMAND biwa_vector_test "${vector_fixture}")
 add_test(NAME lift_nso_validation COMMAND "${CMAKE_COMMAND}"
     "-DLIFTER=$<TARGET_FILE:biwa>"
     "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"

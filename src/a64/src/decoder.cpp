@@ -182,6 +182,28 @@ GeneralMemoryForm ClassifyGeneralMemory(Op op) {
     }
 }
 
+VectorMemoryForm ClassifyVectorMemory(Op op) {
+    switch (op) {
+        case Op::LDR_lit_fpsimd:
+            return VectorMemoryForm::kLiteral;
+        case Op::STUR_fpsimd:
+        case Op::LDUR_fpsimd:
+        case Op::STR_imm_fpsimd_1:
+        case Op::LDR_imm_fpsimd_1:
+        case Op::STR_imm_fpsimd_2:
+        case Op::LDR_imm_fpsimd_2:
+            return VectorMemoryForm::kImmediate;
+        case Op::STR_reg_fpsimd:
+        case Op::LDR_reg_fpsimd:
+            return VectorMemoryForm::kRegisterOffset;
+        case Op::STNP_LDNP_fpsimd:
+        case Op::STP_LDP_fpsimd:
+            return VectorMemoryForm::kPair;
+        default:
+            return VectorMemoryForm::kOther;
+    }
+}
+
 OrderedMemoryForm ClassifyOrderedMemory(Op op) {
     switch (op) {
         case Op::CLREX:

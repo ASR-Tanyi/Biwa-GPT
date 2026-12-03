@@ -62,6 +62,34 @@ struct CheckedMemoryBackend : RegisterBackend {
         Write(address.bits, data.data(), 2 * bytes);
     }
 
+    Vector LoadV(Value address, unsigned bytes) {
+        Vector value{};
+        Read(address.bits, &value, bytes);
+        return value;
+    }
+
+    void StoreV(Value address, unsigned bytes, Vector value) {
+        Write(address.bits, &value, bytes);
+    }
+
+    std::array<Vector, 2> LoadPairV(Value address, unsigned bytes) {
+        std::array<std::byte, 32> data{};
+        Read(address.bits, data.data(), 2 * bytes);
+        return {sem_vector_from_bytes(data.data(), bytes), sem_vector_from_bytes(data.data() + bytes, bytes)};
+    }
+
+    void StorePairV(Value address, unsigned bytes, Vector low, Vector high) {
+        std::array<std::byte, 32> data;
+        std::memcpy(data.data(), &low, bytes);
+        std::memcpy(data.data() + bytes, &high, bytes);
+        Write(address.bits, data.data(), 2 * bytes);
+    }
+
+    void Zero(Value address, unsigned bytes) {
+        const std::array<std::byte, SEM_DC_ZVA_BYTES> zeros{};
+        Write(address.bits, zeros.data(), bytes);
+    }
+
     BiwaNsoResult ExecuteOrdered(OrderedMemoryForm form, std::uint32_t word) {
         if (form == OrderedMemoryForm::kClearExclusive) {
             sem_clrex(cpu);
@@ -155,6 +183,12 @@ struct CheckedMemoryBackend : RegisterBackend {
     void WriteXsp(unsigned reg, Value value) const {
         if (result == BIWA_NSO_OK) {
             RegisterBackend::WriteXsp(reg, value);
+        }
+    }
+
+    void WriteV(unsigned reg, Vector value) const {
+        if (result == BIWA_NSO_OK) {
+            RegisterBackend::WriteV(reg, value);
         }
     }
 

@@ -40,7 +40,11 @@ struct GuestMapping {
     std::uint64_t size;
     GuestAccess access;
     GuestMemoryType type;
+    std::uint32_t attributes = 0;
 };
+
+inline constexpr std::uint32_t kPermissionLocked = 0x10;
+enum class GuestProtectionResult { kOk, kInvalidRange, kOutOfMemory };
 
 // One guest thread. All accesses use a virtual guest address and stay within a mapping.
 class GuestMemory {
@@ -52,6 +56,8 @@ class GuestMemory {
                GuestMemoryType type = GuestMemoryType::kNormal);
     Status ReserveHeap(std::uint64_t address, std::uint64_t capacity);
     [[nodiscard]] std::optional<std::uint64_t> ResizeHeap(std::uint64_t size);
+    [[nodiscard]] GuestProtectionResult UpdateCodeDataProtection(
+        std::uint64_t address, std::size_t size, std::optional<GuestAccess> access, bool lock);
     [[nodiscard]] GuestMapping Query(std::uint64_t address) const;
     [[nodiscard]] std::uint64_t AccessibleBytes() const;
     [[nodiscard]] bool Read(std::uint64_t address, std::span<std::byte> out) const;
@@ -67,6 +73,7 @@ class GuestMemory {
         GuestAccess access;
         GuestMemoryType type;
         std::vector<std::byte> bytes;
+        std::uint32_t attributes = 0;
     };
     using Regions = std::map<std::uint64_t, Region>;
     [[nodiscard]] Regions::const_iterator Find(std::uint64_t address, std::size_t size, GuestAccess access) const;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -160,6 +161,38 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("SM must return a service result and move the handle only for a registered service");
     }
     const auto settings = reply[3];
+
+    auto get_time = kGetSet;
+    get_time[8] = 0x656d6974;
+    get_time[9] = 0x753a;  // "time:u"
+    const auto moved = [&] { return response(0, 0x80000004) && reply[2] == 0x20 && reply[3] != 0; };
+    if (!send(manager, get_time) || !moved()) {
+        return Failure("SM must return a time:u session");
+    }
+    const auto time_service = reply[3];
+    std::array<std::uint32_t, 5> clocks{};
+    for (std::uint32_t id = 0; id < clocks.size(); ++id) {
+        auto open = kGetLanguage;
+        open[6] = id;
+        if (!send(time_service, open) || !moved() || std::ranges::find(clocks, reply[3]) != clocks.end()) {
+            return Failure("time:u must return independent sessions for its standard interfaces");
+        }
+        clocks[id] = reply[3];
+    }
+    using namespace std::chrono;
+    const auto before = floor<seconds>(system_clock::now()).time_since_epoch().count();
+    if (!send(clocks[0], kGetLanguage) || !response(0, 8)) {
+        return Failure("The user system clock must reply with a POSIX timestamp");
+    }
+    const auto time = reply[8] | (std::uint64_t{reply[9]} << 32);
+    const auto after = floor<seconds>(system_clock::now()).time_since_epoch().count();
+    if (time < static_cast<std::uint64_t>(std::min(before, after)) ||
+        time > static_cast<std::uint64_t>(std::max(before, after)) ||
+        !with_handle(kCloseHandle, time_service, 0) ||
+        !std::ranges::all_of(clocks, [&](auto handle) { return with_handle(kCloseHandle, handle, 0); })) {
+        return Failure("time:u must report the host clock and release its sessions");
+    }
+
     if (!send(manager, kTipcGetSet) || !tipc_response(0x11, 0, true)) {
         return Failure("TIPC GetServiceHandle must use the existing CMIF registration and return a moved handle");
     }

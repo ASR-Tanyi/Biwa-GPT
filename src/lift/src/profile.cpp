@@ -214,7 +214,8 @@ void ReadAnalysisHints(const Json& revision, PortModules& modules) {
 }
 
 PortRuntime ReadRuntime(const Json& settings) {
-    CheckFields(settings, {"stack_size", "max_blocks", "run_main_initializers"}, "runtime");
+    CheckFields(settings, {"stack_size", "max_blocks", "run_main_initializers", "apply_main_relocations",
+                           "main_thread_handle"}, "runtime");
     PortRuntime options;
     if (const auto size = settings.find("stack_size"); size != settings.end()) {
         const auto bytes = size->is_number_unsigned() ? size->get<std::uint64_t>() : 0;
@@ -235,6 +236,18 @@ PortRuntime ReadRuntime(const Json& settings) {
         }
         options.run_main_initializers = init->get<bool>();
     }
+    if (const auto relocate = settings.find("apply_main_relocations"); relocate != settings.end()) {
+        if (!relocate->is_boolean()) {
+            Invalid("runtime apply_main_relocations must be a boolean");
+        }
+        options.apply_main_relocations = relocate->get<bool>();
+    }
+    if (const auto thread = settings.find("main_thread_handle"); thread != settings.end()) {
+        if (!thread->is_number_unsigned() || *thread >= runtime::kCurrentThreadHandle) {
+            Invalid("runtime main_thread_handle must be an unsigned integer below the pseudo-handle range");
+        }
+        options.main_thread_handle = thread->get<std::uint32_t>();
+    }
     return options;
 }
 
@@ -249,7 +262,11 @@ PortModules ParseRevision(const Json& revision) {
         if (!IsPortModuleName(name)) {
             Invalid(std::format("invalid module name '{}'", name));
         }
-        CheckFields(metadata, {"build_id", "sha256", "entry"}, "module");
+        CheckFields(metadata, {"build_id", "sha256", "entry", "fallback_on_unsupported"}, "module");
+        const auto fallback = metadata.find("fallback_on_unsupported");
+        if (fallback != metadata.end() && !fallback->is_boolean()) {
+            Invalid("module fallback_on_unsupported must be a boolean");
+        }
         parsed.try_emplace(name, PortRevision{
             .build_id = ReadHex<32>(metadata, "build_id"),
             .sha256 = ReadHex<32>(metadata, "sha256"),
@@ -258,6 +275,7 @@ PortModules ParseRevision(const Json& revision) {
             .takeovers = {},
             .entry = metadata.contains("entry") ? std::optional{ReadAddress(metadata, "entry")} : std::nullopt,
             .module = name,
+            .fallback_on_unsupported = fallback != metadata.end() && fallback->get<bool>(),
         });
     }
     ReadBindings(revision, "hooks", parsed, &PortRevision::hooks);

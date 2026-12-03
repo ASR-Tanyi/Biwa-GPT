@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -490,6 +491,28 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
     }
 }
 
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchTime(IpcService service, const IpcRequest& request) {
+    // The headless runtime opens the five standard interfaces and supplies the system clocks.
+    constexpr std::array services{IpcService::kSystemClock, IpcService::kSystemClock, IpcService::kSteadyClock,
+                                  IpcService::kTimeZone, IpcService::kSystemClock};
+    const bool open = service == IpcService::kTime && request.command < services.size();
+    const bool get_time = service == IpcService::kSystemClock && request.command == 0;
+    if (!open && !get_time) {
+        return IpcReply{.result = kUnknownCommand};
+    }
+    if (request.sends_pid || !request.payload.empty()) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (open) {
+        const auto session = Open(services[request.command]);
+        return IpcReply{.result = session.result, .move_handle = session.handle};
+    }
+    using namespace std::chrono;
+    const auto now = static_cast<std::uint64_t>(floor<seconds>(system_clock::now()).time_since_epoch().count());
+    return IpcReply{.payload = {static_cast<std::uint32_t>(now), static_cast<std::uint32_t>(now >> 32)},
+                    .payload_words = 2};
+}
+
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request,
                                                     GuestMemory& memory, std::uint64_t address) {
     if (request.type == IpcRequestType::kControl) {
@@ -528,6 +551,11 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
             return DispatchFilesystem(session, request);
         case IpcService::kStorage:
             return DispatchStorage(request, memory);
+        case IpcService::kTime:
+        case IpcService::kSystemClock:
+        case IpcService::kSteadyClock:
+        case IpcService::kTimeZone:
+            return DispatchTime(service, request);
         case IpcService::kManager:
             break;
     }
@@ -557,6 +585,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
             }
             constexpr std::uint64_t kSettingsName = 0x00746573;  // "set" and zero padding.
             constexpr auto kFilesystemName = UINT64_C(0x007672732d707366);  // "fsp-srv"
+            constexpr auto kTimeName = UINT64_C(0x0000753a656d6974);  // "time:u"
             Connection connection;
             switch (name) {
                 case kSettingsName:
@@ -564,6 +593,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
                     break;
                 case kFilesystemName:
                     connection = Open(IpcService::kFilesystem);
+                    break;
+                case kTimeName:
+                    connection = Open(IpcService::kTime);
                     break;
                 default:
                     return IpcReply{.result = kServiceNotRegistered};

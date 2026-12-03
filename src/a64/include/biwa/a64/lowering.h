@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <bit>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -23,22 +25,24 @@
 // what they mean: CpuBackend carries them out on a BiwaCpu (the interpreter); CallWriter writes
 // them as C, the way lifted code does them.
 //
-// A backend provides a `Value` type and
+// A backend provides scalar `Value` and 16-byte `Vector` types and
 //     Value Const(std::uint64_t value);
 //     Value PcAddress(std::uint64_t value);  // address calculated relative to PC
 //     Value ReadX(unsigned n);      // XZR for 31
 //     Value ReadXsp(unsigned n);    // SP for 31
+//     Vector ReadV(unsigned n);     // all 128 bits
 //     Value ReadFlags();            // NZCV in bits 31..28
 //     Value ReadThreadPointer(bool read_only);
-//     template <class R, class... P, class... A> Value Call(Semantic<R (*)(P...)>, A... args);
+//     template <class R, class... P, class... A> auto Call(Semantic<R (*)(P...)>, A... args);
 //     void WriteX(unsigned d, Value value);    // discarded for 31
 //     void WriteXsp(unsigned d, Value value);  // SP for 31
+//     void WriteV(unsigned d, Vector value);  // full overwrite; a lane update reads Vd first
 //     void WriteFlags(Value value);
 //     void WriteThreadPointer(Value value);
 //     void Commit();                // the end of the instruction
 // A call's arguments are Values or decode-time constants. Calls compute values without side
-// effects. Memory backends also provide Load, Store, LoadPair and StorePair. Memory operations
-// run before the register writes so a checked backend can suppress writeback after a fault.
+// effects. Memory backends provide scalar and vector accesses, with pairs transferred in one
+// operation. They suppress register writes if the access faults.
 
 namespace biwa::a64 {
 
@@ -54,7 +58,7 @@ struct Semantic {
 enum class Lowered : std::uint8_t {
     kDone,       // the backend got the instruction's operations
     kUndefined,  // reserved field values: an undefined instruction (nothing given to the backend)
-    kOther,      // a form this layer does not lower (yet): control flow, system, exclusives, SIMD&FP
+    kOther,      // a form this layer does not lower
 };
 
 // Evaluates register operations on a BiwaCpu.
@@ -62,6 +66,7 @@ struct RegisterBackend {
     struct Value {
         std::uint64_t bits;
     };
+    using Vector = SemVector;
 
     BiwaCpu* cpu;
 
@@ -69,18 +74,25 @@ struct RegisterBackend {
     static Value PcAddress(std::uint64_t value) { return Const(value); }
     [[nodiscard]] Value ReadX(unsigned n) const { return Value{sem_x(cpu, n)}; }
     [[nodiscard]] Value ReadXsp(unsigned n) const { return Value{sem_xsp(cpu, n)}; }
+    [[nodiscard]] Vector ReadV(unsigned n) const { return sem_read_v(cpu, n); }
     [[nodiscard]] Value ReadFlags() const { return Value{cpu->nzcv}; }
     [[nodiscard]] Value ReadThreadPointer(bool read_only) const {
         return {read_only ? cpu->tpidrro_el0 : cpu->tpidr_el0};
     }
 
     template <class R, class... Params, class... Args>
-    Value Call(Semantic<R (*)(Params...)> semantic, Args... args) {
-        return Value{static_cast<std::uint64_t>(semantic.fn(static_cast<Params>(Unwrap(args))...))};
+    auto Call(Semantic<R (*)(Params...)> semantic, Args... args) {
+        const auto result = semantic.fn(static_cast<Params>(Unwrap(args))...);
+        if constexpr (std::is_same_v<R, Vector>) {
+            return result;
+        } else {
+            return Value{static_cast<std::uint64_t>(result)};
+        }
     }
 
     void WriteX(unsigned d, Value value) const { sem_set_x(cpu, d, value.bits); }
     void WriteXsp(unsigned d, Value value) const { sem_set_xsp(cpu, d, value.bits); }
+    void WriteV(unsigned d, Vector value) const { sem_write_v(cpu, d, value); }
     void WriteFlags(Value value) const { cpu->nzcv = static_cast<std::uint32_t>(value.bits); }
     void WriteThreadPointer(Value value) const { cpu->tpidr_el0 = value.bits; }
     void Commit() const {}
@@ -118,11 +130,21 @@ struct CpuBackend : RegisterBackend {
 // When a later write's value reads a register an earlier write of the same instruction changes,
 // the values go to temporaries first.
 struct CallWriter {
+   private:
+    static constexpr unsigned kSp = 31;
+    static constexpr unsigned kFlags = 32;
+    static constexpr unsigned kTpidr = 33;
+    static constexpr unsigned kTpidrro = 34;
+    static constexpr unsigned kFirstV = 35;
+    using RegisterSet = std::bitset<kFirstV + 32>;
+
+   public:
     struct Value {
         std::string text;
-        std::string_view type;    // its C type
-        std::uint64_t reads = 0;  // bits identify the registers it reads
+        std::string_view type;  // its C type
+        RegisterSet reads{};
     };
+    using Vector = Value;  // Expressions carry their C type, including SemVector.
 
     std::string text;
     std::string_view pc_base;  // C expression for the base of a relocated module, if any
@@ -141,6 +163,7 @@ struct CallWriter {
         return Read(std::format("c->x[{}]", n), "uint64_t", n);
     }
     Value ReadXsp(unsigned n) { return n == 31 ? Read("c->sp", "uint64_t", kSp) : ReadX(n); }
+    Vector ReadV(unsigned n) { return Read(std::format("sem_read_v(c, {})", n), "SemVector", kFirstV + n); }
     Value ReadFlags() { return Read("c->nzcv", "uint32_t", kFlags); }
     Value ReadThreadPointer(bool read_only) {
         return read_only ? Read("c->tpidrro_el0", "uint64_t", kTpidrro) : Read("c->tpidr_el0", "uint64_t", kTpidr);
@@ -158,29 +181,34 @@ struct CallWriter {
 
     void WriteX(unsigned d, Value value) {
         if (d != 31) {
-            Write(std::format("c->x[{}]", d), d, std::move(value));
+            Write(std::format("c->x[{}] = ", d), d, std::move(value));
         }
     }
     void WriteXsp(unsigned d, Value value) {
         if (d == 31) {
-            Write("c->sp", kSp, std::move(value));
+            Write("c->sp = ", kSp, std::move(value));
         } else {
             WriteX(d, std::move(value));
         }
     }
-    void WriteFlags(Value value) { Write("c->nzcv", kFlags, std::move(value)); }
-    void WriteThreadPointer(Value value) { Write("c->tpidr_el0", kTpidr, std::move(value)); }
+    void WriteV(unsigned d, Vector value) {
+        Write(std::format("sem_write_v(c, {}, ", d), kFirstV + d, std::move(value), ");\n");
+    }
+    void WriteFlags(Value value) { Write("c->nzcv = ", kFlags, std::move(value)); }
+    void WriteThreadPointer(Value value) { Write("c->tpidr_el0 = ", kTpidr, std::move(value)); }
 
     void Commit() {
         bool overlap = false;
-        std::uint64_t written = 0;
+        RegisterSet written;
         for (const Pending& write : pending_) {
-            overlap = overlap || (write.value.reads & written) != 0;
-            written |= Bit(write.reg);
+            overlap = overlap || (write.value.reads & written).any();
+            written.set(write.reg);
         }
         if (!overlap) {
             for (const Pending& write : pending_) {
-                text += std::format("{} = {};\n", write.target, write.value.text);
+                text += write.target;
+                text += write.value.text;
+                text += write.end;
             }
         } else {
             text += "{\n";
@@ -188,12 +216,12 @@ struct CallWriter {
                 text += std::format("    const {} t{} = {};\n", pending_[i].value.type, i, pending_[i].value.text);
             }
             for (std::size_t i = 0; i < pending_.size(); ++i) {
-                text += std::format("    {} = t{};\n", pending_[i].target, i);
+                text += std::format("    {}t{}{}", pending_[i].target, i, pending_[i].end);
             }
             text += "}\n";
         }
         pending_.clear();
-        written_ = 0;
+        written_.reset();
     }
 
     // A constant as C: true / false, small values in decimal, others in hex; negative offsets
@@ -212,39 +240,35 @@ struct CallWriter {
     }
 
    private:
-    static constexpr unsigned kSp = 31;
-    static constexpr unsigned kFlags = 32;
-    static constexpr unsigned kTpidr = 33;
-    static constexpr unsigned kTpidrro = 34;
-
     struct Pending {
         std::string target;
         unsigned reg;
         Value value;
+        std::string_view end;
     };
 
     std::vector<Pending> pending_;
-    std::uint64_t written_ = 0;
-
-    static constexpr std::uint64_t Bit(unsigned reg) { return std::uint64_t{1} << reg; }
+    RegisterSet written_;
 
     Value Read(std::string expression, std::string_view type, unsigned reg) {
-        if ((written_ & Bit(reg)) != 0) {
+        if (written_.test(reg)) {
             throw std::logic_error("lowering reads a register after writing it: " + expression);
         }
-        return Value{std::move(expression), type, Bit(reg)};
+        RegisterSet reads;
+        reads.set(reg);
+        return Value{std::move(expression), type, reads};
     }
-    void Write(std::string target, unsigned reg, Value value) {
-        written_ |= Bit(reg);
-        pending_.push_back(Pending{std::move(target), reg, std::move(value)});
+    void Write(std::string target, unsigned reg, Value value, std::string_view end = ";\n") {
+        written_.set(reg);
+        pending_.push_back(Pending{std::move(target), reg, std::move(value), end});
     }
 
-    static std::string Argument(const Value& value, std::uint64_t& reads) {
+    static std::string Argument(const Value& value, RegisterSet& reads) {
         reads |= value.reads;
         return value.text;
     }
     template <class T>
-    static std::string Argument(const T& constant, std::uint64_t& /*reads*/) {
+    static std::string Argument(const T& constant, RegisterSet& /*reads*/) {
         return Literal(constant);
     }
 
@@ -254,6 +278,8 @@ struct CallWriter {
             return "bool";
         } else if constexpr (std::is_same_v<T, std::uint32_t>) {
             return "uint32_t";
+        } else if constexpr (std::is_same_v<T, SemVector>) {
+            return "SemVector";
         } else {
             static_assert(std::is_same_v<T, std::uint64_t>);
             return "uint64_t";
@@ -651,9 +677,15 @@ typename B::Value Offset(B& b, const typename B::Value& base, std::int64_t offse
 
 // A load or store of Rt at `address`: `size` is log2 of its bytes, `opc` as encoded (0 store, 1
 // load, 2 and 3 loads sign-extended to 64 and 32 bits).
-template <class B>
-void GeneralAccess(B& b, unsigned size, unsigned opc, unsigned t, const typename B::Value& address) {
-    if (opc == 0) {
+template <bool Vector, class B>
+void AccessRegister(B& b, unsigned size, unsigned opc, unsigned t, const typename B::Value& address) {
+    if constexpr (Vector) {
+        if ((opc & 1) != 0) {
+            b.WriteV(t, b.LoadV(address, 1u << size));
+        } else {
+            b.StoreV(address, 1u << size, b.ReadV(t));
+        }
+    } else if (opc == 0) {
         b.Store(address, size, b.ReadX(t));
     } else {
         b.WriteX(t, b.Load(address, size, opc));
@@ -667,82 +699,115 @@ inline bool GeneralUnallocated(unsigned size, unsigned opc, bool has_prefetch) {
 }
 
 // LDR and LDRSW (literal), from the instruction's address.
-template <class B>
+template <bool Vector, class B>
 Lowered LoadLiteral(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     const Fields f{op, word};
     const auto address = b.PcAddress(pc + (SignExtend(f('i'), 19) << 2));
-    const unsigned size = (word >> 30) == 1 ? 3 : 2;
-    b.WriteX(f('t'), b.Load(address, size, op == Op::LDRSW_lit ? 2u : 1u));
+    const auto opc = word >> 30;
+    if constexpr (Vector) {
+        if (opc == 3) {
+            return Lowered::kUndefined;
+        }
+        b.WriteV(f('t'), b.LoadV(address, 4u << opc));
+    } else {
+        b.WriteX(f('t'), b.Load(address, opc == 1 ? 3 : 2, op == Op::LDRSW_lit ? 2u : 1u));
+    }
     return Lowered::kDone;
 }
 
-// STR / LDR (immediate) on a general register: the unsigned offset (`scaled`), unscaled,
+template <bool Vector>
+unsigned AccessScale(std::uint32_t word) {
+    const unsigned size = word >> 30;
+    if constexpr (Vector) {
+        return size | ((word >> 21) & 4);
+    }
+    return size;
+}
+
+template <bool Vector>
+bool UnallocatedAccess(unsigned size, unsigned opc, bool has_prefetch) {
+    if constexpr (Vector) {
+        return size > 4;
+    }
+    return GeneralUnallocated(size, opc, has_prefetch);
+}
+
+// STR / LDR (immediate): the unsigned offset (`scaled`), unscaled,
 // unprivileged (ordinary accesses at EL0), and pre- or post-indexed (`writeback`). The access
 // comes first and the writeback last: with Rt == Rn the result is CONSTRAINED UNPREDICTABLE, and
 // this matches Unicorn.
-template <class B>
-Lowered GeneralImmediate(B& b, Op op, std::uint32_t word) {
+template <bool Vector, class B>
+Lowered MemoryImmediate(B& b, Op op, std::uint32_t word) {
     const Fields f{op, word};
-    const unsigned size = word >> 30;
+    const unsigned size = AccessScale<Vector>(word);
     const unsigned opc = (word >> 22) & 3;
-    const bool scaled = op == Op::STRx_LDRx_imm_2;
-    const bool writeback = op == Op::STRx_LDRx_imm_1;
-    if (GeneralUnallocated(size, opc, scaled || op == Op::STURx_LDURx)) {
+    const bool scaled = ((word >> 24) & 1) != 0;
+    const bool writeback = !scaled && ((word >> 10) & 1) != 0;
+    if (UnallocatedAccess<Vector>(size, opc, scaled || op == Op::STURx_LDURx)) {
         return Lowered::kUndefined;
     }
-    if (size == 3 && opc == 2) {
+    if (!Vector && size == 3 && opc == 2) {
         return Lowered::kDone;  // PRFM / PRFUM: a hint, nothing to do
     }
     const std::int64_t offset = scaled ? static_cast<std::int64_t>(std::uint64_t{f('i')} << size)
                                        : static_cast<std::int64_t>(SignExtend(f('i'), 9));
     const bool postindex = writeback && ((word >> 11) & 1) == 0;
     const auto base = b.ReadXsp(f('n'));
-    GeneralAccess(b, size, opc, f('t'), Offset(b, base, postindex ? 0 : offset));
+    AccessRegister<Vector>(b, size, opc, f('t'), Offset(b, base, postindex ? 0 : offset));
     if (writeback) {
         b.WriteXsp(f('n'), Offset(b, base, offset));
     }
     return Lowered::kDone;
 }
 
-// STR / LDR (register offset) on a general register: Rm extended by option (UXTW, LSL, SXTW,
+// STR / LDR (register offset): Rm extended by option (UXTW, LSL, SXTW,
 // SXTX), scaled when S is set.
-template <class B>
-Lowered GeneralRegisterOffset(B& b, Op op, std::uint32_t word) {
+template <bool Vector, class B>
+Lowered MemoryRegisterOffset(B& b, Op op, std::uint32_t word) {
     const Fields f{op, word};
-    const unsigned size = word >> 30;
+    const unsigned size = AccessScale<Vector>(word);
     const unsigned opc = (word >> 22) & 3;
     const std::uint32_t option = f('x');
-    if ((option & 2) == 0 || GeneralUnallocated(size, opc, true)) {
+    if ((option & 2) == 0 || UnallocatedAccess<Vector>(size, opc, true)) {
         return Lowered::kUndefined;
     }
-    if (size == 3 && opc == 2) {
+    if (!Vector && size == 3 && opc == 2) {
         return Lowered::kDone;  // PRFM (register): a hint, nothing to do
     }
     const auto base = b.ReadXsp(f('n'));
     const auto index = b.Call(BIWA_SEM(sem_extend), b.ReadX(f('m')), option, f('S') != 0 ? size : 0u);
-    GeneralAccess(b, size, opc, f('t'), b.Call(BIWA_SEM(sem_address), base, index));
+    AccessRegister<Vector>(b, size, opc, f('t'), b.Call(BIWA_SEM(sem_address), base, index));
     return Lowered::kDone;
 }
 
-// STP, LDP, LDPSW, STNP, LDNP on general registers.
-template <class B>
-Lowered GeneralPair(B& b, Op op, std::uint32_t word) {
+// STP, LDP, LDPSW, STNP, LDNP.
+template <bool Vector, class B>
+Lowered MemoryPair(B& b, Op op, std::uint32_t word) {
     const Fields f{op, word};
-    const bool no_allocate = op == Op::STNP_LDNP_gen;
-    const unsigned opc = word >> 30;
-    const bool load = ((word >> 22) & 1) != 0;
-    if (opc == 3 || (opc == 1 && (!load || no_allocate))) {
-        return Lowered::kUndefined;  // STGP and the 64-bit LDPSW slots are not ARMv8.0
-    }
     // Index mode in bits 24..23: 1 post-index, 2 signed offset, 3 pre-index (0 is no-allocate).
     const unsigned mode = (word >> 23) & 3;
+    const bool no_allocate = mode == 0;
+    const unsigned opc = word >> 30;
+    const bool load = ((word >> 22) & 1) != 0;
+    if (opc == 3 || (!Vector && opc == 1 && (!load || no_allocate))) {
+        return Lowered::kUndefined;  // STGP and the 64-bit LDPSW slots are not ARMv8.0
+    }
     const bool writeback = !no_allocate && mode != 2;
-    const bool postindex = !no_allocate && mode == 1;
-    const unsigned size = opc == 2 ? 3 : 2;
+    const bool postindex = mode == 1;
+    const unsigned size = Vector ? opc + 2 : opc == 2 ? 3 : 2;
     const auto offset = static_cast<std::int64_t>(SignExtend(f('i'), 7) << size);
     const auto base = b.ReadXsp(f('n'));
     const auto address = Offset(b, base, postindex ? 0 : offset);
-    if (load) {
+    if constexpr (Vector) {
+        if (load) {
+            const auto [low, high] = b.LoadPairV(address, 1u << size);
+            // For the constrained-unpredictable Vt == Vt2 case, use the interpreter's order.
+            b.WriteV(f('t'), low);
+            b.WriteV(f('u'), high);
+        } else {
+            b.StorePairV(address, 1u << size, b.ReadV(f('t')), b.ReadV(f('u')));
+        }
+    } else if (load) {
         const auto [low, high] = b.LoadPair(address, size, opc == 1 ? 2u : 1u);
         // Match the original interpreter's order for constrained-unpredictable register overlap.
         b.WriteX(f('u'), high);
@@ -757,18 +822,18 @@ Lowered GeneralPair(B& b, Op op, std::uint32_t word) {
 }
 
 template <class B>
-Lowered LowerMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+Lowered LowerGeneralMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (ClassifyGeneralMemory(op)) {
         case GeneralMemoryForm::kHint:
             return Lowered::kDone;
         case GeneralMemoryForm::kLiteral:
-            return LoadLiteral(b, op, word, pc);
+            return LoadLiteral<false>(b, op, word, pc);
         case GeneralMemoryForm::kImmediate:
-            return GeneralImmediate(b, op, word);
+            return MemoryImmediate<false>(b, op, word);
         case GeneralMemoryForm::kRegisterOffset:
-            return GeneralRegisterOffset(b, op, word);
+            return MemoryRegisterOffset<false>(b, op, word);
         case GeneralMemoryForm::kPair:
-            return GeneralPair(b, op, word);
+            return MemoryPair<false>(b, op, word);
         case GeneralMemoryForm::kOther:
             return Lowered::kOther;
     }
@@ -776,15 +841,37 @@ Lowered LowerMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
 }
 
 template <class B>
-Lowered ThreadRegister(B& b, Op op, std::uint32_t word) {
+Lowered LowerVectorMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+    switch (ClassifyVectorMemory(op)) {
+        case VectorMemoryForm::kLiteral:
+            return LoadLiteral<true>(b, op, word, pc);
+        case VectorMemoryForm::kImmediate:
+            return MemoryImmediate<true>(b, op, word);
+        case VectorMemoryForm::kRegisterOffset:
+            return MemoryRegisterOffset<true>(b, op, word);
+        case VectorMemoryForm::kPair:
+            return MemoryPair<true>(b, op, word);
+        case VectorMemoryForm::kOther:
+            return Lowered::kOther;
+    }
+    return Lowered::kOther;
+}
+
+template <class B>
+Lowered SystemRegister(B& b, Op op, std::uint32_t word) {
     constexpr auto writable = SystemRegisterEncoding(3, 3, 13, 0, 2);
     constexpr auto read_only = SystemRegisterEncoding(3, 3, 13, 0, 3);
+    constexpr auto dczid = SystemRegisterEncoding(3, 3, 0, 0, 7);
     const auto system_reg = (word >> 5) & 0x7fff;
+    const auto general_reg = word & 31;
+    if (op == Op::MRS && system_reg == dczid) {
+        b.WriteX(general_reg, b.Const(SEM_DCZID_EL0));
+        return Lowered::kDone;
+    }
     if (system_reg != writable && system_reg != read_only) {
         return Lowered::kOther;
     }
 
-    const auto general_reg = word & 31;
     if (op == Op::MRS) {
         b.WriteX(general_reg, b.ReadThreadPointer(system_reg == read_only));
     } else if (system_reg == writable) {
@@ -796,14 +883,135 @@ Lowered ThreadRegister(B& b, Op op, std::uint32_t word) {
 }
 
 template <class B>
-Lowered LowerRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
+void WriteVector(B& b, unsigned reg, bool q, const typename B::Vector& value) {
+    b.WriteV(reg, q ? value : b.Call(BIWA_SEM(sem_vector_low64), value));
+}
+
+template <class B>
+Lowered VectorCopy(B& b, Op op, std::uint32_t word) {
+    const unsigned imm5 = (word >> 16) & 31;
+    if ((imm5 & 15) == 0) {
+        return Lowered::kUndefined;
+    }
+    const auto size = static_cast<unsigned>(std::countr_zero(imm5));
+    const unsigned lane = imm5 >> (size + 1);
+    const bool q = ((word >> 30) & 1) != 0;
+    const unsigned n = (word >> 5) & 31;
+    const unsigned d = word & 31;
+
+    switch (op) {
+        case Op::DUP_elt_1:
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves),
+                                b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(n), size, lane), 0u));
+            break;
+        case Op::DUP_elt_2:
+        case Op::DUP_gen: {
+            if (size == 3 && !q) {
+                return Lowered::kUndefined;
+            }
+            const auto source = op == Op::DUP_gen ? b.ReadX(n)
+                                                 : b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(n), size, lane);
+            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_dup), source, size));
+            break;
+        }
+        case Op::SMOV:
+        case Op::UMOV: {
+            const bool sign = op == Op::SMOV;
+            if (sign ? size > (q ? 2u : 1u) : q ? size != 3 : size == 3) {
+                return Lowered::kUndefined;
+            }
+            const auto element = b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(n), size, lane);
+            const auto value = sign ? b.Call(BIWA_SEM(sem_sign_extend), element, 8u << size) : element;
+            b.WriteX(d, b.Call(BIWA_SEM(sem_width), q, value));
+            break;
+        }
+        case Op::INS_gen:
+        case Op::INS_elt: {
+            const unsigned from = ((word >> 11) & 15) >> size;
+            const auto value = op == Op::INS_gen ? b.ReadX(n)
+                                                : b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(n), size, from);
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_insert), b.ReadV(d), size, lane, value));
+            break;
+        }
+        default:
+            return Lowered::kOther;
+    }
+    return Lowered::kDone;
+}
+
+template <class B>
+Lowered VectorImmediate(B& b, std::uint32_t word) {
+    const unsigned o = (word >> 29) & 1;
+    const unsigned cmode = (word >> 12) & 15;
+    const bool q = ((word >> 30) & 1) != 0;
+    const unsigned d = word & 31;
+    if (cmode == 15 && o != 0 && !q) {
+        return Lowered::kUndefined;
+    }
+    const unsigned imm8 = (((word >> 16) & 7) << 5) | ((word >> 5) & 31);
+    const bool logical = (cmode & 1) != 0 && cmode < 12;
+    const auto bits = sem_simd_expand_imm(o, cmode, imm8);
+    const auto pattern = !logical && o != 0 && cmode < 14 ? ~bits : bits;
+    const auto expanded = b.Call(BIWA_SEM(sem_vector_halves), pattern, pattern);
+    if (logical) {
+        const auto zero = b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u);
+        WriteVector(b, d, q,
+                    b.Call(BIWA_SEM(sem_vector_logic), o == 0 ? SEM_VORR : SEM_VBIC, b.ReadV(d), expanded, zero));
+    } else {
+        WriteVector(b, d, q, expanded);
+    }
+    return Lowered::kDone;
+}
+
+template <class B>
+Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
+    const bool q = ((word >> 30) & 1) != 0;
+    const unsigned d = word & 31;
+    const unsigned n = (word >> 5) & 31;
+    switch (op) {
+        case Op::DUP_elt_1:
+        case Op::DUP_elt_2:
+        case Op::DUP_gen:
+        case Op::UMOV:
+        case Op::SMOV:
+        case Op::INS_gen:
+        case Op::INS_elt:
+            return VectorCopy(b, op, word);
+        case Op::MOVI:
+        case Op::FMOV_2:
+            return VectorImmediate(b, word);
+        case Op::AND_asimd:
+        case Op::BIC_asimd_reg:
+        case Op::ORR_asimd_reg:
+        case Op::ORN_asimd:
+        case Op::EOR_asimd:
+        case Op::BSL:
+        case Op::BIT:
+        case Op::BIF: {
+            // The SEM_V* enumeration follows the three encoding bits.
+            const unsigned kind = ((word >> 27) & 4) | ((word >> 22) & 3);
+            const auto old = kind >= SEM_VBSL ? b.ReadV(d) : b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u);
+            WriteVector(b, d, q,
+                        b.Call(BIWA_SEM(sem_vector_logic), kind, b.ReadV(n), b.ReadV((word >> 16) & 31), old));
+            return Lowered::kDone;
+        }
+        case Op::NOT:
+            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_not), b.ReadV(n)));
+            return Lowered::kDone;
+        default:
+            return Lowered::kOther;
+    }
+}
+
+template <class B>
+Lowered LowerGeneralRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (op) {
         case Op::HINT:
             // BTI, BTI c, BTI j and BTI jc are hints in Biwa's unguarded guest code mappings.
             return (word & UINT32_C(0xffffff3f)) == UINT32_C(0xd503241f) ? Lowered::kDone : Lowered::kOther;
         case Op::MRS:
         case Op::MSR_reg:
-            return ThreadRegister(b, op, word);
+            return SystemRegister(b, op, word);
         case Op::ADR:
         case Op::ADRP:
             return PcRelative(b, op, word, pc);
@@ -904,7 +1112,10 @@ Lowered LowerRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
 // Lowers register forms without instantiating any memory operations.
 template <class B>
 Lowered LowerRegisters(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
-    const auto lowered = lowering_detail::LowerRegisterForm(b, op, word, pc);
+    auto lowered = lowering_detail::LowerGeneralRegisterForm(b, op, word, pc);
+    if (lowered == Lowered::kOther) {
+        lowered = lowering_detail::LowerVectorRegisterForm(b, op, word);
+    }
     if (lowered == Lowered::kDone) {
         b.Commit();
     }
@@ -913,7 +1124,15 @@ Lowered LowerRegisters(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
 
 template <class B>
 Lowered LowerMemory(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
-    const auto lowered = lowering_detail::LowerMemoryForm(b, op, word, pc);
+    auto lowered = lowering_detail::LowerGeneralMemoryForm(b, op, word, pc);
+    if (lowered == Lowered::kOther) {
+        lowered = lowering_detail::LowerVectorMemoryForm(b, op, word, pc);
+    }
+    if (op == Op::DC_ZVA) {
+        const auto address = b.Call(BIWA_SEM(sem_align_down), b.ReadX(word & 31), SEM_DC_ZVA_BYTES);
+        b.Zero(address, SEM_DC_ZVA_BYTES);
+        lowered = Lowered::kDone;
+    }
     if (lowered == Lowered::kDone) {
         b.Commit();
     }

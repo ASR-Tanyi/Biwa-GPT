@@ -199,12 +199,27 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                                   kIndent, GuestPc(pc), kIndent, a64::Field(*op, word, 'i'));
             return source;
         }
+        if (op == Op::MRS && a64::ReadsSystemCounter(word)) {
+            source += std::format(
+                "{}if (!biwa_nso_read_counter(c, ctx, {})) {{\n"
+                "{}    c->pc = {};\n"
+                "{}    return BIWA_NSO_UNSUPPORTED_INSTRUCTION;\n"
+                "{}}}\n",
+                kIndent, word & 31, kIndent, GuestPc(pc), kIndent, kIndent);
+            continue;
+        }
         if (word != 0xd503201f) {  // NOP
             const bool memory = op && a64::IsCheckedMemory(*op);
             const auto code = !op ? std::expected<std::string, IntegerEmitError>(std::unexpected(IntegerEmitError::kUnsupported))
                             : memory ? EmitMemory(*op, word, pc, "        ")
                                      : EmitInteger(*op, word, pc, kIndent, "ctx->base");
             if (!code) {
+                if (op && code.error() == IntegerEmitError::kUnsupported && port.fallback_on_unsupported) {
+                    return source + std::format(
+                        "{}c->pc = {};\n"
+                        "{}return ctx->fallback ? ctx->fallback(c, ctx, true) : BIWA_NSO_UNSUPPORTED_INSTRUCTION;\n}}\n",
+                        kIndent, GuestPc(pc), kIndent);
+                }
                 const auto kind = code.error() == IntegerEmitError::kInvalidEncoding
                                       ? "invalid instruction encoding" : "unsupported instruction";
                 const auto name = op ? a64::Info(*op).name : "unknown encoding";

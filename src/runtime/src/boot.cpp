@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <iterator>
 #include <map>
@@ -34,6 +35,8 @@ constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
 constexpr std::uint64_t kHeapGranularity = 2 * 1024 * 1024;
 constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
 constexpr std::uint16_t kSvcSetHeapSize = 0x01;
+constexpr std::uint16_t kSvcSetMemoryPermission = 0x02;
+constexpr std::uint16_t kSvcSetMemoryAttribute = 0x03;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcCloseHandle = 0x16;
 constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
@@ -43,8 +46,10 @@ constexpr std::uint16_t kSvcGetThreadId = 0x25;
 constexpr std::uint16_t kSvcOutputDebugString = 0x27;
 constexpr std::uint16_t kSvcGetInfo = 0x29;
 constexpr std::uint32_t kResultInvalidSize = KernelResult(101);
+constexpr std::uint32_t kResultInvalidAddress = KernelResult(102);
 constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
 constexpr std::uint32_t kResultInvalidCurrentMemory = KernelResult(106);
+constexpr std::uint32_t kResultInvalidNewMemoryPermission = KernelResult(108);
 constexpr std::uint32_t kResultInvalidCombination = KernelResult(116);
 constexpr std::uint32_t kResultInvalidEnumValue = KernelResult(120);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
@@ -57,7 +62,14 @@ struct Execution {
     Ipc ipc;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
+    std::chrono::steady_clock::time_point counter_start = std::chrono::steady_clock::now();
 };
+
+std::uint64_t ReadCounter(void* state) {
+    using namespace std::chrono;
+    using GuestTicks = duration<std::uint64_t, std::ratio<1, SEM_CNTFRQ_EL0>>;
+    return duration_cast<GuestTicks>(steady_clock::now() - static_cast<Execution*>(state)->counter_start).count();
+}
 
 bool ReadGuest(void* state, std::uint64_t address, void* out, std::size_t size) {
     return static_cast<Execution*>(state)->memory.Read(address, {static_cast<std::byte*>(out), size});
@@ -113,12 +125,50 @@ BiwaNsoResult QueryMemory(BiwaCpu& cpu, GuestMemory& memory) {
     const auto mapping = memory.Query(cpu.x[2]);
     const SvcMemoryInfo output{
         .address = mapping.address, .size = mapping.size, .type = static_cast<std::uint32_t>(mapping.type),
+        .attributes = mapping.attributes,
         .permissions = static_cast<std::uint32_t>(mapping.access),
     };
     const bool written = memory.Write(cpu.x[0], std::as_bytes(std::span(&output, 1)));
     cpu.x[0] = written ? 0 : kResultInvalidPointer;
     cpu.x[1] = 0;  // PageInfo.
     return BIWA_NSO_OK;
+}
+
+std::uint32_t SetMemoryProtection(const BiwaCpu& cpu, GuestMemory& memory, bool attribute) {
+    const auto address = cpu.x[0];
+    const auto size = cpu.x[1];
+    const auto value = static_cast<std::uint32_t>(cpu.x[2]);
+    if (address % kBootStackPageSize != 0) {
+        return kResultInvalidAddress;
+    }
+    if (size == 0 || size % kBootStackPageSize != 0) {
+        return kResultInvalidSize;
+    }
+    if (address >= kAddressSpaceSize || size > kAddressSpaceSize - address ||
+        !std::in_range<std::size_t>(size)) {
+        return kResultInvalidCurrentMemory;
+    }
+    std::optional<GuestAccess> access;
+    bool lock = false;
+    if (attribute) {
+        const auto mask = value;
+        const auto attrs = static_cast<std::uint32_t>(cpu.x[3]);
+        if ((mask & ~kPermissionLocked) != 0 || attrs != mask) {
+            return kResultInvalidCombination;
+        }
+        lock = (attrs & kPermissionLocked) != 0;
+    } else {
+        if (value != 0 && value != 1 && value != 3) {
+            return kResultInvalidNewMemoryPermission;
+        }
+        access = static_cast<GuestAccess>(value);
+    }
+    switch (memory.UpdateCodeDataProtection(address, static_cast<std::size_t>(size), access, lock)) {
+        case GuestProtectionResult::kOk: return 0;
+        case GuestProtectionResult::kInvalidRange: return kResultInvalidCurrentMemory;
+        case GuestProtectionResult::kOutOfMemory: return kResultOutOfMemory;
+    }
+    return kResultInvalidCurrentMemory;
 }
 
 std::uint32_t OutputDebugString(const GuestMemory& memory, std::ostream* output, std::uint64_t address,
@@ -223,6 +273,10 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
     switch (number) {
         case kSvcSetHeapSize:
             return SetHeapSize(*cpu, execution.memory);
+        case kSvcSetMemoryPermission:
+        case kSvcSetMemoryAttribute:
+            cpu->x[0] = SetMemoryProtection(*cpu, execution.memory, number == kSvcSetMemoryAttribute);
+            return BIWA_NSO_OK;
         case kSvcQueryMemory:
             return QueryMemory(*cpu, execution.memory);
         case kSvcCloseHandle: {
@@ -301,6 +355,13 @@ BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t w
             cpu.pc += 4;
         }
         return result;
+    }
+    if (*op == Op::MRS && a64::ReadsSystemCounter(word)) {
+        if (!biwa_nso_read_counter(&cpu, &context, word & 31)) {
+            return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
+        }
+        cpu.pc += 4;
+        return BIWA_NSO_OK;
     }
     // The original interpreter can access host memory. Only delegate control flow.
     if (IsControlStep(*op)) {
@@ -563,6 +624,14 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
     if (!main) {
         return std::unexpected(main.error());
     }
+    if (!options.apply_main_relocations &&
+        (options.run_main_initializers || !options.companions.empty() || !options.imports.empty() ||
+         std::ranges::any_of(main->module.relocations, [](const auto& relocation) {
+             return relocation.type != lift::kRelocRelative;
+         }))) {
+        return Fail(Errc::kInvalidArgument,
+                    "guest relocation requires a standalone main with relative relocations and guest initialization");
+    }
     std::vector<LoadedImage> images;
     images.reserve(options.companions.size() + 1);
     images.push_back(std::move(*main));
@@ -605,7 +674,7 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
     if (!imports) {
         return std::unexpected(imports.error());
     }
-    for (const auto& image : images) {
+    for (const auto& image : std::span(images).subspan(options.apply_main_relocations ? 0 : 1)) {
         BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, image, *imports, exports));
     }
     for (auto image = images.rbegin(); image != images.rend(); ++image) {
@@ -675,6 +744,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
         .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
         .supervisor_call = SupervisorCall,
+        .read_counter = ReadCounter,
     };
     std::vector<BiwaNsoLoadedModule> modules;
     modules.reserve(options.companions.size() + 1);

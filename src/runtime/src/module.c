@@ -206,3 +206,11 @@ BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t numbe
     }
     return result;
 }
+
+bool biwa_nso_read_counter(BiwaCpu* cpu, const BiwaNsoContext* context, unsigned reg) {
+    if (!context->read_counter || reg > 31) {
+        return false;
+    }
+    sem_set_x(cpu, reg, context->read_counter(context->state));
+    return true;
+}

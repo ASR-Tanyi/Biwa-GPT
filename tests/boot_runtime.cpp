@@ -52,6 +52,28 @@ bool TestPermissions() {
         std::cerr << "Overlapping and out-of-range accesses must leave the mapping intact\n";
         return false;
     }
+    using biwa::runtime::GuestMemoryType;
+    using biwa::runtime::GuestProtectionResult;
+    constexpr std::uint64_t base = 0x4000;
+    constexpr auto page = biwa::runtime::kBootStackPageSize;
+    const auto middle = base + page;
+    if (!guest.Map(base, 3 * page, kReadWrite, {}, GuestMemoryType::kCodeData) ||
+        !guest.Write(middle, data) ||
+        guest.UpdateCodeDataProtection(middle, page, GuestAccess::kRead, false) != GuestProtectionResult::kOk ||
+        guest.UpdateCodeDataProtection(middle, page, {}, true) != GuestProtectionResult::kOk ||
+        guest.UpdateCodeDataProtection(middle, page, kReadWrite, false) != GuestProtectionResult::kInvalidRange ||
+        guest.UpdateCodeDataProtection(base, 2 * page, GuestAccess::kRead, false) != GuestProtectionResult::kInvalidRange ||
+        guest.Write(middle, data) || !guest.Write(base, data) || !guest.Write(middle + page, data) ||
+        !guest.Read(middle, observed) || observed != data) {
+        std::cerr << "RELRO protection must preserve bytes and neighboring mappings and reject further writes\n";
+        return false;
+    }
+    const auto relro = guest.Query(middle);
+    if (relro.address != middle || relro.size != page || relro.access != GuestAccess::kRead ||
+        relro.attributes != biwa::runtime::kPermissionLocked) {
+        std::cerr << "The memory query must report RELRO attributes and boundaries\n";
+        return false;
+    }
     return true;
 }
 
@@ -846,7 +868,7 @@ bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem
     constexpr Case cases[] = {
         {0xf9400004, BIWA_NSO_MEMORY_FAULT, 40},  // ldr x4, [x0]
         {0xf8408404, BIWA_NSO_MEMORY_FAULT, 40},  // ldr x4, [x0], #8
-        {0x3dc00044, BIWA_NSO_UNSUPPORTED_INSTRUCTION, 0},  // ldr q4, [x2]
+        {0x4c407044, BIWA_NSO_UNSUPPORTED_INSTRUCTION, 0},  // ld1 {v4.16b}, [x2]
     };
     for (const auto& [word, result, fault] : cases) {
         std::memcpy(image->data() + kFileOffset, &word, sizeof(word));

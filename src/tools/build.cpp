@@ -469,7 +469,8 @@ std::string LiftKey(const lift::PortRevision& port, const std::string& lifter_di
     }
     const auto key = Json::array({lifter_digest, port.module, ToHex(port.build_id), ToHex(port.sha256), entry,
                                   port.entries, bindings(port.hooks), bindings(port.takeovers),
-                                  bindings(port.symbol_takeovers), patches, ranges, tables}).dump();
+                                  bindings(port.symbol_takeovers), patches, ranges, tables,
+                                  port.fallback_on_unsupported}).dump();
     return ToHex(Sha256Of(std::as_bytes(std::span(key))));
 }
 
@@ -576,6 +577,12 @@ void GenerateLauncherInputs(const Workspace& workspace, const lift::PortRuntime&
     }
     if (runtime.run_main_initializers) {
         source += std::format("    options.run_main_initializers = {};\n", *runtime.run_main_initializers);
+    }
+    if (runtime.apply_main_relocations) {
+        source += std::format("    options.apply_main_relocations = {};\n", *runtime.apply_main_relocations);
+    }
+    if (runtime.main_thread_handle) {
+        source += std::format("    options.identity.thread_handle = UINT32_C({});\n", *runtime.main_thread_handle);
     }
     source += "}\n\n}  // namespace biwa::game\n";
     WriteTextIfChanged(output, source);

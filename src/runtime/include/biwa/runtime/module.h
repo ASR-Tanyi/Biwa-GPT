@@ -51,6 +51,7 @@ struct BiwaNsoContext {
        BIWA_NSO_SUPERVISOR_CALL to report an unhandled or terminal SVC. */
     BiwaNsoResult (*supervisor_call)(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
     uint64_t* block_budget; /* Set by the dispatcher while running compiled blocks. */
+    uint64_t (*read_counter)(void* state); /* Monotonic guest system ticks at 19.2 MHz. */
 };
 
 static inline bool biwa_nso_next_block(BiwaNsoContext* ctx) {
@@ -108,7 +109,7 @@ BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, Biwa
 /* Standalone zero-based execution for existing module fixtures. */
 BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t return_pc, uint64_t max_blocks);
 
-/* Scalar general-register memory operations, including ordered and exclusive forms. For a
+/* Checked general-register, SIMD/FP, ordered and exclusive accesses and DC ZVA. For a
    literal load, cpu->pc is its guest instruction address. This helper leaves the PC unchanged.
    Memory callbacks validate the complete span and leave guest memory unchanged on failure. */
 bool biwa_nso_is_load_store(uint32_t word);
@@ -117,6 +118,7 @@ BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* context, uint32_
 BiwaNsoResult biwa_nso_ordered_access(BiwaCpu* cpu, BiwaNsoContext* ctx, bool store, bool exclusive, bool pair,
                                       unsigned rn, unsigned rt, unsigned rt2, unsigned rs, unsigned bytes);
 BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
+bool biwa_nso_read_counter(BiwaCpu* cpu, const BiwaNsoContext* context, unsigned reg);
 
 #ifdef __cplusplus
 }

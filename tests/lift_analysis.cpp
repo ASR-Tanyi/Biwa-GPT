@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 
 #include "biwa/lift/emitter.h"
 
@@ -125,12 +126,31 @@ bool CheckLibnxText() {
     return true;
 }
 
+bool CheckUnsupportedFallback() {
+    const auto module = MakeText(std::array<std::uint32_t, 3>{0xd2800020, 0x6e22ac20, kRet});
+    const auto analysis = Analyze(module, SeedEntries(module));  // MOV X0, 1; UMINP; RET.
+    PortRevision port;
+    try {
+        (void)EmitModule(module, analysis, port);
+        std::cerr << "Strict lifting must reject unported instructions\n";
+        return false;
+    } catch (const std::runtime_error&) {
+        port.fallback_on_unsupported = true;
+    }
+    const auto source = EmitModule(module, analysis, port);
+    const auto write = source.find("c->x[0] =");
+    const auto pc = source.find("c->pc = ctx->base + UINT64_C(0x4)");
+    const auto fallback = source.find("ctx->fallback(c, ctx, true)");
+    return write < pc && pc < fallback && fallback != std::string::npos;
+}
+
 }  // namespace
 
 int main() {
     constexpr std::uint32_t adrp_x0 = 0x90000000;
     constexpr std::uint32_t add_x0 = 0x91040001;  // ADD X1, X0, #0x100
     return CheckReturnAddress() && CheckChunkEmission() && CheckHintsAndPatches() && CheckLibnxText() &&
+           CheckUnsupportedFallback() &&
            CheckAddress({adrp_x0, add_x0, kRet}, 0x100, true) &&
            CheckAddress({adrp_x0, 0xd2800000, add_x0, kRet}, 0x100, false) &&  // MOVZ X0
            CheckAddress({adrp_x0, 0xf9400040, add_x0, kRet}, 0x100, false) &&  // LDR X0

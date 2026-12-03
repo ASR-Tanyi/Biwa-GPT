@@ -2014,8 +2014,10 @@ StepResult System(BiwaCpu& cpu, Op op, std::uint32_t word) {
 
 StepResult Execute(BiwaCpu& cpu, Op op, std::uint32_t word, bool& branched) {
     CpuBackend backend{{&cpu}};
-    const auto memory = LowerMemory(backend, op, word, cpu.pc);
-    switch (memory == Lowered::kOther ? LowerRegisters(backend, op, word, cpu.pc) : memory) {
+    // Keep the existing vector implementation as a reference for generated C.
+    const auto memory = lowering_detail::LowerGeneralMemoryForm(backend, op, word, cpu.pc);
+    switch (memory == Lowered::kOther ? lowering_detail::LowerGeneralRegisterForm(backend, op, word, cpu.pc)
+                                     : memory) {
         case Lowered::kDone:
             return StepResult::kOk;
         case Lowered::kUndefined:

@@ -78,6 +78,51 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
     return base;
 }
 
+GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
+    std::uint64_t address, std::size_t size, std::optional<GuestAccess> access, bool lock) {
+    const auto region = Find(address, size, GuestAccess::kNone);
+    if (size == 0 || region == regions_.end() || region->second.type != GuestMemoryType::kCodeData ||
+        (access && (region->second.attributes & kPermissionLocked) != 0)) {
+        return GuestProtectionResult::kInvalidRange;
+    }
+    const auto& current = region->second;
+    const auto begin = region->first;
+    const auto end = address + size;
+    const auto permissions = access.value_or(current.access);
+    const auto attributes = current.attributes | (lock ? kPermissionLocked : 0u);
+    if (permissions == current.access && attributes == current.attributes) {
+        return GuestProtectionResult::kOk;
+    }
+    if (begin == address && end == current.end) {
+        auto& same_region = regions_.find(begin)->second;
+        same_region.access = permissions;
+        same_region.attributes = attributes;
+    } else {
+        // Allocate all pieces before replacing the original mapping.
+        Regions replacement;
+        const auto add = [&](std::uint64_t first, std::uint64_t last, GuestAccess flags, std::uint32_t attrs) {
+            if (first != last) {
+                replacement.emplace(first, Region{
+                    .end = last, .access = flags, .type = current.type,
+                    .bytes = std::vector(current.bytes.begin() + (first - begin), current.bytes.begin() + (last - begin)),
+                    .attributes = attrs,
+                });
+            }
+        };
+        try {
+            add(begin, address, current.access, current.attributes);
+            add(address, end, permissions, attributes);
+            add(end, current.end, current.access, current.attributes);
+        } catch (const std::bad_alloc&) {
+            return GuestProtectionResult::kOutOfMemory;
+        }
+        regions_.erase(region);
+        regions_.merge(replacement);
+    }
+    InvalidateReservation(address, size);
+    return GuestProtectionResult::kOk;
+}
+
 GuestMapping GuestMemory::Query(std::uint64_t address) const {
     if (address_limit_ != 0 && address >= address_limit_) {
         return {address_limit_, std::uint64_t{0} - address_limit_, GuestAccess::kNone, GuestMemoryType::kReserved};
@@ -88,7 +133,7 @@ GuestMapping GuestMemory::Query(std::uint64_t address) const {
         const auto region = std::prev(next);
         const auto& info = region->second;
         if (address < info.end) {
-            return {region->first, info.end - region->first, info.access, info.type};
+            return {region->first, info.end - region->first, info.access, info.type, info.attributes};
         }
         start = info.end;
     }

@@ -501,6 +501,9 @@ static inline uint64_t sem_sign_extend(uint64_t value, unsigned bits) {
 
 /* An address: base + offset (an immediate, or an extended and scaled index), modulo 2^64. */
 static inline uint64_t sem_address(uint64_t base, uint64_t offset) { return base + offset; }
+static inline uint64_t sem_align_down(uint64_t address, unsigned alignment) {
+    return address & ~(uint64_t)(alignment - 1);
+}
 
 /* Extend a zero-filled scalar load. `size` is log2(bytes). `opc` is 1 for a zero-extended
    result, 2 for sign-extension to 64 bits, or 3 for sign-extension to 32 bits. */
@@ -634,6 +637,7 @@ static inline void sem_barrier(unsigned crm) {
 /* The console's Cortex-A57 values of the identification registers EL0 can read. */
 #define SEM_CTR_EL0 0x8444C004u  /* 64-byte cache lines */
 #define SEM_DCZID_EL0 4u         /* DC ZVA zeroes 64 bytes */
+#define SEM_DC_ZVA_BYTES (4u << SEM_DCZID_EL0)
 #define SEM_CNTFRQ_EL0 19200000u /* the system counter runs at 19.2 MHz */
 /* FPCR keeps AHP, DN, FZ, RMode, Stride and Len; the A57 has no FP exception traps (RAZ/WI). */
 #define SEM_FPCR_MASK 0x07F70000u
@@ -641,8 +645,8 @@ static inline void sem_barrier(unsigned crm) {
 
 /* DC ZVA: zero the 64-byte block holding `address`. */
 static inline void sem_dc_zva(uint64_t address) {
-    const uint64_t zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    sem_copy_out(address & ~(uint64_t)63, zeros, sizeof(zeros));
+    const uint8_t zeros[SEM_DC_ZVA_BYTES] = {0};
+    sem_copy_out(address & ~(uint64_t)(SEM_DC_ZVA_BYTES - 1), zeros, sizeof(zeros));
 }
 
 /* ---- Exclusives, load-acquire and store-release ---- */
@@ -1518,6 +1522,55 @@ static inline uint64_t sem_fp_from_half(BiwaCpu* cpu, bool dbl, uint64_t h) {
 
 /* ---- Advanced SIMD: registers and lanes ---- */
 
+/* The value used by typed lowering. The CPU's byte representation and ABI stay unchanged.
+   The supported hosts and guest data are little-endian. */
+typedef uint64_t SemVector __attribute__((vector_size(16)));
+
+static inline SemVector sem_vector_from_bytes(const void* data, unsigned bytes) {
+    SemVector value = {0, 0};
+    __builtin_memcpy(&value, data, bytes);
+    return value;
+}
+
+static inline SemVector sem_read_v(const BiwaCpu* cpu, unsigned reg) {
+    return sem_vector_from_bytes(cpu->v[reg], 16);
+}
+
+static inline void sem_write_v(BiwaCpu* cpu, unsigned reg, SemVector value) {
+    __builtin_memcpy(cpu->v[reg], &value, 16);
+}
+
+static inline SemVector sem_vector_halves(uint64_t low, uint64_t high) {
+    const SemVector value = {low, high};
+    return value;
+}
+
+static inline SemVector sem_vector_low64(SemVector value) {
+    return sem_vector_halves(value[0], 0);
+}
+
+static inline SemVector sem_vector_dup(uint64_t value, unsigned size) {
+    const unsigned bits = 8u << size;
+    const uint64_t repeated = sem_replicate(value & (UINT64_MAX >> (64 - bits)), bits);
+    return sem_vector_halves(repeated, repeated);
+}
+
+static inline uint64_t sem_vector_extract(SemVector value, unsigned size, unsigned lane) {
+    const unsigned bits = 8u << size;
+    const unsigned offset = lane * bits;
+    return (value[offset >> 6] >> (offset & 63)) & (UINT64_MAX >> (64 - bits));
+}
+
+static inline SemVector sem_vector_insert(SemVector old, unsigned size, unsigned lane, uint64_t value) {
+    const unsigned bits = 8u << size;
+    const unsigned offset = lane * bits;
+    const unsigned half = offset >> 6;
+    const unsigned shift = offset & 63;
+    const uint64_t mask = UINT64_MAX >> (64 - bits);
+    old[half] = (old[half] & ~(mask << shift)) | ((value & mask) << shift);
+    return old;
+}
+
 /* A copy of a vector register: sources are copied first, so the destination may be one of them. */
 typedef struct SemVec {
     uint8_t b[16];
@@ -1722,6 +1775,21 @@ static inline void sem_movi(BiwaCpu* cpu, bool q, unsigned op, unsigned cmode, u
 }
 
 enum { SEM_VAND, SEM_VBIC, SEM_VORR, SEM_VORN, SEM_VEOR, SEM_VBSL, SEM_VBIT, SEM_VBIF };
+
+static inline SemVector sem_vector_logic(unsigned op, SemVector a, SemVector b, SemVector old) {
+    switch (op) {
+        case SEM_VAND: return a & b;
+        case SEM_VBIC: return a & ~b;
+        case SEM_VORR: return a | b;
+        case SEM_VORN: return a | ~b;
+        case SEM_VEOR: return a ^ b;
+        case SEM_VBSL: return (old & a) | (~old & b);
+        case SEM_VBIT: return (b & a) | (~b & old);
+        default:       return (~b & a) | (b & old);  /* BIF */
+    }
+}
+
+static inline SemVector sem_vector_not(SemVector value) { return ~value; }
 
 /* AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF (vector, register). */
 static inline void sem_vlogic(BiwaCpu* cpu, unsigned op, bool q, unsigned d, unsigned n, unsigned m) {

@@ -5,55 +5,73 @@
 
 #include <switch.h>
 
-int __system_argc;
-char** __system_argv;
+size_t __nx_heap_size = 0x200000;
+u32 __nx_applet_type = AppletType_None;
+u32 __nx_fs_num_sessions = 1;
 
-// Use libnx's CRT entry and SVC stubs with a minimal initialization routine.
-void __libnx_init(void* context, Handle thread, void* return_address) {
-    (void)context;
-    (void)thread;
-    (void)return_address;
+extern const char __relro_start[];
+static unsigned constructors;
+
+__attribute__((constructor)) static void constructed(void) {
+    ++constructors;
 }
 
-void __libnx_exception_entry(void) {
-    svcExitProcess();
+static bool check_boot(void) {
+    u64 program_id, thread_id, time;
+    MemoryInfo info;
+    u32 page_info;
+    return constructors == 1 &&
+           R_SUCCEEDED(svcGetInfo(&program_id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+           program_id == UINT64_C(0x42) &&
+           R_SUCCEEDED(svcGetThreadId(&thread_id, envGetMainThreadHandle())) && thread_id != 0 &&
+           R_SUCCEEDED(svcQueryMemory(&info, &page_info, (u64)__relro_start)) &&
+           info.perm == Perm_R && (info.attr & MemAttr_IsPermissionLocked) != 0 &&
+           R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &time)) && time != 0;
 }
 
-void exit(int status) {
-    static const char passed[] = "Biwa libnx kernel probe passed\n";
-    static const char failed[] = "Biwa libnx kernel probe failed\n";
-    if (status == EXIT_SUCCESS) {
-        (void)svcOutputDebugString(passed, sizeof(passed) - 1);
-    } else {
-        (void)svcOutputDebugString(failed, sizeof(failed) - 1);
+static bool check_libc(void) {
+    static const char input[] =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        "The probe checks each byte copied by newlib into the guest heap."
+        "Libnx initialized the process before the CRT called main.";
+    char* buffer = malloc(sizeof(input));
+    if (buffer == NULL) {
+        return false;
     }
-    svcExitProcess();
+    MemoryInfo info;
+    u32 page_info;
+    bool ok = R_SUCCEEDED(svcQueryMemory(&info, &page_info, (u64)buffer)) &&
+              info.type == MemType_Heap && info.perm == Perm_Rw;
+    const volatile char* observed = buffer;
+    memset(buffer, 'Z', sizeof(input));
+    for (size_t i = 0; i < sizeof(input); ++i) {
+        ok &= observed[i] == 'Z';
+    }
+    memcpy(buffer, input, sizeof(input));
+    for (size_t i = 0; i < sizeof(input); ++i) {
+        ok &= observed[i] == input[i];
+    }
+    free(buffer);
+    return ok;
 }
 
-// Keep the CRT's memory-fill dependency within the probe's scalar instruction subset.
-void* memset(void* destination, int value, size_t size) {
-    volatile unsigned char* bytes = destination;
-    for (size_t i = 0; i < size; ++i) {
-        bytes[i] = (unsigned char)value;
+static bool check_settings(void) {
+    if (R_FAILED(setInitialize())) {
+        return false;
     }
-    return destination;
+    u64 language;
+    const Result rc = setGetSystemLanguage(&language);
+    setExit();
+    return R_SUCCEEDED(rc) && language == UINT64_C(0x53552d6e65);  // en-US
 }
 
 int main(void) {
-    u64 id;
-    void* heap;
-    MemoryInfo info;
-    u32 page_info;
-    const u64 heap_size = 0x200000;
-    if (__system_argc != 0 || __system_argv != NULL ||
-        R_FAILED(svcGetInfo(&id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) ||
-        id != UINT64_C(0x42) ||
-        R_FAILED(svcSetHeapSize(&heap, heap_size)) ||
-        R_FAILED(svcQueryMemory(&info, &page_info, (u64)heap)) ||
-        info.addr != (u64)heap || info.size != heap_size || info.type != MemType_Heap || info.perm != Perm_Rw) {
-        return EXIT_FAILURE;
+    static const char passed[] = "Biwa standard libnx probe passed\n";
+    static const char failed[] = "Biwa standard libnx probe failed\n";
+    if (check_boot() && check_libc() && check_settings()) {
+        (void)svcOutputDebugString(passed, sizeof(passed) - 1);
+        return EXIT_SUCCESS;
     }
-    volatile u32* word = heap;
-    *word = 123;
-    return *word == 123 ? EXIT_SUCCESS : EXIT_FAILURE;
+    (void)svcOutputDebugString(failed, sizeof(failed) - 1);
+    return EXIT_FAILURE;
 }

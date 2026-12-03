@@ -24,6 +24,8 @@ struct PortRuntime {
     std::optional<std::uint64_t> stack_size;
     std::optional<std::uint64_t> max_blocks;
     std::optional<bool> run_main_initializers;
+    std::optional<bool> apply_main_relocations;
+    std::optional<std::uint32_t> main_thread_handle;
 };
 
 struct PortRevision {
@@ -34,6 +36,7 @@ struct PortRevision {
     std::map<std::uint64_t, PortBinding> takeovers;
     std::optional<std::uint64_t> entry;
     std::string module = "main";
+    bool fallback_on_unsupported = false;
     std::map<std::string, PortBinding, std::less<>> symbol_takeovers;
     std::vector<BiwaCodePatch> patches;
     AnalysisHints analysis;

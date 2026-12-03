@@ -1,6 +1,6 @@
-# libnx kernel probe
+# Standard libnx startup probe
 
-The probe builds an AArch64 ELF with devkitA64 and libnx, converts it with `elf2nso`, and runs it through the standard Biwa build and launcher. It uses the libnx CRT and SVC stubs. The probe checks the process ID, allocates and queries a 2 MiB heap, and writes and reads a guest word. It returns through the relocated CRT exit address, prints the result with `OutputDebugString`, and issues `ExitProcess`. [libnx](https://github.com/switchbrew/libnx)
+The probe builds an AArch64 ELF with devkitA64 and libnx, converts it with `elf2nso`, and runs it through the standard Biwa build and launcher. It uses the stock libnx CRT, libc, app initialization and teardown. At `main` it checks the constructor count, process and thread identity, RELRO permissions, the system clock, and the `en-US` settings response. It allocates a buffer on the guest heap and verifies every byte written by newlib's `memset` and `memcpy`. It reports the result through `OutputDebugString` and returns through libnx to `ExitProcess`. [libnx startup](https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/init.c)
 
 ## Build on Linux
 
@@ -15,11 +15,11 @@ python3 ports/homebrew/libnx-probe/prepare.py probe
 The success marker goes to standard error and the exit report goes to standard output.
 
 ```text
-Biwa libnx kernel probe passed
+Biwa standard libnx probe passed
 ExitProcess frames=0
 ```
 
-The generator pins the NSO's build ID and SHA-256 in the port profile and workspace manifest. It leaves matching generated files in place. Repeat the build with the same inputs to reuse prepared game data and native objects. Use a fresh output folder if the toolchain produces a different NSO. For a Windows run, copy the generated `probe/libnx-probe` and `probe/workspace` folders into the Windows kit and run the following commands.
+The generator pins the NSO's build ID and SHA-256 in the port profile and workspace manifest. It leaves matching generated files in place. Repeat the build with the same inputs to reuse prepared game data and native objects. Use a fresh output folder when replacing the earlier kernel probe or changing the guest toolchain. For a Windows run, copy the generated `probe/libnx-probe` and `probe/workspace` folders into the Windows kit and run the following commands.
 
 ```powershell
 .\biwa.exe build --port .\probe\libnx-probe --workspace .\probe\workspace --out .\probe\play
@@ -28,6 +28,6 @@ The generator pins the NSO's build ID and SHA-256 in the port profile and worksp
 
 ## Startup scope
 
-The probe supplies a minimal `__libnx_init`, a scalar `memset`, and an `exit` routine. The generated profile skips main initializer scheduling and patches the exact first word of `__nx_dynamic` to `RET`. Biwa applies the guest relocations and zeroes the writable image before handing control to the CRT.
+The guest selects `AppletType_None` and a single filesystem session. Libnx's default app lifecycle opens SM, time and filesystem sessions. The headless time implementation supplies host POSIX time and a monotonic 19.2 MHz counter. Libnx continues with its own defaults when optional firmware, timezone or SD-card requests fail.
 
-A separate settings experiment uses standard libnx application startup and calls `setGetSystemLanguage`. Its executed startup trace reaches `memset`, passes `BTI c`, and stops on `DUP V0.16B, W1`. That observed path provides the next target for SIMD lowering.
+The generated profile gives the guest CRT ownership of relative relocations and initializers. It passes a bootstrap thread handle in X1 and runs the original NSO bytes. The module opts into checked fallback for recognized instructions that Biwa cannot yet lower. Execution reports the guest PC if an unported path is reached.

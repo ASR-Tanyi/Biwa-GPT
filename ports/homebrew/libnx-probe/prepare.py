@@ -22,11 +22,11 @@ def build_probe(devkitpro, work):
     libnx = devkitpro / "libnx"
     elf = work / "libnx-probe.elf"
     nso = work / "main"
-    text = work / "text.bin"
     subprocess.run(
         [
             tool(cross_bin, "aarch64-none-elf-gcc"),
             "-O2", "-g0", "-Wall", "-Wextra", "-fPIE", "-ffunction-sections", "-fdata-sections",
+            "-fno-builtin-memset", "-fno-builtin-memcpy",
             "-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mbranch-protection=bti", "-D__SWITCH__",
             f"-I{libnx / 'include'}", f"-specs={libnx / 'switch.specs'}", "-Wl,--eh-frame-hdr",
             SOURCE / "main.c", f"-L{libnx / 'lib'}", "-lnx", "-o", elf,
@@ -35,27 +35,10 @@ def build_probe(devkitpro, work):
         env={**os.environ, "DEVKITPRO": str(devkitpro), "TMPDIR": str(work)},
     )
     subprocess.run([tool(devkitpro / "tools" / "bin", "elf2nso"), elf, nso], check=True)
-    symbols = subprocess.check_output(
-        [tool(cross_bin, "aarch64-none-elf-nm"), "--defined-only", "--format=posix", elf],
-        text=True,
-    )
-    addresses = {}
-    for line in symbols.splitlines():
-        fields = line.split()
-        if len(fields) >= 3 and fields[0] in ("_start", "__nx_dynamic") and fields[1] in ("T", "t"):
-            addresses[fields[0]] = int(fields[2], 16)
-    offset = addresses.get("__nx_dynamic")
-    if addresses.get("_start") != 0 or offset is None or offset % 4:
-        raise ValueError("Expected a zero-based CRT and an aligned __nx_dynamic symbol.")
-    subprocess.run(
-        [tool(cross_bin, "aarch64-none-elf-objcopy"), "-O", "binary", "-j", ".text", elf, text],
-        check=True,
-    )
     binary = nso.read_bytes()
-    words = text.read_bytes()
-    if len(binary) < 0x100 or binary[:4] != b"NSO0" or offset + 4 > len(words):
-        raise ValueError("Unexpected NSO or CRT text layout.")
-    return binary, offset, int.from_bytes(words[offset:offset + 4], "little")
+    if len(binary) < 0x100 or binary[:4] != b"NSO0":
+        raise ValueError("Unexpected NSO header.")
+    return binary
 
 
 def publish(path, contents, work):
@@ -77,7 +60,7 @@ def prepare(output, devkitpro):
     workspace = output / "workspace"
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=output) as temp:
         work = Path(temp)
-        binary, offset, expected = build_probe(devkitpro, work)
+        binary = build_probe(devkitpro, work)
         modules = {
             "main": {"build_id": binary[0x40:0x60].hex(), "sha256": hashlib.sha256(binary).hexdigest()}
         }
@@ -86,14 +69,14 @@ def prepare(output, devkitpro):
             "schema_version": 1,
             "title_id": TITLE_ID,
             "revisions": [{
-                "version": "libnx-kernel-1",
-                "modules": modules,
-                # Biwa has already relocated the NSO and zeroed its writable tail.
-                "patches": [{
-                    "module": "main", "offset": hex(offset),
-                    "expected": [hex(expected)], "replacement": ["0xd65f03c0"],
-                }],
-                "runtime": {"run_main_initializers": False, "max_blocks": 100000},
+                "version": "libnx-headless-1",
+                "modules": {"main": {**modules["main"], "fallback_on_unsupported": True}},
+                "runtime": {
+                    "run_main_initializers": False,
+                    "apply_main_relocations": False,
+                    "main_thread_handle": 64,
+                    "max_blocks": 2000000,
+                },
             }],
         }
         publish(workspace / "exefs" / "main", binary, work)
@@ -104,7 +87,7 @@ def prepare(output, devkitpro):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build the libnx kernel probe NSO and prepare its Biwa port.")
+    parser = argparse.ArgumentParser(description="Build the libnx probe NSO and prepare its Biwa port.")
     parser.add_argument("output", type=Path, help="directory for the generated port and workspace")
     args = parser.parse_args()
     devkitpro = os.environ.get("DEVKITPRO")

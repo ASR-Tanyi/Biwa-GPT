@@ -51,6 +51,39 @@ struct MemoryWriter : a64::CallWriter {
         Access("BIWA_MEM_STORE", address, "mem_value", 2u << size);
     }
 
+    Vector LoadV(const Value& address, unsigned bytes) {
+        text += "SemVector mem_value = {0};\n";
+        Access("BIWA_MEM_LOAD", address, "&mem_value", bytes);
+        return {"mem_value", "SemVector"};
+    }
+
+    void StoreV(const Value& address, unsigned bytes, const Vector& value) {
+        text += std::format("const SemVector mem_value = {};\n", value.text);
+        Access("BIWA_MEM_STORE", address, "&mem_value", bytes);
+    }
+
+    std::array<Vector, 2> LoadPairV(const Value& address, unsigned bytes) {
+        text += std::format("uint8_t mem_value[{}];\n", 2 * bytes);
+        Access("BIWA_MEM_LOAD", address, "mem_value", 2 * bytes);
+        return {{Vector{std::format("sem_vector_from_bytes(mem_value, {})", bytes), "SemVector"},
+                 Vector{std::format("sem_vector_from_bytes(mem_value + {}, {})", bytes, bytes), "SemVector"}}};
+    }
+
+    void StorePairV(const Value& address, unsigned bytes, const Vector& low, const Vector& high) {
+        text += std::format(
+            "const SemVector mem_low = {}, mem_high = {};\n"
+            "uint8_t mem_value[{}];\n"
+            "__builtin_memcpy(mem_value, &mem_low, {});\n"
+            "__builtin_memcpy(mem_value + {}, &mem_high, {});\n",
+            low.text, high.text, 2 * bytes, bytes, bytes, bytes);
+        Access("BIWA_MEM_STORE", address, "mem_value", 2 * bytes);
+    }
+
+    void Zero(const Value& address, unsigned bytes) {
+        text += std::format("const uint8_t zeros[{}] = {{0}};\n", bytes);
+        Access("BIWA_MEM_STORE", address, "zeros", bytes);
+    }
+
     static Value Extend(std::string_view value, unsigned size, unsigned opc) {
         return {std::format("sem_extend_loaded({}, {}, {})", value, size, opc), "uint64_t"};
     }

@@ -13,7 +13,7 @@ namespace biwa::runtime {
 class GuestMemory;
 struct IpcRequest;
 struct IpcReply;
-enum class IpcService { kManager, kSettings, kFilesystem, kStorage };
+enum class IpcService { kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone };
 
 // Sessions belong to one headless process and are shared by all its loaded modules.
 class Ipc {
@@ -58,6 +58,7 @@ class Ipc {
         const Session& session, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
                                                                         GuestMemory& memory) const;
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);
 
     std::array<Session, 64> sessions_{};
     std::array<DomainObject, 128> objects_{};
