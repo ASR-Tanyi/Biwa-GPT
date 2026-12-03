@@ -9,8 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  libnx-probe:
+    name: Compile the stock libnx unwind probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the AArch64 NSO
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e DEVKITPRO=/opt/devkitpro \
+            -v "$PWD:/work" -w /work --entrypoint python3 \
+            devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d \
+            ports/homebrew/libnx-probe/prepare.py ci-libnx --unwind
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: libnx-unwind-input
+          path: ci-libnx
+          if-no-files-found: error
+
   build:
     name: Build and test (${{ matrix.platform }} x64)
+    needs: libnx-probe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -91,6 +112,11 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
 
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: libnx-unwind-input
+          path: ci-libnx
+
       - name: Package and smoke-test the archive
         env:
           EXE_SUFFIX: ${{ matrix.suffix }}
@@ -112,6 +138,14 @@ jobs:
           printf '%s\n' "$output"
           [[ "$output" == *"Reusing NSP extraction"* && "$output" == *"ninja: no work to do"* ]]
           cmake "-DFRAME=$PWD/built frame/frame$EXE_SUFFIX" "-DREQUIRE_FRAME=$REQUIRE_FRAME" -P ../tests/frame_readback.cmake
+          "./biwa$EXE_SUFFIX" build --port ../ci-libnx/libnx-unwind --workspace ../ci-libnx/workspace --out "unwind probe"
+          output=$("./unwind probe/libnx-unwind$EXE_SUFFIX" --offscreen 2>&1) || {
+            printf '%s\n' "$output"
+            exit 1
+          }
+          printf '%s\n' "$output"
+          [[ "$output" == *"Biwa libnx throw loop passed"* &&
+             "$output" == *"Biwa libnx unwind probe passed"* && "$output" == *"ExitProcess frames=0"* ]]
 
       - name: Upload commit archive
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
