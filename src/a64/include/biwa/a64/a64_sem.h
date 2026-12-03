@@ -1583,6 +1583,78 @@ static inline SemVector sem_vector_add(SemVector left, SemVector right, unsigned
     }
 }
 
+static inline SemVector sem_vector_cmeq_zero(SemVector value, unsigned size) {
+    const SemVector zero = {0, 0};
+    switch (size) {
+        case 0:
+            return (SemVector)((SemVectorBytes)value == (SemVectorBytes)zero);
+        case 1:
+            return (SemVector)((SemVectorHalfwords)value == (SemVectorHalfwords)zero);
+        case 2:
+            return (SemVector)((SemVectorWords)value == (SemVectorWords)zero);
+        default:
+            return (SemVector)(value == zero);
+    }
+}
+
+static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsigned size, bool q) {
+    if (!q) {
+        /* The first eight bytes of result contain the minima from both low halves. */
+        left = sem_vector_halves(left[0], right[0]);
+    }
+    switch (size) {
+        case 0: {
+            const SemVectorBytes a = (SemVectorBytes)left;
+            const SemVectorBytes b = (SemVectorBytes)right;
+            const SemVectorBytes even = __builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14,
+                                                               16, 18, 20, 22, 24, 26, 28, 30);
+            const SemVectorBytes odd = __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15,
+                                                              17, 19, 21, 23, 25, 27, 29, 31);
+            return (SemVector)__builtin_elementwise_min(even, odd);
+        }
+        case 1: {
+            const SemVectorHalfwords a = (SemVectorHalfwords)left;
+            const SemVectorHalfwords b = (SemVectorHalfwords)right;
+            const SemVectorHalfwords even = __builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14);
+            const SemVectorHalfwords odd = __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15);
+            return (SemVector)__builtin_elementwise_min(even, odd);
+        }
+        default: {
+            const SemVectorWords a = (SemVectorWords)left;
+            const SemVectorWords b = (SemVectorWords)right;
+            const SemVectorWords even = __builtin_shufflevector(a, b, 0, 2, 4, 6);
+            const SemVectorWords odd = __builtin_shufflevector(a, b, 1, 3, 5, 7);
+            return (SemVector)__builtin_elementwise_min(even, odd);
+        }
+    }
+}
+
+/* SHRN narrows one 128-bit source to one 64-bit destination half. */
+static inline uint64_t sem_vector_shrn(SemVector value, unsigned size, unsigned shift) {
+    uint64_t half;
+    switch (size) {
+        case 0: {
+            typedef uint8_t NarrowBytes __attribute__((ext_vector_type(8)));
+            const NarrowBytes lanes = __builtin_convertvector((SemVectorHalfwords)value >> shift, NarrowBytes);
+            __builtin_memcpy(&half, &lanes, sizeof(half));
+            break;
+        }
+        case 1: {
+            typedef uint16_t NarrowHalfwords __attribute__((ext_vector_type(4)));
+            const NarrowHalfwords lanes = __builtin_convertvector((SemVectorWords)value >> shift, NarrowHalfwords);
+            __builtin_memcpy(&half, &lanes, sizeof(half));
+            break;
+        }
+        default: {
+            typedef uint32_t NarrowWords __attribute__((ext_vector_type(2)));
+            const NarrowWords lanes = __builtin_convertvector(value >> shift, NarrowWords);
+            __builtin_memcpy(&half, &lanes, sizeof(half));
+            break;
+        }
+    }
+    return half;
+}
+
 static inline uint64_t sem_vector_extract(SemVector value, unsigned size, unsigned lane) {
     const unsigned bits = 8u << size;
     const unsigned offset = lane * bits;

@@ -23,7 +23,8 @@ jobs:
             -v "$PWD:/work" -w /work --entrypoint bash \
             devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d \
             -ec 'python3 ports/homebrew/libnx-probe/prepare.py ci-libnx/unwind --unwind
-                 python3 ports/homebrew/libnx-probe/prepare.py ci-libnx/threads --threads'
+                 python3 ports/homebrew/libnx-probe/prepare.py ci-libnx/threads --threads
+                 python3 ports/homebrew/libnx-probe/prepare.py ci-libnx/window-startup --window-startup'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: libnx-probe-input
@@ -139,7 +140,7 @@ jobs:
           printf '%s\n' "$output"
           [[ "$output" == *"Reusing NSP extraction"* && "$output" == *"ninja: no work to do"* ]]
           cmake "-DFRAME=$PWD/built frame/frame$EXE_SUFFIX" "-DREQUIRE_FRAME=$REQUIRE_FRAME" -P ../tests/frame_readback.cmake
-          for probe in unwind threads; do
+          for probe in unwind threads window-startup; do
             name="libnx-$probe"
             input="../ci-libnx/$probe"
             "./biwa$EXE_SUFFIX" build --port "$input/$name" --workspace "$input/workspace" --out "$probe probe"

@@ -1021,6 +1021,37 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
                         b.Call(BIWA_SEM(sem_vector_add), b.ReadV(n), b.ReadV((word >> 16) & 31), size));
             return Lowered::kDone;
         }
+        case Op::CMEQ_zero_2: {
+            const auto size = (word >> 22) & 3;
+            if (!q && size == 3) {
+                return Lowered::kUndefined;
+            }
+            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_cmeq_zero), b.ReadV(n), size));
+            return Lowered::kDone;
+        }
+        case Op::UMINP: {
+            const auto size = (word >> 22) & 3;
+            if (size == 3) {
+                return Lowered::kUndefined;
+            }
+            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_uminp), b.ReadV(n), b.ReadV((word >> 16) & 31), size, q));
+            return Lowered::kDone;
+        }
+        case Op::SHRN: {
+            const auto immediate = (word >> 16) & 127;
+            if (immediate < 8 || immediate >= 64) {
+                return Lowered::kUndefined;
+            }
+            const unsigned size = immediate < 16 ? 0 : immediate < 32 ? 1 : 2;
+            const auto narrowed = b.Call(BIWA_SEM(sem_vector_shrn), b.ReadV(n), size, (16u << size) - immediate);
+            if (q) {
+                const auto low = b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(d), 3u, 0u);
+                b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), low, narrowed));
+            } else {
+                b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), narrowed, 0u));
+            }
+            return Lowered::kDone;
+        }
         case Op::AND_asimd:
         case Op::BIC_asimd_reg:
         case Op::ORR_asimd_reg:

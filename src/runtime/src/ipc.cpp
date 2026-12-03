@@ -133,6 +133,14 @@ constexpr std::uint32_t kMapAliasNormal = 0;
 constexpr std::uint32_t kMapAliasNonSecure = 1;
 constexpr std::uint32_t kMapAliasInvalid = 2;
 constexpr std::size_t kFsPathSize = 0x301;
+constexpr std::uint32_t kDefaultDisplayId = 1;
+constexpr std::uint32_t kManagedLayerId = 1;
+constexpr std::uint32_t kProducerBinderId = 1;
+constexpr unsigned kHandheldWidth = 1280;
+constexpr unsigned kHandheldHeight = 720;
+constexpr std::uint32_t kBinderConnect = 10;
+constexpr std::uint32_t kBinderDisconnect = 11;
+constexpr std::uint32_t kNativeWindowCpuApi = 2;
 
 // LanguageCode entries are zero-padded eight-byte strings in Horizon Language order.
 constexpr char kLanguageCodes[][8] = {
@@ -291,6 +299,42 @@ bool IsContentPathCommand(std::uint32_t command) {
     return command == kOpenFileSystem || command == kOpenFileSystemWithId || command == kOpenFileSystemWithAttributes;
 }
 
+std::uint64_t ReadU64(std::span<const std::uint32_t> words, std::size_t first) {
+    return words[first] | (std::uint64_t{words[first + 1]} << 32);
+}
+
+bool IsDefaultDisplay(std::span<const std::uint32_t> name) {
+    constexpr char expected[0x40] = "Default";
+    return std::ranges::equal(std::as_bytes(name), std::as_bytes(std::span(expected)));
+}
+
+std::optional<std::array<std::uint32_t, 3>> ReadProducerArguments(const GuestMemory& memory, MapAliasBuffer input,
+                                                                  std::size_t count) {
+    // ParcelHeader followed by strict-mode policy, the UTF-16 interface token, and the request fields.
+    constexpr char16_t interface[] = u"android.gui.IGraphicBufferProducer";
+    constexpr auto token_end = (8 + sizeof(interface) + 3) & ~std::size_t{3};
+    std::array<std::uint32_t, 4> header{};
+    const auto body_size = token_end + count * sizeof(std::uint32_t);
+    if (input.size != sizeof(header) + body_size ||
+        !memory.Read(input.address, std::as_writable_bytes(std::span(header))) ||
+        header != std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(body_size), sizeof(header), 0,
+                                               static_cast<std::uint32_t>(input.size)}) {
+        return std::nullopt;
+    }
+    const auto body = input.address + sizeof(header);
+    std::array<std::uint32_t, 2> token_header{};
+    std::array<char16_t, std::size(interface)> token{};
+    std::array<std::uint32_t, 3> arguments{};
+    if (!memory.Read(body, std::as_writable_bytes(std::span(token_header))) ||
+        token_header != std::array<std::uint32_t, 2>{0x100, std::size(interface) - 1} ||
+        !memory.Read(body + sizeof(token_header), std::as_writable_bytes(std::span(token))) ||
+        !std::ranges::equal(token, interface) ||
+        !memory.Read(body + token_end, std::as_writable_bytes(std::span(arguments).first(count)))) {
+        return std::nullopt;
+    }
+    return arguments;
+}
+
 bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& request, const IpcReply& reply) {
     CommandBuffer buffer{};
     const bool returns_object = request.domain_object && reply.new_object;
@@ -390,7 +434,7 @@ bool Ipc::HasHandle(std::uint32_t handle, IpcService service) const {
 }
 
 bool Ipc::IsIdleEvent(std::uint32_t handle) const {
-    return HasHandle(handle, IpcService::kAppletMessageEvent);
+    return HasHandle(handle, IpcService::kIdleEvent);
 }
 
 bool Ipc::IsHidSharedMemory(std::uint32_t handle) const {
@@ -654,6 +698,13 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
     if (!request.payload.empty()) {
         return std::unexpected(kInvalidArgument);
     }
+    if (service == IpcService::kAppletSelf && request.command == 40) {  // CreateManagedDisplayLayer
+        if (managed_layer_) {
+            return IpcReply{.result = kPreconditionViolation};
+        }
+        managed_layer_ = true;
+        return IpcReply{.payload = {kManagedLayerId}, .payload_words = 2};
+    }
     if (service == IpcService::kAppletProxy) {
         constexpr std::pair<std::uint32_t, IpcService> controllers[] = {
             {0, IpcService::kAppletCommon}, {1, IpcService::kAppletSelf}, {2, IpcService::kAppletWindow},
@@ -668,7 +719,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
     if (service == IpcService::kAppletCommon) {
         switch (request.command) {
             case 0: {  // GetEventHandle
-                const auto event = Open(IpcService::kAppletMessageEvent);
+                const auto event = Open(IpcService::kIdleEvent);
                 return IpcReply{.result = event.result, .copy_handle = event.handle};
             }
             case 1:  // ReceiveMessage
@@ -693,6 +744,131 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         return IpcReply{.payload = {1}, .payload_words = 1};
     }
     return IpcReply{.result = kUnknownCommand};
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, const IpcRequest& request) {
+    const auto in = request.payload;
+    const auto open = [&](IpcService kind) -> std::expected<IpcReply, std::uint32_t> {
+        if (request.domain_object) {
+            return StageDomainObject(kind);
+        }
+        const auto handle = Open(kind);
+        return IpcReply{.result = handle.result, .move_handle = handle.handle};
+    };
+    const bool open_layer = service == IpcService::kViApplication && request.command == 2020;
+    if (request.sends_pid != open_layer) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (service == IpcService::kViRoot) {
+        if (request.command != 0) {  // GetDisplayService
+            return IpcReply{.result = kUnknownCommand};
+        }
+        if (in.size() != 1 || in[0] != 0) {
+            return std::unexpected(kInvalidArgument);
+        }
+        return open(IpcService::kViApplication);
+    }
+    switch (request.command) {
+        case 100:  // GetRelayService
+            if (!in.empty()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return open(IpcService::kBinder);
+        case 1010:  // OpenDisplay
+            if (in.size() != 16 || !IsDefaultDisplay(in)) {
+                return IpcReply{.result = kTargetNotFound};
+            }
+            display_open_ = true;
+            return IpcReply{.payload = {kDefaultDisplayId}, .payload_words = 2};
+        case 1020:  // CloseDisplay
+            if (!display_open_ || layer_open_ || in.size() != 2 || ReadU64(in, 0) != kDefaultDisplayId) {
+                return std::unexpected(kInvalidArgument);
+            }
+            display_open_ = false;
+            return IpcReply{};
+        case 2020: {  // OpenLayer
+            static constexpr std::array<std::uint32_t, 15> native_window{
+                0x28, 0x10, 4, 0x38, 2, 0, kProducerBinderId, 0, 0, 0, 0x70736964, 0x00767264, 0, 0, 0,
+            };
+            if (!display_open_ || !managed_layer_ || layer_open_ || in.size() != 20 || !IsDefaultDisplay(in.first(16)) ||
+                ReadU64(in, 16) != kManagedLayerId || ReadU64(in, 18) != process_id_ || !request.receive_buffer ||
+                request.receive_buffer->size < sizeof(native_window)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            layer_open_ = true;
+            return IpcReply{.payload = {sizeof(native_window)}, .payload_words = 2,
+                            .output = std::as_bytes(std::span(native_window))};
+        }
+        case 2021:  // CloseLayer
+            if (!layer_open_ || in.size() != 2 || ReadU64(in, 0) != kManagedLayerId || producer_connected_ ||
+                producer_references_ != std::array<std::uint32_t, 2>{}) {
+                return std::unexpected(kInvalidArgument);
+            }
+            layer_open_ = false;
+            managed_layer_ = false;
+            return IpcReply{};
+        case 2101:  // SetLayerScalingMode
+            if (!layer_open_ || in.size() != 4 || in[0] > 4 || ReadU64(in, 2) != kManagedLayerId) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{};
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& request, const GuestMemory& memory) {
+    const auto in = request.payload;
+    if (request.sends_pid || !layer_open_ || in.empty() || in[0] != kProducerBinderId) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (request.command == 1) {  // AdjustRefcount
+        if (in.size() != 3 || in[2] >= producer_references_.size()) {
+            return std::unexpected(kInvalidArgument);
+        }
+        auto& count = producer_references_[in[2]];
+        if (in[1] == 1 && count != UINT32_MAX) {
+            ++count;
+        } else if (in[1] == UINT32_MAX && count != 0) {
+            --count;
+        } else {
+            return std::unexpected(kInvalidArgument);
+        }
+        return IpcReply{};
+    }
+    if (request.command == 2) {  // GetNativeHandle
+        if (in.size() != 2 || in[1] != 0xf) {
+            return std::unexpected(kInvalidArgument);
+        }
+        const auto event = Open(IpcService::kIdleEvent);
+        return IpcReply{.result = event.result, .copy_handle = event.handle};
+    }
+    if (request.command != 0) {  // TransactParcel
+        return IpcReply{.result = kUnknownCommand};
+    }
+    if (in.size() != 3 || in[2] != 0 || !request.receive_buffer || !request.send_pointer_words.empty() ||
+        request.send_alias_words.size() != kMapAliasWords) {
+        return std::unexpected(kInvalidArgument);
+    }
+    const auto input = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+    const bool connect = in[1] == kBinderConnect;
+    if (!connect && in[1] != kBinderDisconnect) {
+        return IpcReply{.result = kUnknownCommand};
+    }
+    static constexpr std::array<std::uint32_t, 9> connected{20, 16, 0, 36, kHandheldWidth, kHandheldHeight, 0, 0, 0};
+    static constexpr std::array<std::uint32_t, 5> disconnected{4, 16, 0, 20, 0};
+    const auto output = connect ? std::as_bytes(std::span<const std::uint32_t>(connected))
+                                : std::as_bytes(std::span<const std::uint32_t>(disconnected));
+    if (producer_connected_ == connect || input.mode != kMapAliasNormal || request.receive_buffer->size < output.size()) {
+        return std::unexpected(kInvalidArgument);
+    }
+    const auto arguments = ReadProducerArguments(memory, input, connect ? 3 : 1);
+    if (!arguments || (connect ? ((*arguments)[0] != 0 || (*arguments)[1] != kNativeWindowCpuApi || (*arguments)[2] > 1)
+                              : (*arguments)[0] != kNativeWindowCpuApi)) {
+        return std::unexpected(kInvalidArgument);
+    }
+    producer_connected_ = connect;
+    return IpcReply{.output = output};
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request,
@@ -721,7 +897,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         return std::unexpected(result);
     }
     if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) &&
-        (service != IpcService::kFilesystem || !IsContentPathCommand(request.command))) {
+        !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
+        !(service == IpcService::kBinder && request.command == 0)) {
         return std::unexpected(kUnsupported);
     }
     if (const auto& output = request.receive_buffer) {
@@ -729,7 +906,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
                                       request.command == kGetAvailableLanguageCodes2 &&
                                       output->mode == kMapAliasNormal;
         const bool storage_receive = service == IpcService::kStorage && request.command == kStorageRead;
-        if (!settings_receive && !storage_receive) {
+        const bool display_receive = ((service == IpcService::kViApplication && request.command == 2020) ||
+                                      (service == IpcService::kBinder && request.command == 0)) &&
+                                     output->mode == kMapAliasNormal;
+        if (!settings_receive && !storage_receive && !display_receive) {
             return std::unexpected(kUnsupported);
         }
         if (output->size != 0 &&
@@ -804,8 +984,13 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
             return IpcReply{.result = shared.result, .copy_handle = shared.handle};
         }
         case IpcService::kHidSharedMemory:
-        case IpcService::kAppletMessageEvent:
+        case IpcService::kIdleEvent:
             return std::unexpected(kResultInvalidHandle);
+        case IpcService::kViRoot:
+        case IpcService::kViApplication:
+            return DispatchDisplay(service, request);
+        case IpcService::kBinder:
+            return DispatchBinder(request, memory);
         case IpcService::kManager:
             break;
     }
@@ -839,6 +1024,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
             constexpr std::uint64_t kApmName = 0x006d7061;  // "apm"
             constexpr auto kAppletName = UINT64_C(0x454f74656c707061);  // "appletOE"
             constexpr std::uint64_t kHidName = 0x00646968;  // "hid"
+            constexpr std::uint64_t kViName = 0x753a6976;  // "vi:u"
             Connection connection;
             switch (name) {
                 case kSettingsName:
@@ -859,6 +1045,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
                 case kHidName:
                     connection = Open(IpcService::kHid);
                     break;
+                case kViName:
+                    connection = Open(IpcService::kViRoot);
+                    break;
                 default:
                     return IpcReply{.result = kServiceNotRegistered};
             }
@@ -871,7 +1060,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
 
 std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t address) {
     auto* session = Find(handle);
-    if (!session || session->service == IpcService::kAppletMessageEvent || session->service == IpcService::kHidSharedMemory) {
+    if (!session || session->service == IpcService::kIdleEvent || session->service == IpcService::kHidSharedMemory) {
         return kResultInvalidHandle;
     }
     if (session->closed) {

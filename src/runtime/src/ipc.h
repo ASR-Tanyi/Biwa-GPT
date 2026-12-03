@@ -17,8 +17,9 @@ inline constexpr std::uint64_t kHidSharedMemorySize = 0x40000;
 enum class IpcService {
     kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone, kApm, kApmSession,
     kAppletRoot, kAppletProxy, kAppletFunctions, kAppletLibrary, kAppletCommon, kAppletSelf, kAppletWindow,
-    kAppletAudio, kAppletDisplay, kAppletDebug, kAppletMessageEvent,
+    kAppletAudio, kAppletDisplay, kAppletDebug, kIdleEvent,
     kHid, kHidResource, kHidSharedMemory,
+    kViRoot, kViApplication, kBinder,
 };
 
 // Sessions belong to one headless process and are shared by all its loaded modules.
@@ -70,6 +71,8 @@ class Ipc {
                                                                         GuestMemory& memory) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchApplet(IpcService service, const IpcRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchDisplay(IpcService service, const IpcRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 
     std::array<Session, 64> sessions_{};
     std::array<DomainObject, 128> objects_{};
@@ -79,6 +82,11 @@ class Ipc {
     std::uint32_t bootstrap_thread_handle_;
     std::uint32_t next_handle_ = 0x10000;
     std::uint32_t next_domain_id_ = 1;
+    bool display_open_ = false;
+    bool managed_layer_ = false;
+    bool layer_open_ = false;
+    bool producer_connected_ = false;
+    std::array<std::uint32_t, 2> producer_references_{};
 };
 
 }  // namespace biwa::runtime

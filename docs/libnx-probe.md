@@ -62,4 +62,6 @@ python3 ports/homebrew/libnx-probe/prepare.py probe-window --window
 ./probe-window/play/libnx-window --offscreen
 ```
 
-The application probe selects `AppletType_Application` and draws an animated checkerboard into a double-buffered libnx framebuffer. Its stock initializer opens APM, the application applet proxy, HID, time, and filesystem sessions. The current trace reaches the VI display service request during libnx initialization. A successful presentation will print `Biwa libnx presented a frame`.
+The application probe selects `AppletType_Application` and draws an animated checkerboard into a double-buffered libnx framebuffer. Stock initialization opens APM, the applet proxy, HID, the default VI display, and its Binder buffer producer. The probe reaches `main` and checks that the default window is valid. It currently reports `Biwa libnx framebuffer needs nvdrv` and returns through libnx to `ExitProcess`. The presentation marker is `Biwa libnx presented a frame`.
+
+Development CI uses `--window-startup` to check the stock application initialization and window teardown on both hosts. That variant exits after validating the default window and polling the applet event.

@@ -49,6 +49,12 @@ def vector_words(rng):
                 d, n = code_registers(rng, sample)
                 m = d if sample in (0, 2) else rng.randrange(32)
                 yield 0x0E208400 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
+                yield 0x0E209800 | (q << 30) | (size << 22) | (n << 5) | d
+                if size < 3:
+                    yield 0x2E20AC00 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
+                    bits = 8 << size
+                    shift = (1, bits)[sample] if sample < 2 else rng.randrange(1, bits + 1)
+                    yield 0x0F008400 | (q << 30) | ((2 * bits - shift) << 16) | (n << 5) | d
         for kind in range(8):
             form = 0x0E201C00 | (q << 30) | ((kind & 4) << 27) | ((kind & 3) << 22)
             for sample in range(6):

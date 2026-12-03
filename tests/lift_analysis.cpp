@@ -127,8 +127,8 @@ bool CheckLibnxText() {
 }
 
 bool CheckUnsupportedFallback() {
-    const auto module = MakeText(std::array<std::uint32_t, 3>{0xd2800020, 0x6e22ac20, kRet});
-    const auto analysis = Analyze(module, SeedEntries(module));  // MOV X0, 1; UMINP; RET.
+    const auto module = MakeText(std::array<std::uint32_t, 3>{0xd2800020, 0x6e22a420, kRet});
+    const auto analysis = Analyze(module, SeedEntries(module));  // MOV X0, 1; UMAXP; RET.
     PortRevision port;
     try {
         (void)EmitModule(module, analysis, port);

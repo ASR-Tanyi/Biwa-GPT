@@ -23,9 +23,14 @@ def build_probe(devkitpro, work, mode):
     elf = work / "libnx-probe.elf"
     nso = work / "main"
     compiler = "aarch64-none-elf-g++" if mode == "unwind" else "aarch64-none-elf-gcc"
-    source = {"unwind": "unwind.cpp", "threads": "threads.c", "window": "window.c", "headless": "main.c"}[mode]
+    source = {
+        "unwind": "unwind.cpp", "threads": "threads.c", "window": "window.c",
+        "window-startup": "window.c", "headless": "main.c",
+    }[mode]
     flags = (["-std=c++20", "-fexceptions", "-fno-optimize-sibling-calls"] if mode == "unwind" else
              ["-fno-builtin-memset", "-fno-builtin-memcpy"])
+    if mode == "window-startup":
+        flags.append("-DBIWA_WINDOW_STARTUP_CHECK")
     subprocess.run(
         [
             tool(cross_bin, compiler),
@@ -115,6 +120,8 @@ def main():
                        help="exercise thread startup, mutex handoff, condition waits and join")
     modes.add_argument("--window", dest="mode", action="store_const", const="window",
                        help="exercise application startup and the libnx framebuffer path")
+    modes.add_argument("--window-startup", dest="mode", action="store_const", const="window-startup",
+                       help="check the stock application startup and default window lifecycle")
     parser.set_defaults(mode="headless")
     args = parser.parse_args()
     devkitpro = os.environ.get("DEVKITPRO")

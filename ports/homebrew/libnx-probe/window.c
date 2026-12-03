@@ -10,10 +10,25 @@ u32 __nx_fs_num_sessions = 1;
 
 int main(void) {
     DEBUG("Biwa libnx window main");
+    NWindow* window = nwindowGetDefault();
+    if (!nwindowIsValid(window) || !appletMainLoop()) {
+        DEBUG("Biwa libnx default window unavailable");
+        return 1;
+    }
+#ifdef BIWA_WINDOW_STARTUP_CHECK
+    DEBUG("Biwa libnx window-startup probe passed");
+    return 0;
+#else
     enum { kWidth = 1280, kHeight = 720 };
     Framebuffer framebuffer = {0};
-    NWindow* window = nwindowGetDefault();
-    if (!window || R_FAILED(framebufferCreate(&framebuffer, window, kWidth, kHeight, PIXEL_FORMAT_RGBA_8888, 2))) {
+    // Check the application NV service before libnx attempts transfer-memory setup.
+    Service driver = {0};
+    if (R_FAILED(smGetService(&driver, "nvdrv"))) {
+        DEBUG("Biwa libnx framebuffer needs nvdrv");
+        return 1;
+    }
+    serviceClose(&driver);
+    if (R_FAILED(framebufferCreate(&framebuffer, window, kWidth, kHeight, PIXEL_FORMAT_RGBA_8888, 2))) {
         DEBUG("Biwa libnx framebuffer creation failed");
         return 1;
     }
@@ -46,4 +61,5 @@ int main(void) {
     }
     framebufferClose(&framebuffer);
     return frame == 0;
+#endif
 }
