@@ -115,9 +115,10 @@ typedef struct BiwaNsoStartup {
     const uint64_t* initializers;  /* Resolved guest PCs in invocation order. */
     size_t count;
     size_t completed;  /* Number of initializers that returned successfully. */
+    size_t entry_module;  /* Index of the NSO that receives startup, zero by default. */
 } BiwaNsoStartup;
 
-/* Runs initializers before starting modules[0], with one shared block budget. Zero means unlimited. */
+/* Runs initializers before starting the selected module, with one shared block budget. Zero means unlimited. */
 BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
                                        BiwaNsoContext* context, uint64_t return_pc, uint64_t max_blocks,
                                        BiwaNsoStartup* startup);

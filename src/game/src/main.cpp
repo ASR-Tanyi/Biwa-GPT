@@ -12,7 +12,6 @@
 #include "biwa/core/file.h"
 #include "biwa/core/workspace.h"
 #include "biwa/graphics/nvn.h"
-#include "biwa/nx/nso.h"
 #include "biwa/runtime/boot.h"
 
 namespace biwa::game {
@@ -27,10 +26,8 @@ constexpr auto kDefaultMode = FrameMode::kWindow;
 constexpr auto kDefaultMode = FrameMode::kOffscreen;
 #endif
 
-// One slot per NSO, between the default heap and the stack, TLS and thunk mappings.
+// The NSO group starts between the default heap and the stack, TLS and thunk mappings.
 constexpr std::uint64_t kImageBase = UINT64_C(0x5000000000);
-constexpr auto kImageSlot = nx::kMaxNsoImageSize;
-static_assert(kImageBase + kMaxWorkspaceModules * kImageSlot == UINT64_C(0x7000000000));
 
 int Launch(const std::filesystem::path& data, FrameMode mode) {
     const auto workspace = ReadWorkspace(data);
@@ -43,6 +40,8 @@ int Launch(const std::filesystem::path& data, FrameMode mode) {
         return 1;
     }
     runtime::BootOptions options;
+    options.contiguous_modules = true;
+    options.identity.thread_handle = runtime::kMainThreadHandle;
     ConfigurePortBoot(options);
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
@@ -63,7 +62,7 @@ int Launch(const std::filesystem::path& data, FrameMode mode) {
     std::vector<runtime::BootModule> companions;
     for (std::size_t i = 1; i < workspace->modules.size(); ++i) {
         const auto& name = workspace->modules[i].name;
-        companions.push_back({name, exefs / name, kImageBase + i * kImageSlot, kGamePrograms[i]});
+        companions.push_back({name, exefs / name, 0, kGamePrograms[i]});
     }
     options.companions = companions;
     NvnFrame nvn(mode, kPortPipeline);

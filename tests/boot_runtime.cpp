@@ -503,6 +503,16 @@ bool TestLinkedModules(const std::filesystem::path& main, const std::filesystem:
         return false;
     }
 
+    auto packed_options = options;
+    packed_options.contiguous_modules = true;
+    const auto packed = boot(packed_options);
+    if (!packed || packed->result != linked->result || packed->svc != linked->svc ||
+        packed->cpu.x[1] != kBase + 0x2040 || packed->cpu.x[13] != kBase + 0x3000 ||
+        packed->initializers_completed != linked->initializers_completed) {
+        std::cerr << "Packed companions must relocate and dispatch using their assigned addresses\n";
+        return false;
+    }
+
     companions[0].run_initializers = false;
     const auto delegated = boot(options);
     companions[0].run_initializers = true;
@@ -676,13 +686,84 @@ constexpr std::uint64_t kHeapChunk = 0x200000;
 constexpr std::uint64_t kTestProgramId = UINT64_C(0x0100123456789000);
 constexpr std::uint64_t kAddressLimit = UINT64_C(1) << 39;
 
+struct QueryOutput {
+    std::uint64_t address;
+    std::uint64_t size;
+    std::array<std::uint32_t, 6> fields;  // Type, attributes, permissions, reference counts, padding.
+};
+static_assert(sizeof(QueryOutput) == 0x28);
+
+BiwaNsoResult WalkPackedImages(BiwaCpu* cpu, BiwaNsoContext* context) {
+    using biwa::runtime::GuestMemoryType;
+    if (context->base != kBase || cpu->pc != kBase || cpu->x[1] != biwa::runtime::kMainThreadHandle ||
+        biwa_nso_svc(cpu, context, 0x25) != BIWA_NSO_OK || cpu->x[0] != 0 || cpu->x[1] != 123) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    constexpr auto end = kBase + 0xa000;
+    unsigned code_regions = 0;
+    for (auto address = kBase; address <= end;) {
+        QueryOutput info{};
+        cpu->x[0] = cpu->tpidrro_el0;
+        cpu->x[2] = address;
+        if (biwa_nso_svc(cpu, context, 6) != BIWA_NSO_OK || cpu->x[0] != 0 ||
+            !context->read(context->state, cpu->tpidrro_el0, &info, sizeof(info)) ||
+            info.address != address || info.size == 0) {
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
+        if (address == end) {
+            if (info.fields[0] != static_cast<unsigned>(GuestMemoryType::kUnmapped)) {
+                return BIWA_NSO_HOST_CALLBACK_FAILED;
+            }
+            break;
+        }
+        if (info.fields[0] == static_cast<unsigned>(GuestMemoryType::kUnmapped) || info.size > end - address) {
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
+        if ((address - kBase) % 0x2000 == 0) {
+            if (info.fields[0] != static_cast<unsigned>(GuestMemoryType::kCode) || info.fields[2] != 5) {
+                return BIWA_NSO_HOST_CALLBACK_FAILED;
+            }
+            ++code_regions;
+        }
+        address += info.size;
+    }
+    std::uint64_t relr = 0;
+    if (code_regions != 5 || !context->read(context->state, kBase + 0x3008, &relr, sizeof(relr)) || relr != 0x808) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    cpu->pc = cpu->x[30];
+    return BIWA_NSO_OK;
+}
+
+bool TestRtld(const std::filesystem::path& main, const std::filesystem::path& peer) {
+    const BiwaNsoBlock rtld_entry{.offset = 0, .run = WalkPackedImages};
+    auto rtld = biwa_nso_program_peer;
+    rtld.entry = rtld_entry.offset;
+    rtld.blocks = &rtld_entry;
+    rtld.block_count = 1;
+    using biwa::runtime::BootModule;
+    const std::array companions{
+        BootModule{"sdk", peer, 0, &biwa_nso_program_peer},
+        BootModule{"subsdk0", peer, 0, &biwa_nso_program_peer},
+        BootModule{"rtld", peer, 0, &rtld},
+        BootModule{"subsdk1", peer, 0, &biwa_nso_program_peer},
+    };
+    biwa::runtime::BootOptions options{
+        .base = kBase, .companions = companions, .boot_rtld = true,
+        .identity = {.thread_id = 123, .thread_handle = biwa::runtime::kMainThreadHandle},
+    };
+    const auto report = biwa::runtime::BootNso(main, biwa_nso_program, options);
+    options.identity.thread_handle = 0;
+    if (!report || report->result != BIWA_NSO_OK || report->initializers_scheduled != 0 ||
+        biwa::runtime::BootNso(main, biwa_nso_program, options)) {
+        std::cerr << "rtld must enter with a real thread handle and a gap-free, unrelocated image group\n";
+        return false;
+    }
+    return true;
+}
+
 BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
-    struct QueryOutput {
-        std::uint64_t address;
-        std::uint64_t size;
-        std::array<std::uint32_t, 6> fields;  // Type, attributes, permissions, reference counts, padding.
-    } info{};
-    static_assert(sizeof(QueryOutput) == 0x28);
+    QueryOutput info{};
     const auto output = cpu->tpidrro_el0;
     const auto resize = [&](std::uint64_t size, std::uint64_t expected_result) {
         cpu->x[1] = size;
@@ -898,6 +979,7 @@ int main(int argc, char** argv) {
            TestMemorySvcs(argv[1]) && TestDebugString(argv[1]) &&
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
            TestInterposition(argv[1], argv[2], argv[3]) &&
-           TestLinkedModules(argv[1], argv[2], argv[3]) && TestInvalidInitializers(argv[1], argv[2], argv[3]) &&
+           TestLinkedModules(argv[1], argv[2], argv[3]) && TestRtld(argv[1], argv[2]) &&
+           TestInvalidInitializers(argv[1], argv[2], argv[3]) &&
            TestFailedFallback(argv[1], argv[3]) ? 0 : 1;
 }

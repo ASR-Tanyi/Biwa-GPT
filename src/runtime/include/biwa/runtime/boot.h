@@ -53,6 +53,8 @@ struct BootOptions {
     std::span<const BootModule> companions{};
     bool run_main_initializers = true;
     bool apply_main_relocations = true;  // Disable for a self-relocating standalone guest CRT.
+    bool contiguous_modules = false;  // Place the NSOs starting at base and assign companion bases.
+    bool boot_rtld = false;  // Run the guest loader with contiguous modules and guest-owned fixups.
     BootIdentity identity{};
     // Guest address and byte capacity for SetHeapSize. Both are 2 MiB aligned.
     std::uint64_t heap_base = UINT64_C(0x4000000000);
@@ -76,6 +78,7 @@ struct BootReport {
 };
 
 // The launcher observes ExitProcess as a terminal SVC.
+inline constexpr std::uint32_t kMainThreadHandle = 0x40;
 inline constexpr std::uint32_t kCurrentThreadHandle = 0xffff8000;
 inline constexpr std::uint32_t kCurrentProcessHandle = 0xffff8001;
 inline constexpr std::uint16_t kSvcExitProcess = 0x07;

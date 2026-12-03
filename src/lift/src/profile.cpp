@@ -215,7 +215,7 @@ void ReadAnalysisHints(const Json& revision, PortModules& modules) {
 
 PortRuntime ReadRuntime(const Json& settings) {
     CheckFields(settings, {"stack_size", "max_blocks", "run_main_initializers", "apply_main_relocations",
-                           "main_thread_handle"}, "runtime");
+                           "main_thread_handle", "boot_rtld"}, "runtime");
     PortRuntime options;
     if (const auto size = settings.find("stack_size"); size != settings.end()) {
         const auto bytes = size->is_number_unsigned() ? size->get<std::uint64_t>() : 0;
@@ -241,6 +241,12 @@ PortRuntime ReadRuntime(const Json& settings) {
             Invalid("runtime apply_main_relocations must be a boolean");
         }
         options.apply_main_relocations = relocate->get<bool>();
+    }
+    if (const auto rtld = settings.find("boot_rtld"); rtld != settings.end()) {
+        if (!rtld->is_boolean()) {
+            Invalid("runtime boot_rtld must be a boolean");
+        }
+        options.boot_rtld = rtld->get<bool>();
     }
     if (const auto thread = settings.find("main_thread_handle"); thread != settings.end()) {
         if (!thread->is_number_unsigned() || *thread >= runtime::kCurrentThreadHandle) {
@@ -283,7 +289,11 @@ PortModules ParseRevision(const Json& revision) {
     ReadPatches(revision, parsed);
     ReadAnalysisHints(revision, parsed);
     if (const auto runtime = revision.find("runtime"); runtime != revision.end()) {
-        parsed.at("main").runtime = ReadRuntime(*runtime);
+        const auto settings = ReadRuntime(*runtime);
+        if (settings.boot_rtld && (!parsed.contains("rtld") || settings.main_thread_handle == 0)) {
+            Invalid("runtime boot_rtld requires an rtld module and a nonzero main thread handle");
+        }
+        parsed.at("main").runtime = settings;
     }
     if (const auto list = revision.find("entries"); list != revision.end()) {
         std::map<std::string_view, std::set<std::uint64_t>> seen;

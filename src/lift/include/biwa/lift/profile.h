@@ -25,6 +25,7 @@ struct PortRuntime {
     std::optional<std::uint64_t> max_blocks;
     std::optional<bool> run_main_initializers;
     std::optional<bool> apply_main_relocations;
+    bool boot_rtld = false;
     std::optional<std::uint32_t> main_thread_handle;
 };
 

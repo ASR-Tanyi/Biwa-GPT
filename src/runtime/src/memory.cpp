@@ -31,9 +31,11 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
     if (OverlapsMappings(address, end) || (heap_ && address < heap_->end && heap_->address < end)) {
         return Failf(Errc::kInvalidArgument, "overlapping mapping at {:#x}", address);
     }
-    Region region{.end = end, .access = access, .type = type,
-                  .bytes = std::vector<std::byte>(static_cast<std::size_t>(size))};
-    std::ranges::copy(initial, region.bytes.begin());
+    Region region{.end = end, .access = access, .type = type};
+    if (type != GuestMemoryType::kReserved || access != GuestAccess::kNone || !initial.empty()) {
+        region.bytes.resize(static_cast<std::size_t>(size));
+        std::ranges::copy(initial, region.bytes.begin());
+    }
     regions_.emplace(address, std::move(region));
     return {};
 }

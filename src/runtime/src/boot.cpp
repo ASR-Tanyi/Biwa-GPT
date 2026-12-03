@@ -31,6 +31,7 @@ constexpr std::uint64_t kAddressSpaceSize = UINT64_C(1) << 39;
 constexpr std::uint64_t kStackTop = UINT64_C(0x7fff010000);
 constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
 constexpr std::uint64_t kThreadLocalPageSize = 4096;
+constexpr std::uint64_t kPageSize = 4096;
 constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
 constexpr std::uint64_t kHeapGranularity = 2 * 1024 * 1024;
 constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
@@ -400,13 +401,16 @@ BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
 struct LoadedImage {
     std::string_view name;
     std::uint64_t base;
+    const BiwaNsoProgram* program;
     lift::Module module;
     bool run_initializers;
 };
 
 struct LoadedProcess {
     GuestMemory memory;
+    std::vector<BiwaNsoLoadedModule> modules;
     std::vector<std::uint64_t> initializers;
+    std::size_t entry_module = 0;
 };
 
 struct Export {
@@ -577,24 +581,61 @@ Result<LoadedImage> ReadImage(const BootModule& input) {
     if (!patched) {
         return std::unexpected(std::move(patched).error().WithContext(input.name));
     }
-    return LoadedImage{input.name, input.base, std::move(*module), input.run_initializers};
+    return LoadedImage{input.name, input.base, input.program, std::move(*module), input.run_initializers};
 }
 
-Status MapImage(GuestMemory& memory, const LoadedImage& image) {
+std::uint64_t PageEnd(std::uint64_t offset) {
+    return (offset + kPageSize - 1) & ~(kPageSize - 1);
+}
+
+Status PlaceImages(std::vector<LoadedImage>& images, std::uint64_t base) {
+    std::vector<LoadedImage*> order;
+    order.reserve(images.size());
+    for (auto& image : images) {
+        order.push_back(&image);
+    }
+    const auto rank = [](const LoadedImage* image) {
+        return image->name == "rtld" ? 0 : image->name == "main" ? 1 : image->name == "sdk" ? 3 : 2;
+    };
+    std::ranges::stable_sort(order, {}, rank);
+    for (auto* image : order) {
+        image->base = base;
+        const auto size = PageEnd(image->module.zero_fill.end);
+        if (size > UINT64_MAX - base) {
+            return Failf(Errc::kInvalidArgument, "packed NSO address overflows for {}", image->name);
+        }
+        base += size;
+    }
+    return {};
+}
+
+Status MapImage(GuestMemory& memory, const LoadedImage& image, bool packed) {
     const auto& module = image.module;
     const auto bytes = std::span<const std::byte>(module.image);
+    std::uint64_t previous_end = 0;
     const auto map_segment = [&](lift::Range range, std::uint64_t mapped_end, GuestAccess access,
                                  GuestMemoryType type) -> Status {
+        if (packed && previous_end < range.begin) {
+            BIWA_RETURN_IF_ERROR(memory.Map(image.base + previous_end, range.begin - previous_end,
+                                            GuestAccess::kNone, {}, GuestMemoryType::kReserved));
+        }
+        previous_end = mapped_end;
         if (range.begin == mapped_end) {
             return {};
         }
         return memory.Map(image.base + range.begin, mapped_end - range.begin, access,
                           bytes.subspan(range.begin, range.Size()), type);
     };
-    BIWA_RETURN_IF_ERROR(map_segment(module.text, module.text.end, GuestAccess::kRead | GuestAccess::kExecute,
+    const auto text_limit = module.rodata.Size() ? module.rodata.begin : module.data.begin;
+    const auto text_end = packed ? std::min(PageEnd(module.text.end), text_limit) : module.text.end;
+    BIWA_RETURN_IF_ERROR(map_segment(module.text, text_end, GuestAccess::kRead | GuestAccess::kExecute,
                                      GuestMemoryType::kCode));
-    BIWA_RETURN_IF_ERROR(map_segment(module.rodata, module.rodata.end, GuestAccess::kRead, GuestMemoryType::kCode));
-    return map_segment(module.data, module.zero_fill.end, kReadWrite, GuestMemoryType::kCodeData);
+    if (module.rodata.Size() != 0) {
+        const auto ro_end = packed ? std::min(PageEnd(module.rodata.end), module.data.begin) : module.rodata.end;
+        BIWA_RETURN_IF_ERROR(map_segment(module.rodata, ro_end, GuestAccess::kRead, GuestMemoryType::kCode));
+    }
+    const auto data_end = packed ? PageEnd(module.zero_fill.end) : module.zero_fill.end;
+    return map_segment(module.data, data_end, kReadWrite, GuestMemoryType::kCodeData);
 }
 
 Status AppendInitializers(LoadedProcess& process, const LoadedImage& image) {
@@ -628,7 +669,7 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
     if (!main) {
         return std::unexpected(main.error());
     }
-    if (!options.apply_main_relocations &&
+    if (!options.boot_rtld && !options.apply_main_relocations &&
         (options.run_main_initializers || !options.companions.empty() || !options.imports.empty() ||
          std::ranges::any_of(main->module.relocations, [](const auto& relocation) {
              return relocation.type != lift::kRelocRelative;
@@ -639,30 +680,48 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
     std::vector<LoadedImage> images;
     images.reserve(options.companions.size() + 1);
     images.push_back(std::move(*main));
+    const bool packed = options.contiguous_modules || options.boot_rtld;
     std::set<std::string_view> names{"main"};
     for (const auto& companion : options.companions) {
         if (companion.name.empty() || !names.insert(companion.name).second) {
             return Failf(Errc::kInvalidArgument, "invalid or duplicate module name '{}'", companion.name);
         }
-        auto image = ReadImage(companion);
+        auto input = companion;
+        if (packed) {
+            input.base = 0;
+        }
+        auto image = ReadImage(input);
         if (!image) {
             return std::unexpected(image.error());
         }
-        const auto end = image->base + image->module.zero_fill.end;
-        for (const auto& previous : images) {
-            if (image->base < previous.base + previous.module.zero_fill.end && previous.base < end) {
-                return Failf(Errc::kInvalidArgument, "guest image ranges overlap for {} and {}", image->name, previous.name);
+        if (!packed) {
+            const auto end = image->base + image->module.zero_fill.end;
+            for (const auto& previous : images) {
+                if (image->base < previous.base + previous.module.zero_fill.end && previous.base < end) {
+                    return Failf(Errc::kInvalidArgument, "guest image ranges overlap for {} and {}", image->name, previous.name);
+                }
             }
         }
         images.push_back(std::move(*image));
     }
+    if (options.boot_rtld && (!names.contains("rtld") || options.identity.thread_handle == 0 || !options.imports.empty())) {
+        return Fail(Errc::kInvalidArgument, "rtld boot requires an rtld NSO, a main thread handle, and guest-owned imports");
+    }
+    if (packed) {
+        BIWA_RETURN_IF_ERROR(PlaceImages(images, options.base));
+    }
 
-    LoadedProcess process{.memory = GuestMemory{address_limit}, .initializers = {}};
+    LoadedProcess process{.memory = GuestMemory{address_limit}};
+    process.modules.reserve(images.size());
     auto& memory = process.memory;
     Exports exports;
     for (const auto& image : images) {
-        BIWA_RETURN_IF_ERROR(MapImage(memory, image));
-        if (!options.companions.empty()) {
+        BIWA_RETURN_IF_ERROR(MapImage(memory, image, packed));
+        if (options.boot_rtld && image.name == "rtld") {
+            process.entry_module = process.modules.size();
+        }
+        process.modules.push_back({image.program, image.base});
+        if (!options.boot_rtld && !options.companions.empty()) {
             for (const auto& symbol : image.module.symbols) {
                 if (IsExport(symbol)) {
                     const auto [binding, inserted] = exports.try_emplace(symbol.name, Export{&image, &symbol});
@@ -677,6 +736,9 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
     const auto imports = ReserveThunks(memory, options);
     if (!imports) {
         return std::unexpected(imports.error());
+    }
+    if (options.boot_rtld) {
+        return process;
     }
     for (const auto& image : std::span(images).subspan(options.apply_main_relocations ? 0 : 1)) {
         BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, image, *imports, exports));
@@ -743,34 +805,28 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .coverage = {},
     };
     BiwaNsoContext context{
-        .base = options.base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
+        .base = process->modules.front().base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
         .fault_address = 0, .svc = 0, .port_data = options.port_data,
         .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
         .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
         .supervisor_call = SupervisorCall,
         .read_counter = ReadCounter,
     };
-    std::vector<BiwaNsoLoadedModule> modules;
-    modules.reserve(options.companions.size() + 1);
-    modules.push_back({&program, options.base});
-    for (const auto& companion : options.companions) {
-        modules.push_back({companion.program, companion.base});
-    }
     BiwaNsoStartup startup{.initializers = process->initializers.data(), .count = process->initializers.size(),
-                           .completed = 0};
-    report.result = biwa_nso_execute_startup(modules.data(), modules.size(), &report.cpu, &context,
+                           .entry_module = process->entry_module};
+    report.result = biwa_nso_execute_startup(process->modules.data(), process->modules.size(), &report.cpu, &context,
                                             UINT64_MAX - 3, options.max_blocks, &startup);
     report.initializers_scheduled = startup.count;
     report.initializers_completed = startup.completed;
     report.fault_address = context.fault_address;
     report.svc = context.svc;
     report.interpreted_instructions = execution.interpreted;
-    if (const auto main = execution.coverage.find(options.base); main != execution.coverage.end()) {
+    if (const auto main = execution.coverage.find(process->modules.front().base); main != execution.coverage.end()) {
         report.coverage.assign(main->second.begin(), main->second.end());
     }
-    for (const auto& companion : options.companions) {
-        if (const auto covered = execution.coverage.find(companion.base); covered != execution.coverage.end()) {
-            report.companion_coverage.emplace(companion.name,
+    for (std::size_t i = 0; i < options.companions.size(); ++i) {
+        if (const auto covered = execution.coverage.find(process->modules[i + 1].base); covered != execution.coverage.end()) {
+            report.companion_coverage.emplace(options.companions[i].name,
                 std::vector<std::uint64_t>(covered->second.begin(), covered->second.end()));
         }
     }
