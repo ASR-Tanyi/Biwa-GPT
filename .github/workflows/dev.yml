@@ -10,22 +10,23 @@ permissions:
 
 jobs:
   libnx-probe:
-    name: Compile the stock libnx unwind probe
+    name: Compile the stock libnx probes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Build the AArch64 NSO
+      - name: Build the AArch64 NSOs
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e DEVKITPRO=/opt/devkitpro \
-            -v "$PWD:/work" -w /work --entrypoint python3 \
+            -v "$PWD:/work" -w /work --entrypoint bash \
             devkitpro/devkita64@sha256:82575ea78651b530b2e232bb3799cfd1fe331514e053d5f724bb4b28191fb79d \
-            ports/homebrew/libnx-probe/prepare.py ci-libnx --unwind
+            -ec 'python3 ports/homebrew/libnx-probe/prepare.py ci-libnx/unwind --unwind
+                 python3 ports/homebrew/libnx-probe/prepare.py ci-libnx/threads --threads'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: libnx-unwind-input
+          name: libnx-probe-input
           path: ci-libnx
           if-no-files-found: error
 
@@ -114,7 +115,7 @@ jobs:
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: libnx-unwind-input
+          name: libnx-probe-input
           path: ci-libnx
 
       - name: Package and smoke-test the archive
@@ -138,14 +139,17 @@ jobs:
           printf '%s\n' "$output"
           [[ "$output" == *"Reusing NSP extraction"* && "$output" == *"ninja: no work to do"* ]]
           cmake "-DFRAME=$PWD/built frame/frame$EXE_SUFFIX" "-DREQUIRE_FRAME=$REQUIRE_FRAME" -P ../tests/frame_readback.cmake
-          "./biwa$EXE_SUFFIX" build --port ../ci-libnx/libnx-unwind --workspace ../ci-libnx/workspace --out "unwind probe"
-          output=$("./unwind probe/libnx-unwind$EXE_SUFFIX" --offscreen 2>&1) || {
+          for probe in unwind threads; do
+            name="libnx-$probe"
+            input="../ci-libnx/$probe"
+            "./biwa$EXE_SUFFIX" build --port "$input/$name" --workspace "$input/workspace" --out "$probe probe"
+            output=$("./$probe probe/$name$EXE_SUFFIX" --offscreen 2>&1) || {
+              printf '%s\n' "$output"
+              exit 1
+            }
             printf '%s\n' "$output"
-            exit 1
-          }
-          printf '%s\n' "$output"
-          [[ "$output" == *"Biwa libnx throw loop passed"* &&
-             "$output" == *"Biwa libnx unwind probe passed"* && "$output" == *"ExitProcess frames=0"* ]]
+            [[ "$output" == *"Biwa libnx $probe probe passed"* && "$output" == *"ExitProcess frames=0"* ]]
+          done
 
       - name: Upload commit archive
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

@@ -49,8 +49,9 @@ add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c 
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
-add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp)
-target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64 biwa_nx)
+add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
+    src/runtime/src/threads.cpp)
+target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64 biwa_nx Threads::Threads)
 
 add_library(biwa_lift STATIC
     src/lift/src/emitter.cpp src/lift/src/entries.cpp src/lift/src/functions.cpp
@@ -213,7 +214,7 @@ install(FILES LICENSE README.md DESTINATION .)
 install(FILES docs/architecture.md docs/libnx-probe.md docs/player-workflow.md DESTINATION docs)
 install(DIRECTORY ports/synthetic DESTINATION ports FILES_MATCHING PATTERN "*.json" PATTERN "*.hex")
 install(FILES ports/homebrew/libnx-probe/main.c ports/homebrew/libnx-probe/port.cpp ports/homebrew/libnx-probe/prepare.py
-    ports/homebrew/libnx-probe/unwind.cpp ports/homebrew/libnx-probe/unwind_port.cpp
+    ports/homebrew/libnx-probe/unwind.cpp ports/homebrew/libnx-probe/unwind_port.cpp ports/homebrew/libnx-probe/threads.c
     DESTINATION ports/homebrew/libnx-probe)
 install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
 install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)

@@ -46,7 +46,7 @@ struct GuestMapping {
 inline constexpr std::uint32_t kPermissionLocked = 0x10;
 enum class GuestProtectionResult { kOk, kInvalidRange, kOutOfMemory };
 
-// One guest thread. All accesses use a virtual guest address and stay within a mapping.
+// All accesses use a virtual guest address and stay within a mapping. The scheduler serializes guest threads.
 class GuestMemory {
    public:
     GuestMemory() = default;
@@ -64,6 +64,7 @@ class GuestMemory {
     [[nodiscard]] bool Write(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out);
     [[nodiscard]] bool WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored);
+    void ClearExclusive() { reservation_.reset(); }
     [[nodiscard]] bool CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const;
     [[nodiscard]] bool Fetch(std::uint64_t pc, std::uint32_t& word) const;
 

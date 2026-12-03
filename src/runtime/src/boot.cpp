@@ -21,6 +21,7 @@
 #include "biwa/nx/storage.h"
 #include "horizon_result.h"
 #include "ipc.h"
+#include "threads.h"
 
 namespace biwa::runtime {
 namespace {
@@ -40,7 +41,6 @@ constexpr std::uint16_t kSvcSetMemoryPermission = 0x02;
 constexpr std::uint16_t kSvcSetMemoryAttribute = 0x03;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcCloseHandle = 0x16;
-constexpr std::uint16_t kSvcSignalProcessWideKey = 0x1d;
 constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
 constexpr std::uint16_t kSvcSendSyncRequest = 0x21;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
@@ -60,12 +60,16 @@ struct Execution {
     GuestMemory& memory;
     const BootOptions& options;
     std::uint64_t total_memory;
-    std::uint32_t thread_handle;
+    GuestThreads threads;
     Ipc ipc;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
     std::chrono::steady_clock::time_point counter_start = std::chrono::steady_clock::now();
 };
+
+BiwaCpu* Reschedule(void* state, BiwaCpu* cpu, bool returned) {
+    return static_cast<Execution*>(state)->threads.Schedule(*cpu, returned);
+}
 
 std::uint64_t ReadCounter(void* state) {
     using namespace std::chrono;
@@ -270,8 +274,6 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
     auto& execution = *static_cast<Execution*>(context->state);
     const auto& identity = execution.options.identity;
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
-    const bool is_thread = handle == kCurrentThreadHandle ||
-                           (execution.thread_handle != 0 && handle == execution.thread_handle);
     switch (number) {
         case kSvcSetHeapSize:
             return SetHeapSize(*cpu, execution.memory);
@@ -283,17 +285,10 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             return QueryMemory(*cpu, execution.memory);
         case kSvcCloseHandle: {
             const auto closing = static_cast<std::uint32_t>(cpu->x[0]);
-            if (closing != 0 && closing == execution.thread_handle) {
-                execution.thread_handle = 0;
-                cpu->x[0] = 0;
-            } else {
-                cpu->x[0] = execution.ipc.CloseHandle(closing) ? 0 : kResultInvalidHandle;
-            }
+            const bool closed = execution.threads.Close(closing) || execution.ipc.CloseHandle(closing);
+            cpu->x[0] = closed ? 0 : kResultInvalidHandle;
             return BIWA_NSO_OK;
         }
-        case kSvcSignalProcessWideKey:
-            // The bootstrap process has no other thread waiting on a condition variable.
-            return BIWA_NSO_OK;
         case kSvcConnectToNamedPort: {
             const auto connection = execution.ipc.ConnectToNamedPort(execution.memory, cpu->x[1]);
             cpu->x[0] = connection.result;
@@ -305,22 +300,24 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
                                                       cpu->tpidrro_el0);
             return BIWA_NSO_OK;
         case kSvcGetProcessId: {
-            const bool valid = handle == kCurrentProcessHandle || is_thread;
+            const bool valid = handle == kCurrentProcessHandle || execution.threads.Id(handle).has_value();
             cpu->x[0] = valid ? 0 : kResultInvalidHandle;
             cpu->x[1] = valid ? identity.process_id : 0;
             return BIWA_NSO_OK;
         }
-        case kSvcGetThreadId:
-            cpu->x[0] = is_thread ? 0 : kResultInvalidHandle;
-            cpu->x[1] = is_thread ? identity.thread_id : 0;
+        case kSvcGetThreadId: {
+            const auto id = execution.threads.Id(handle);
+            cpu->x[0] = id ? 0 : kResultInvalidHandle;
+            cpu->x[1] = id.value_or(0);
             return BIWA_NSO_OK;
+        }
         case kSvcOutputDebugString:
             cpu->x[0] = OutputDebugString(execution.memory, execution.options.debug_output, cpu->x[0], cpu->x[1]);
             return BIWA_NSO_OK;
         case kSvcGetInfo:
             return GetInfo(*cpu, execution);
         default:
-            return BIWA_NSO_SUPERVISOR_CALL;
+            return execution.threads.Call(*cpu, number);
     }
 }
 
@@ -800,7 +797,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     Execution execution{
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
-        .thread_handle = options.identity.thread_handle,
+        .threads = GuestThreads(process->memory, report.cpu, options.identity),
         .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs)),
         .coverage = {},
     };
@@ -811,6 +808,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
         .supervisor_call = SupervisorCall,
         .read_counter = ReadCounter,
+        .reschedule = Reschedule,
     };
     BiwaNsoStartup startup{.initializers = process->initializers.data(), .count = process->initializers.size(),
                            .entry_module = process->entry_module};

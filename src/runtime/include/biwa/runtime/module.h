@@ -23,7 +23,9 @@ typedef enum BiwaNsoResult {
     BIWA_NSO_UNSUPPORTED_INSTRUCTION,
     BIWA_NSO_SUPERVISOR_CALL,
     BIWA_NSO_HOST_CALLBACK_FAILED,
-    BIWA_NSO_TRANSFER /* Internal result. Retire native continuations and dispatch the current PC. */
+    BIWA_NSO_TRANSFER, /* Internal result. Retire native continuations and dispatch the current PC. */
+    BIWA_NSO_YIELD,    /* The current thread has reached a scheduling point. */
+    BIWA_NSO_NO_RUNNABLE_THREAD
 } BiwaNsoResult;
 
 typedef struct BiwaNsoContext BiwaNsoContext;
@@ -54,6 +56,8 @@ struct BiwaNsoContext {
     BiwaNsoResult (*supervisor_call)(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number);
     uint64_t* block_budget; /* Set by the dispatcher while running compiled blocks. */
     uint64_t (*read_counter)(void* state); /* Monotonic guest system ticks at 19.2 MHz. */
+    /* Optional cooperative scheduler. Returns a CPU at a saved guest PC, or null if none can run. */
+    BiwaCpu* (*reschedule)(void* state, BiwaCpu* current, bool returned);
 };
 
 static inline bool biwa_nso_next_block(BiwaNsoContext* ctx) {

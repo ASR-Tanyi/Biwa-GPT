@@ -121,16 +121,13 @@ static void restore_binding(RunBinding* binding) {
     binding->context->block_budget = binding->previous_budget;
 }
 
-static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
-                               const BiwaNsoLoadedModule* active, uint64_t entry, BiwaCpu* cpu, BiwaNsoContext* context,
-                               uint64_t return_pc, uint64_t* remaining) {
+static BiwaNsoResult run_slice(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                               BiwaNsoContext* context, uint64_t return_pc, uint64_t* remaining) {
     struct BiwaThread thread = {.context = context, .modules = modules, .module_count = count, .return_pc = return_pc};
     RunBinding binding __attribute__((cleanup(restore_binding))) = {cpu, cpu->thread, context, context->block_budget};
     cpu->thread = &thread;
     context->block_budget = remaining;
-    context->base = active->base;
-    cpu->pc = entry;
-    cpu->x[30] = return_pc;
+    const BiwaNsoLoadedModule* active = NULL;
     bool interpreted = false;
     uint64_t fallthrough = 0;
     while (cpu->pc != return_pc) {
@@ -148,7 +145,7 @@ static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
             interpreted = false;
             continue;
         }
-        if (!in_range(cpu->pc, active->base, active->program->text_size)) {
+        if (!active || !in_range(cpu->pc, active->base, active->program->text_size)) {
             active = find_module(modules, count, cpu->pc);
             if (!active) {
                 return BIWA_NSO_MISSING_BLOCK;
@@ -174,6 +171,40 @@ static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count,
         }
     }
     return BIWA_NSO_OK;
+}
+
+static BiwaNsoResult run_entry(const BiwaNsoLoadedModule* modules, size_t count, uint64_t entry, BiwaCpu* cpu,
+                               BiwaNsoContext* context, uint64_t return_pc, uint64_t* remaining) {
+    cpu->pc = entry;
+    cpu->x[30] = return_pc;
+    if (!context->reschedule) {
+        return run_slice(modules, count, cpu, context, return_pc, remaining);
+    }
+
+    BiwaCpu* current = cpu;
+    const uint64_t quantum = 8192;
+    for (;;) {
+        const uint64_t granted = remaining && *remaining < quantum ? *remaining : quantum;
+        uint64_t budget = granted;
+        const BiwaNsoResult result = run_slice(modules, count, current, context, return_pc, &budget);
+        if (remaining) {
+            *remaining -= granted - budget;
+        }
+        const bool returned = result == BIWA_NSO_OK && current != cpu;
+        const bool preempted = result == BIWA_NSO_BLOCK_LIMIT && budget == 0 && (!remaining || *remaining != 0);
+        const bool yielded = result == BIWA_NSO_YIELD && (!remaining || *remaining != 0);
+        if (!returned && !preempted && !yielded) {
+            if (current != cpu) {
+                *cpu = *current;
+            }
+            return result == BIWA_NSO_YIELD ? BIWA_NSO_BLOCK_LIMIT : result;
+        }
+        BiwaCpu* const next = context->reschedule(context->state, current, returned);
+        if (!next) {
+            return BIWA_NSO_NO_RUNNABLE_THREAD;
+        }
+        current = next;
+    }
 }
 
 BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
@@ -211,9 +242,8 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
         sem_clrex(&entry_state);
         for (size_t i = 0; i < startup->count; ++i) {
             const uint64_t pc = startup->initializers[i];
-            const BiwaNsoLoadedModule* owner = find_module(modules, count, pc);
             *cpu = entry_state;
-            const BiwaNsoResult result = run_entry(modules, count, owner, pc, cpu, context, return_pc, remaining);
+            const BiwaNsoResult result = run_entry(modules, count, pc, cpu, context, return_pc, remaining);
             if (result != BIWA_NSO_OK) {
                 return result;
             }
@@ -224,7 +254,7 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
         *cpu = entry_state;
     }
 
-    return run_entry(modules, count, active, active->base + program->entry, cpu, context, return_pc, remaining);
+    return run_entry(modules, count, active->base + program->entry, cpu, context, return_pc, remaining);
 }
 
 BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
@@ -254,7 +284,7 @@ BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t numbe
         return BIWA_NSO_SUPERVISOR_CALL;
     }
     const BiwaNsoResult result = context->supervisor_call(cpu, context, number);
-    if (result == BIWA_NSO_OK) {
+    if (result == BIWA_NSO_OK || result == BIWA_NSO_YIELD) {
         context->svc = 0;
     }
     return result;

@@ -38,6 +38,16 @@ python3 ports/homebrew/libnx-probe/prepare.py probe-unwind --unwind
 
 The expected output includes `Biwa libnx throw loop passed`, `Biwa libnx unwind probe passed`, and `ExitProcess frames=0`. The Windows kit can build the same workspace and port. Run `libnx-unwind.exe --offscreen` in Windows or under 64-bit Wine. The synthetic NSO test also propagates a host C++ exception through generated C and checks for PE unwind entries on Windows.
 
+## Threads
+
+```sh
+python3 ports/homebrew/libnx-probe/prepare.py probe-threads --threads
+./biwa build --port probe-threads/libnx-threads --workspace probe-threads/workspace --out probe-threads/play
+./probe-threads/play/libnx-threads --offscreen
+```
+
+The probe starts a guest worker on a supplied stack, waits for preemption in an atomic load loop, and checks mutex handoff, condition signaling, timeout, thread-local memory and join. The expected output includes `Biwa libnx threads probe passed` and `ExitProcess frames=0`. Development CI runs the unwind and thread probes on both hosts.
+
 ## Startup scope
 
 The guest selects `AppletType_None` and a single filesystem session. Libnx's default app lifecycle opens SM, time and filesystem sessions. The headless time implementation supplies host POSIX time and a monotonic 19.2 MHz counter. Libnx continues with its own defaults when optional firmware, timezone or SD-card requests fail.
