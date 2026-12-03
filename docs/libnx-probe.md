@@ -46,7 +46,7 @@ python3 ports/homebrew/libnx-probe/prepare.py probe-threads --threads
 ./probe-threads/play/libnx-threads --offscreen
 ```
 
-The probe starts a guest worker on a supplied stack, waits for preemption in an atomic load loop, and checks mutex handoff, condition signaling, timeout, thread-local memory and join. The expected output includes `Biwa libnx threads probe passed` and `ExitProcess frames=0`. Development CI runs the unwind and thread probes on both hosts.
+The probe starts a guest worker on a supplied stack, waits for preemption in an atomic load loop, and checks mutex handoff, condition signaling, timeout, thread-local memory and join. It also sends a libnx `fsp-srv` content-path request with an HIPC X descriptor. The expected output includes `Biwa libnx threads probe passed` and `ExitProcess frames=0`. Development CI runs the unwind and thread probes on both hosts.
 
 ## Startup scope
 

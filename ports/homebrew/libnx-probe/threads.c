@@ -66,6 +66,14 @@ int main(void) {
         DEBUG("Biwa libnx threads probe failed");
         return 1;
     }
+    FsFileSystem fs;
+    const Result result = fsOpenFileSystem(&fs, FsFileSystemType_ApplicationPackage, "/unmounted.nsp");
+    if (R_SUCCEEDED(result)) {
+        fsFsClose(&fs);
+    } else if (result != MAKERESULT(2, 1002)) {
+        DEBUG("Biwa libnx filesystem path request failed");
+        return 1;
+    }
     DEBUG("Biwa libnx threads probe passed");
     return 0;
 }

@@ -21,10 +21,16 @@ namespace biwa::runtime {
 enum class IpcProtocol { kCmif, kTipc };
 enum class IpcRequestType { kClose, kRequest, kControl, kCloseObject };
 
-struct ReceiveBuffer {
+struct MapAliasBuffer {
     std::uint64_t address;
     std::uint64_t size;
     std::uint32_t mode;
+};
+
+struct PointerBuffer {
+    std::uint64_t address;
+    std::uint16_t size;
+    std::uint8_t index;
 };
 
 struct IpcRequest {
@@ -34,7 +40,9 @@ struct IpcRequest {
     bool sends_pid = false;
     std::span<const std::uint32_t> payload{};
     std::optional<std::uint32_t> domain_object{};
-    std::optional<ReceiveBuffer> receive_buffer{};
+    std::optional<MapAliasBuffer> receive_buffer{};
+    std::span<const std::uint32_t> send_pointer_words{};
+    std::span<const std::uint32_t> send_alias_words{};
 };
 
 struct NewDomainObject {
@@ -87,6 +95,8 @@ constexpr std::uint16_t kTipcClose = 0xf;
 constexpr std::uint16_t kTipcCommandBase = 0x10;
 constexpr std::uint32_t kHasSpecialHeader = 1u << 31;
 constexpr std::uint32_t kRawWordCountMask = 0x3ff;
+constexpr std::uint32_t kSendPointerCountMask = 0xfu << 16;
+constexpr std::uint32_t kSendAliasCountMask = 0xfu << 20;
 constexpr std::uint32_t kReceiveCountMask = 0xfu << 24;
 constexpr std::uint32_t kSendPid = 1;
 constexpr std::uint32_t kMoveOneHandle = 1u << 5;
@@ -94,6 +104,7 @@ constexpr std::uint32_t kCmifInMagic = 0x49434653;   // SFCI
 constexpr std::uint32_t kCmifOutMagic = 0x4f434653;  // SFCO
 constexpr std::size_t kHipcHeaderWords = 2;
 constexpr std::size_t kMapAliasWords = 3;
+constexpr std::size_t kPointerWords = 2;
 constexpr std::size_t kCmifHeaderWords = 4;
 constexpr std::size_t kCmifPaddingWords = 4;
 constexpr std::size_t kDomainHeaderWords = 4;
@@ -107,11 +118,16 @@ constexpr std::uint32_t kMakeLanguageCode = 2;
 constexpr std::uint32_t kGetAvailableLanguageCodes2 = 5;
 constexpr std::uint32_t kGetAvailableLanguageCodeCount2 = 6;
 constexpr std::uint32_t kSetCurrentProcess = 1;
+constexpr std::uint32_t kOpenFileSystem = 0;
+constexpr std::uint32_t kOpenFileSystemWithId = 8;
+constexpr std::uint32_t kOpenFileSystemWithAttributes = 10;
 constexpr std::uint32_t kOpenDataStorageByCurrentProcess = 200;
 constexpr std::uint32_t kStorageRead = 0;
 constexpr std::uint32_t kStorageGetSize = 4;
 constexpr std::uint32_t kMapAliasNormal = 0;
 constexpr std::uint32_t kMapAliasNonSecure = 1;
+constexpr std::uint32_t kMapAliasInvalid = 2;
+constexpr std::size_t kFsPathSize = 0x301;
 
 // LanguageCode entries are zero-padded eight-byte strings in Horizon Language order.
 constexpr char kLanguageCodes[][8] = {
@@ -122,38 +138,51 @@ constexpr char kLanguageCodes[][8] = {
 // The first 0x100 bytes of the TLR contain the HIPC command buffer.
 using CommandBuffer = std::array<std::uint32_t, 0x100 / sizeof(std::uint32_t)>;
 
+MapAliasBuffer DecodeMapAlias(std::span<const std::uint32_t, kMapAliasWords> words) {
+    const auto upper = words[2];
+    return {.address = words[1] | (std::uint64_t{upper >> 28} << 32) | (std::uint64_t{(upper >> 2) & 0x3fffff} << 36),
+            .size = words[0] | (std::uint64_t{(upper >> 24) & 0xf} << 32), .mode = upper & 3};
+}
+
+PointerBuffer DecodePointer(std::span<const std::uint32_t, kPointerWords> words) {
+    const auto header = words[0];
+    return {.address = words[1] | (std::uint64_t{(header >> 12) & 0xf} << 32) |
+                       (std::uint64_t{(header >> 6) & 0x3f} << 36),
+            .size = static_cast<std::uint16_t>(header >> 16), .index = static_cast<std::uint8_t>(header & 0x3f)};
+}
+
 std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffer, bool is_domain) {
     const auto tag = static_cast<std::uint16_t>(buffer[0]);
     const auto flags = buffer[1];
     const auto receive_count = (buffer[0] & kReceiveCountMask) >> 24;
-    if ((buffer[0] & ~(0xffffu | kReceiveCountMask)) != 0 ||
+    const auto pointer_count = (buffer[0] & kSendPointerCountMask) >> 16;
+    const auto alias_count = (buffer[0] & kSendAliasCountMask) >> 20;
+    if ((buffer[0] & ~(0xffffu | kSendPointerCountMask | kSendAliasCountMask | kReceiveCountMask)) != 0 ||
         (flags & ~(kHasSpecialHeader | kRawWordCountMask)) != 0 ||
-        receive_count > 1 || (receive_count != 0 && tag != kCmifRequest)) {
-        return std::unexpected(kUnsupported);  // Only one map-alias receive descriptor on a CMIF request.
+        receive_count > 1 || ((receive_count || pointer_count || alias_count) && tag != kCmifRequest)) {
+        return std::unexpected(kUnsupported);
     }
     const bool sends_pid = (flags & kHasSpecialHeader) != 0;
     if (sends_pid && buffer[kHipcHeaderWords] != kSendPid) {
         return std::unexpected(kUnsupported);  // The only supported input descriptor is a PID.
     }
     const std::size_t raw_words = flags & kRawWordCountMask;
-    std::size_t raw_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
-    std::optional<ReceiveBuffer> receive_buffer;
+    const std::size_t pointer_start = kHipcHeaderWords + (sends_pid ? 3 : 0);
+    const auto alias_start = pointer_start + pointer_count * kPointerWords;
+    const auto receive_start = alias_start + alias_count * kMapAliasWords;
+    const auto raw_start = receive_start + receive_count * kMapAliasWords;
+    if (raw_start > buffer.size() || raw_words > buffer.size() - raw_start) {
+        return std::unexpected(kInvalidArgument);
+    }
+    const auto pointers = std::span(buffer).subspan(pointer_start, alias_start - pointer_start);
+    const auto aliases = std::span(buffer).subspan(alias_start, receive_start - alias_start);
+    std::optional<MapAliasBuffer> receive_buffer;
     if (receive_count != 0) {
-        const auto upper = buffer[raw_start + 2];
-        const auto mode = upper & 3;
-        if (mode != kMapAliasNormal && mode != kMapAliasNonSecure) {
+        const auto descriptor = DecodeMapAlias(std::span(buffer).subspan(receive_start).first<kMapAliasWords>());
+        if (descriptor.mode != kMapAliasNormal && descriptor.mode != kMapAliasNonSecure) {
             return std::unexpected(kUnsupported);
         }
-        receive_buffer = ReceiveBuffer{
-            .address = buffer[raw_start + 1] | (std::uint64_t{upper >> 28} << 32) |
-                       (std::uint64_t{(upper >> 2) & 0x3fffff} << 36),
-            .size = buffer[raw_start] | (std::uint64_t{(upper >> 24) & 0xf} << 32),
-            .mode = mode,
-        };
-        raw_start += kMapAliasWords;
-    }
-    if (raw_words > buffer.size() - raw_start) {
-        return std::unexpected(kInvalidArgument);
+        receive_buffer = descriptor;
     }
     if (tag == kCmifClose || tag == kTipcClose) {
         if (sends_pid || raw_words != 0) {
@@ -199,7 +228,8 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         if (data_size != cmif.size_bytes()) {
             return std::unexpected(kInvalidArgument);
         }
-        if (operation == kDomainCloseObject && !sends_pid && !receive_buffer && cmif.empty()) {
+        if (operation == kDomainCloseObject && !sends_pid && !receive_buffer && pointers.empty() && aliases.empty() &&
+            cmif.empty()) {
             return IpcRequest{.protocol = IpcProtocol::kCmif, .type = IpcRequestType::kCloseObject,
                               .domain_object = domain_object};
         }
@@ -214,8 +244,35 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         .protocol = IpcProtocol::kCmif, .type = tag == kCmifControl ? IpcRequestType::kControl : IpcRequestType::kRequest,
         .command = cmif[2], .sends_pid = sends_pid,
         .payload = cmif.subspan(kCmifHeaderWords), .domain_object = domain_object,
-        .receive_buffer = receive_buffer,
+        .receive_buffer = receive_buffer, .send_pointer_words = pointers, .send_alias_words = aliases,
     };
+}
+
+std::uint32_t CheckSendBuffers(const GuestMemory& memory, const IpcRequest& request) {
+    const auto readable = [&](std::uint64_t address, std::uint64_t size) {
+        return size == 0 || (size <= std::numeric_limits<std::size_t>::max() &&
+                            memory.CanAccess(address, static_cast<std::size_t>(size), GuestAccess::kRead));
+    };
+    for (auto words = request.send_pointer_words; !words.empty(); words = words.subspan(kPointerWords)) {
+        const auto buffer = DecodePointer(words.first<kPointerWords>());
+        if (!readable(buffer.address, buffer.size)) {
+            return kInvalidCurrentMemory;
+        }
+    }
+    for (auto words = request.send_alias_words; !words.empty(); words = words.subspan(kMapAliasWords)) {
+        const auto buffer = DecodeMapAlias(words.first<kMapAliasWords>());
+        if (buffer.mode == kMapAliasInvalid) {
+            return kUnsupported;
+        }
+        if (!readable(buffer.address, buffer.size)) {
+            return kInvalidCurrentMemory;
+        }
+    }
+    return 0;
+}
+
+bool IsContentPathCommand(std::uint32_t command) {
+    return command == kOpenFileSystem || command == kOpenFileSystemWithId || command == kOpenFileSystemWithAttributes;
 }
 
 bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& request, const IpcReply& reply) {
@@ -415,8 +472,26 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchSettings(const IpcRequest& r
     }
 }
 
-std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const Session& session, const IpcRequest& request) {
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const Session& session, const IpcRequest& request,
+                                                           const GuestMemory& memory) {
     switch (request.command) {
+        case kOpenFileSystem:
+        case kOpenFileSystemWithId:
+        case kOpenFileSystemWithAttributes: {
+            const auto expected_words = request.command == kOpenFileSystem ? 1u : 4u;
+            if (request.sends_pid || request.payload.size() != expected_words ||
+                request.send_pointer_words.size() != kPointerWords || !request.send_alias_words.empty()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto source = DecodePointer(request.send_pointer_words.first<kPointerWords>());
+            std::array<char, kFsPathSize> path;
+            if (source.index != 0 || source.size != path.size() ||
+                !memory.Read(source.address, std::as_writable_bytes(std::span(path))) ||
+                std::ranges::find(path, '\0') == path.end()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{.result = session.registered ? kFsTargetNotFound : kFsNotInitialized};
+        }
         case kSetCurrentProcess:
             if (!request.sends_pid || request.payload.size() != 2) {
                 return std::unexpected(kInvalidArgument);
@@ -529,6 +604,13 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         }
         service = object->service;
     }
+    if (const auto result = CheckSendBuffers(memory, request); result != 0) {
+        return std::unexpected(result);
+    }
+    if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) &&
+        (service != IpcService::kFilesystem || !IsContentPathCommand(request.command))) {
+        return std::unexpected(kUnsupported);
+    }
     if (const auto& output = request.receive_buffer) {
         const bool settings_receive = service == IpcService::kSettings &&
                                       request.command == kGetAvailableLanguageCodes2 &&
@@ -548,7 +630,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         case IpcService::kSettings:
             return DispatchSettings(request);
         case IpcService::kFilesystem:
-            return DispatchFilesystem(session, request);
+            return DispatchFilesystem(session, request, memory);
         case IpcService::kStorage:
             return DispatchStorage(request, memory);
         case IpcService::kTime:

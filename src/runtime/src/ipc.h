@@ -55,7 +55,7 @@ class Ipc {
         const Session& session, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSettings(const IpcRequest& request) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFilesystem(
-        const Session& session, const IpcRequest& request);
+        const Session& session, const IpcRequest& request, const GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
                                                                         GuestMemory& memory) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);

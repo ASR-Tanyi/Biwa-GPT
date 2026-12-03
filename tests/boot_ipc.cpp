@@ -395,6 +395,26 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(fs, open) || reply[6] != fs_result(6902) || !send(fs, initialize) || reply[6] != 0) {
         return Failure("fsp-srv must register the current process before opening its storage");
     }
+    const auto path_address = cpu->sp - 0x800;
+    constexpr char path[0x301] = "/unmounted.nsp";
+    const auto path_desc = static_cast<std::uint32_t>((sizeof(path) << 16) | (((path_address >> 32) & 0xf) << 12) |
+                                                      (((path_address >> 36) & 0x3f) << 6));
+    const auto path_low = static_cast<std::uint32_t>(path_address);
+    const std::array<std::uint32_t, 13> open_path{0x00010004, 9, path_desc, path_low, kSfci, 0, 0, 0, 0};
+    std::array<std::uint32_t, 16> with_alias{0x00110004, 9, path_desc, path_low, 0, 0, 0, 0, kSfci, 0, 0, 0, 0};
+    const auto alias = BindReceive(with_alias, path_address, 8);
+    // Move the alias descriptor after the X descriptor. Their order controls CMIF alignment.
+    std::copy_n(alias.begin() + 2, 3, with_alias.begin() + 4);
+    auto bad_alias = with_alias;
+    bad_alias[6] |= 1u << 20;
+    auto bad_pointer = open_path;
+    bad_pointer[2] |= 1u << 11;
+    constexpr std::array<std::uint32_t, 2> oversized{0x00ff0004, 9};
+    if (!context->write(context->state, path_address, path, sizeof(path)) ||
+        !send(fs, open_path) || reply[6] != fs_result(1002) || !send(fs, bad_pointer, 0xd401) ||
+        !send(fs, with_alias, 0x1c01) || !send(fs, bad_alias, 0xd401) || !send(fs, oversized, 0x1c01)) {
+        return Failure("HIPC send descriptors must preserve message alignment and validate their full addresses");
+    }
     const auto* image_size = static_cast<const std::uint64_t*>(context->port_data);
     if (!image_size) {
         if (!send(fs, open) || reply[6] != fs_result(1002) || reply[1] != 6) {
