@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -186,6 +187,7 @@ class NvnFrame {
     BiwaNsoResult PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult Stop(std::string_view operation, std::string_view reason);
 
+    std::mutex mutex_;
     const FrameMode mode_;
     const FramePipeline pipeline_;
     std::map<std::uint64_t, Resource> objects_;

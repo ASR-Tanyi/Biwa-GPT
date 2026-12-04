@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <mutex>
 
 #include "biwa/nx/storage.h"
 
@@ -56,12 +57,14 @@ class Ipc {
 
     [[nodiscard]] Session* Find(std::uint32_t handle);
     [[nodiscard]] bool HasHandle(std::uint32_t handle, IpcService service) const;
+    [[nodiscard]] bool CloseLocked(std::uint32_t handle);
     [[nodiscard]] Connection Open(IpcService service, bool registered = false);
     [[nodiscard]] DomainObject* FindDomainObject(std::uint32_t owner, std::uint32_t id);
     [[nodiscard]] IpcReply StageDomainObject(IpcService service) const;
     void CloseDomainObjects(std::uint32_t owner);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(
-        const Session& session, const IpcRequest& request, GuestMemory& memory, std::uint64_t address);
+        const Session& session, const IpcRequest& request, GuestMemory& memory, std::uint64_t address,
+        std::unique_lock<std::mutex>& lock);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchControl(
         const Session& session, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSettings(const IpcRequest& request) const;
@@ -74,6 +77,7 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchDisplay(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 
+    mutable std::mutex mutex_;
     std::array<Session, 64> sessions_{};
     std::array<DomainObject, 128> objects_{};
     std::array<std::uint32_t, 2> language_code_{};

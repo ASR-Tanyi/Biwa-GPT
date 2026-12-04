@@ -70,6 +70,7 @@ BiwaNsoResult NvnFrame::Invoke(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!self) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
+    const std::lock_guard lock(self->mutex_);
     try {
         return (self->*handler)(*cpu, *context);
     } catch (const std::bad_alloc&) {
@@ -155,7 +156,11 @@ std::span<const BiwaGuestThunk> NvnFrame::Thunks() {
 
 BiwaNsoResult NvnFrame::Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context) {
     auto* self = static_cast<NvnFrame*>(context->port_data);
-    return self ? self->Lookup(*cpu, *context, cpu->x[0], true) : BIWA_NSO_HOST_CALLBACK_FAILED;
+    if (!self) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    const std::lock_guard lock(self->mutex_);
+    return self->Lookup(*cpu, *context, cpu->x[0], true);
 }
 
 BiwaNsoResult NvnFrame::Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap) {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -19,6 +20,8 @@ namespace biwa::runtime {
 
 inline constexpr std::uint64_t kBootStackPageSize = 4096;
 inline constexpr std::uint64_t kMaxBootStackSize = 64 * UINT64_C(1024) * 1024;
+inline constexpr std::size_t kGuestTlrSize = 0x200;
+inline constexpr std::size_t kGuestTlrHandleOffset = 0x110;
 
 struct BootImport {
     std::string_view symbol;
@@ -64,6 +67,8 @@ struct BootOptions {
     std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.
     std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
     bool fastmem = false;  // Reserve the guest window before loading any images.
+    bool cooperative_threads = false;  // Deterministic single-host-thread execution for tests.
+    bool condvar_timeout_reacquires = true;
 };
 
 struct BootReport {

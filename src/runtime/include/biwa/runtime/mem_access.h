@@ -35,11 +35,17 @@ static inline uint8_t* biwa_fastmem_address(BiwaNsoContext* ctx, uint64_t addres
 }
 
 static inline bool biwa_fastmem_read(BiwaNsoContext* ctx, uint64_t address, void* data, size_t size) {
-    if (!ctx->fastmem || size == 0) {
+    if (!ctx->fastmem || size == 0 || size > 32 || (size & (size - 1)) != 0) {
         return biwa_checked_read(ctx, address, data, size);
+    }
+    if (ctx->enter_fastmem) {
+        ctx->enter_fastmem(ctx->state);
     }
     const uint8_t* const source = biwa_fastmem_address(ctx, address, size, false);
     if (!source) {
+        if (ctx->leave_fastmem) {
+            ctx->leave_fastmem(ctx->state, address, 0);
+        }
         return false;
     }
     switch (size) {
@@ -53,17 +59,25 @@ static inline bool biwa_fastmem_read(BiwaNsoContext* ctx, uint64_t address, void
                 *(BiwaUnaligned128*)((uint8_t*)data + i) = *(const volatile BiwaUnaligned128*)(source + i);
             }
             break;
-        default: return biwa_checked_read(ctx, address, data, size);
+    }
+    if (ctx->leave_fastmem) {
+        ctx->leave_fastmem(ctx->state, address, 0);
     }
     return true;
 }
 
 static inline bool biwa_fastmem_write(BiwaNsoContext* ctx, uint64_t address, const void* data, size_t size) {
-    if (!ctx->fastmem || size == 0) {
+    if (!ctx->fastmem || size == 0 || size > 64 || (size & (size - 1)) != 0) {
         return biwa_checked_write(ctx, address, data, size);
+    }
+    if (ctx->enter_fastmem) {
+        ctx->enter_fastmem(ctx->state);
     }
     uint8_t* const target = biwa_fastmem_address(ctx, address, size, true);
     if (!target) {
+        if (ctx->leave_fastmem) {
+            ctx->leave_fastmem(ctx->state, address, 0);
+        }
         return false;
     }
     switch (size) {
@@ -78,9 +92,12 @@ static inline bool biwa_fastmem_write(BiwaNsoContext* ctx, uint64_t address, con
                 *(volatile BiwaUnaligned128*)(target + i) = *(const BiwaUnaligned128*)((const uint8_t*)data + i);
             }
             break;
-        default: return biwa_checked_write(ctx, address, data, size);
     }
-    biwa_invalidate_reservation(&ctx->fastmem->reservation, address, size);
+    if (ctx->leave_fastmem) {
+        ctx->leave_fastmem(ctx->state, address, size);
+    } else {
+        biwa_invalidate_reservation(&ctx->fastmem->reservation, address, size);
+    }
     return true;
 }
 

@@ -183,6 +183,10 @@ def main(nso_path, profile_path):
         0xD53B442D,  # MRS X13, FPSR
         0x1E6240E6,  # FCVT S6, D7
         0xD53B442E,  # MRS X14, FPSR
+        0x1E332A50,  # FADD S16, S18, S19, with ties to even.
+        0xD51B440F,  # MSR FPCR, X15, changing rounding and FZ in the same block.
+        0x1E332A51,  # FADD S17, S18, S19, rounding upward.
+        0x2E25DC94,  # FMUL V20.2S, V4.2S, V5.2S, with the opposite FZ setting.
         RETURN,
     )
     instructions.update({entries[-1] + 4 * i: word for i, word in enumerate(mode_probe)})

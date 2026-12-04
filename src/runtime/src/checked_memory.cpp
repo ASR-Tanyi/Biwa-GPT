@@ -92,7 +92,7 @@ struct CheckedMemoryBackend : RegisterBackend {
 
     BiwaNsoResult ExecuteOrdered(OrderedMemoryForm form, std::uint32_t word) {
         if (form == OrderedMemoryForm::kClearExclusive) {
-            sem_clrex(cpu);
+            biwa_nso_clear_exclusive(cpu, &context);
             return BIWA_NSO_OK;
         }
         const bool pair = form == OrderedMemoryForm::kLoadExclusivePair ||
@@ -110,7 +110,7 @@ struct CheckedMemoryBackend : RegisterBackend {
         // Ordered forms require natural alignment. That also prevents their byte spans from wrapping.
         if (!sem_is_aligned(access.address, access.Size())) {
             if (access.exclusive) {
-                sem_clrex(cpu);
+                biwa_nso_clear_exclusive(cpu, &context);
             }
             Fault(access.address);
             return result;
@@ -126,9 +126,13 @@ struct CheckedMemoryBackend : RegisterBackend {
                 return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
             }
             if (!context.read_exclusive(context.state, access.address, data.data(), access.Size())) {
-                sem_clrex(cpu);
+                biwa_nso_clear_exclusive(cpu, &context);
                 Fault(access.address);
                 return result;
+            }
+        } else if (context.read_ordered) {
+            if (!context.read_ordered(context.state, access.address, data.data(), access.Size())) {
+                Fault(access.address);
             }
         } else {
             Read(access.address, data.data(), access.Size());
@@ -149,13 +153,20 @@ struct CheckedMemoryBackend : RegisterBackend {
     BiwaNsoResult StoreOrdered(const OrderedAccess& access) {
         const auto low = ReadX(access.reg).bits;
         if (!access.exclusive) {
-            Write(access.address, &low, access.bytes);
+            if (context.write_ordered) {
+                if (!context.write_ordered(context.state, access.address, &low, access.bytes)) {
+                    Fault(access.address);
+                }
+            } else {
+                Write(access.address, &low, access.bytes);
+            }
             return result;
         }
         if (!context.write_exclusive) {
             return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
         }
         if (!sem_monitor_take(cpu, access.address, access.Size())) {
+            biwa_nso_clear_exclusive(cpu, &context);
             WriteX(access.status_reg, {1});
             return result;
         }

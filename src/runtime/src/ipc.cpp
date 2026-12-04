@@ -410,6 +410,7 @@ Ipc::Connection Ipc::ConnectToNamedPort(const GuestMemory& memory, std::uint64_t
             return {kResultInvalidPointer};
         }
         if (name[i] == '\0') {
+            const std::lock_guard lock(mutex_);
             return std::string_view(name.data(), i) == "sm:" ? Open(IpcService::kManager) : Connection{kPortNotFound};
         }
     }
@@ -417,6 +418,11 @@ Ipc::Connection Ipc::ConnectToNamedPort(const GuestMemory& memory, std::uint64_t
 }
 
 bool Ipc::CloseHandle(std::uint32_t handle) {
+    const std::lock_guard lock(mutex_);
+    return CloseLocked(handle);
+}
+
+bool Ipc::CloseLocked(std::uint32_t handle) {
     if (auto* session = Find(handle)) {
         if (session->domain) {
             CloseDomainObjects(handle);
@@ -434,10 +440,12 @@ bool Ipc::HasHandle(std::uint32_t handle, IpcService service) const {
 }
 
 bool Ipc::IsIdleEvent(std::uint32_t handle) const {
+    const std::lock_guard lock(mutex_);
     return HasHandle(handle, IpcService::kIdleEvent);
 }
 
 bool Ipc::IsHidSharedMemory(std::uint32_t handle) const {
+    const std::lock_guard lock(mutex_);
     return HasHandle(handle, IpcService::kHidSharedMemory);
 }
 
@@ -872,7 +880,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, const IpcRequest& request,
-                                                    GuestMemory& memory, std::uint64_t address) {
+                                                    GuestMemory& memory, std::uint64_t address,
+                                                    std::unique_lock<std::mutex>& lock) {
     if (request.type == IpcRequestType::kControl) {
         if (!request.copied_handles.empty()) {
             return std::unexpected(kUnsupported);
@@ -925,6 +934,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
         case IpcService::kFilesystem:
             return DispatchFilesystem(session, request, memory);
         case IpcService::kStorage:
+            // The pinned storage and parsed request outlive the session lookup. Host I/O can block here.
+            lock.unlock();
             return DispatchStorage(request, memory);
         case IpcService::kTime:
         case IpcService::kSystemClock:
@@ -1059,6 +1070,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(const Session& session, con
 }
 
 std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t address) {
+    std::unique_lock lock(mutex_);
     auto* session = Find(handle);
     if (!session || session->service == IpcService::kIdleEvent || session->service == IpcService::kHidSharedMemory) {
         return kResultInvalidHandle;
@@ -1085,16 +1097,20 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         session->closed = true;
         return kSessionClosed;
     }
-    const auto reply = Dispatch(*session, *request, memory, address);
+    const auto reply = Dispatch(*session, *request, memory, address, lock);
     if (!reply) {
         return reply.error();
     }
+    if (!lock.owns_lock()) {
+        // A storage reply contains no handle or domain changes.
+        return WriteReply(memory, address, *request, *reply) ? 0 : kResultInvalidPointer;
+    }
     if (!WriteReply(memory, address, *request, *reply)) {
         if (reply->move_handle != 0) {
-            (void)CloseHandle(reply->move_handle);
+            (void)CloseLocked(reply->move_handle);
         }
         if (reply->copy_handle != 0) {
-            (void)CloseHandle(reply->copy_handle);
+            (void)CloseLocked(reply->copy_handle);
         }
         return kResultInvalidPointer;
     }

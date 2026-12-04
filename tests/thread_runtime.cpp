@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <iterator>
+#include <mutex>
+#include <ostream>
+#include <streambuf>
+#include <string_view>
+#include <thread>
+
+#include "biwa/runtime/boot.h"
+#include "biwa/runtime/mem_access.h"
+
+extern "C" const BiwaNsoProgram biwa_nso_program;
+
+namespace {
+
+using namespace std::chrono_literals;
+constexpr std::uint32_t kTimedOut = 0xea01;
+constexpr std::uint64_t kWorker = 0x40;
+constexpr std::uint64_t kMainHandle = biwa::runtime::kMainThreadHandle;
+
+class BlockingOutput : public std::streambuf {
+   public:
+    bool WaitForWrite() {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, 3s, [&] { return entered_; }) && writer_ != std::this_thread::get_id();
+    }
+
+    void Release() {
+        const std::lock_guard lock(mutex_);
+        released_ = true;
+        changed_.notify_one();
+    }
+
+   protected:
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        if (size != 1 || *data != 'B') {
+            return 0;
+        }
+        std::unique_lock lock(mutex_);
+        writer_ = std::this_thread::get_id();
+        entered_ = true;
+        changed_.notify_one();
+        return changed_.wait_for(lock, 3s, [&] { return released_; }) ? size : 0;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::thread::id writer_;
+    bool entered_ = false;
+    bool released_ = false;
+};
+
+struct Probe {
+    BlockingOutput output;
+    bool reacquires;
+};
+
+BiwaNsoResult Worker(BiwaCpu* cpu, BiwaNsoContext* context) {
+    const auto marker = cpu->x[0];
+    const char message = 'B';
+    cpu->x[0] = cpu->tpidrro_el0;
+    cpu->x[1] = 1;
+    std::uint32_t handle = 0;
+    if (!context->write(context->state, cpu->x[0], &message, sizeof(message)) ||
+        !context->read(context->state, cpu->tpidrro_el0 + biwa::runtime::kGuestTlrHandleOffset, &handle, sizeof(handle)) ||
+        handle < 0x100 || biwa_nso_svc(cpu, context, 0x27) != BIWA_NSO_OK || cpu->x[0] != 0) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    std::uint64_t progress = 0;
+    if (!BIWA_MEM_LOAD(context, marker, &progress, sizeof(progress)) || progress != 42) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    return biwa_nso_svc(cpu, context, 0x0a);  // ExitThread
+}
+
+bool Join(BiwaCpu* cpu, BiwaNsoContext* context, std::uint32_t handle, std::uint64_t timeout, std::uint32_t expected) {
+    const auto buffer = cpu->tpidrro_el0;
+    if (!context->write(context->state, buffer, &handle, sizeof(handle))) {
+        return false;
+    }
+    cpu->x[1] = buffer;
+    cpu->x[2] = 1;
+    cpu->x[3] = timeout;
+    return biwa_nso_svc(cpu, context, 0x18) == BIWA_NSO_OK && cpu->x[0] == expected &&
+           (expected != 0 || cpu->x[1] == 0);
+}
+
+bool CheckTimeout(BiwaCpu* cpu, BiwaNsoContext* context, bool reacquires) {
+    const auto mutex = cpu->sp - 64;
+    const auto condition = mutex + 4;
+    const std::uint64_t words = kMainHandle;
+    if (!BIWA_MEM_STORE(context, mutex, &words, sizeof(words))) {
+        return false;
+    }
+    // Reject a read-only condition word before releasing the mutex.
+    cpu->x[0] = mutex;
+    cpu->x[1] = context->base;
+    cpu->x[2] = kMainHandle;
+    cpu->x[3] = 0;
+    std::uint64_t observed = UINT64_MAX;
+    if (biwa_nso_svc(cpu, context, 0x1c) != BIWA_NSO_OK || cpu->x[0] == 0 || cpu->x[0] == kTimedOut ||
+        !BIWA_MEM_LOAD(context, mutex, &observed, sizeof(observed)) || observed != kMainHandle) {
+        return false;
+    }
+    cpu->x[0] = mutex;
+    cpu->x[1] = condition;
+    cpu->x[2] = kMainHandle;
+    cpu->x[3] = 0;
+    return biwa_nso_svc(cpu, context, 0x1c) == BIWA_NSO_OK && cpu->x[0] == kTimedOut &&
+           BIWA_MEM_LOAD(context, mutex, &observed, sizeof(observed)) &&
+           observed == (reacquires ? kMainHandle : 0);
+}
+
+BiwaNsoResult Main(BiwaCpu* cpu, BiwaNsoContext* context) {
+    auto& probe = *static_cast<Probe*>(context->port_data);
+    const auto marker = cpu->sp - 128;
+    cpu->x[1] = context->base + kWorker;
+    cpu->x[2] = marker;
+    cpu->x[3] = cpu->sp - 0x4000;
+    cpu->x[4] = 44;
+    cpu->x[5] = UINT64_MAX - 1;
+    if (biwa_nso_svc(cpu, context, 8) != BIWA_NSO_OK || cpu->x[0] != 0) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
+    if (!Join(cpu, context, handle, 0, kTimedOut)) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    cpu->x[0] = handle;
+    if (biwa_nso_svc(cpu, context, 9) != BIWA_NSO_OK || cpu->x[0] != 0) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+
+    const std::uint64_t progress = 42;
+    const bool passed = probe.output.WaitForWrite() && BIWA_MEM_STORE(context, marker, &progress, sizeof(progress));
+    probe.output.Release();
+    if (!passed || !Join(cpu, context, handle, UINT64_C(5000000000), 0) ||
+        !CheckTimeout(cpu, context, probe.reacquires)) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
+bool Run(const std::filesystem::path& input, bool fastmem, bool reacquires) {
+    Probe probe{.reacquires = reacquires};
+    std::ostream output(&probe.output);
+    const BiwaNsoBlock blocks[] = {{0, Main}, {kWorker, Worker}};
+    auto program = biwa_nso_program;
+    program.blocks = blocks;
+    program.block_count = std::size(blocks);
+    const auto report = biwa::runtime::BootNso(input, program, {
+        .port_data = &probe, .run_main_initializers = false,
+        .identity = {.thread_handle = static_cast<std::uint32_t>(kMainHandle)},
+        .debug_output = &output, .fastmem = fastmem, .condvar_timeout_reacquires = reacquires,
+    });
+    if (!report) {
+        std::cerr << report.error() << '\n';
+    }
+    return report && report->result == BIWA_NSO_SUPERVISOR_CALL && report->svc == biwa::runtime::kSvcExitProcess;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        return 2;
+    }
+    const bool fastmem = std::string_view(argv[2]) == "fastmem";
+    if (!Run(argv[1], fastmem, true) || !Run(argv[1], fastmem, false)) {
+        std::cerr << "Concurrent guest progress during blocked host output or timeout handling failed\n";
+        return 1;
+    }
+    return 0;
+}

@@ -44,9 +44,12 @@ The expected output includes `Biwa libnx throw loop passed`, `Biwa libnx unwind 
 python3 ports/homebrew/libnx-probe/prepare.py probe-threads --threads
 ./biwa build --port probe-threads/libnx-threads --workspace probe-threads/workspace --out probe-threads/play
 ./probe-threads/play/libnx-threads --offscreen
+./probe-threads/play/libnx-threads --offscreen --fastmem
 ```
 
-The probe starts a guest worker on a supplied stack. While `main` polls in an atomic load loop, the dispatcher's block budget lets the worker run on the same host thread. The probe checks mutex handoff, condition signaling, timeout, thread-local memory and join. It also sends a libnx `fsp-srv` content-path request with an HIPC X descriptor. The expected output includes `Biwa libnx threads probe passed` and `ExitProcess frames=0`. Development CI runs the unwind and thread probes on both hosts. The retail roadmap requires tests for concurrent host execution and cross-thread exclusives. [Guest thread roadmap](architecture.md#guest-threads)
+The probe checks that an ordinary same-value store by a worker invalidates the main thread's `LDXR` reservation. Four workers then contend on a mutex using `LDAXR` and `STLXR`, exercise kernel handoff and simultaneous exclusive increments, and check guest priority and FIFO order. Condition waits cover one signal, broadcasts with counts of `-1` and `0`, and timeouts that return holding the mutex after contending for reacquisition. Worker IDs, TLRs, and joins are checked before the guest sends the `fsp-srv` HIPC X descriptor request.
+
+Both runs should print `Biwa libnx threads probe passed` and `ExitProcess frames=0`. CI runs them on Windows and Linux, including a Linux ThreadSanitizer build. The separate `threads_checked` and `threads_fastmem` tests cover guest progress during blocked host output and both timeout options. [Guest thread runtime](architecture.md#guest-threads)
 
 ## Startup scope
 

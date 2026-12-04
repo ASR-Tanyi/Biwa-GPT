@@ -313,6 +313,15 @@ BiwaNsoResult biwa_nso_execute_modules(const BiwaNsoLoadedModule* modules, size_
     return biwa_nso_execute_startup(modules, count, cpu, context, return_pc, max_blocks, NULL);
 }
 
+BiwaNsoResult biwa_nso_resume(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
+                               BiwaNsoContext* context, uint64_t return_pc) {
+    if (!modules || !count || !cpu || !context || return_pc % 4 != 0 ||
+        !valid_thunks(context, return_pc) || !valid_modules(modules, count, context, return_pc)) {
+        return BIWA_NSO_INVALID_PROGRAM;
+    }
+    return run_slice(modules, count, cpu, context, return_pc, NULL);
+}
+
 BiwaNsoResult biwa_nso_execute(const BiwaNsoProgram* program, BiwaCpu* cpu, BiwaNsoContext* context,
                                uint64_t return_pc, uint64_t max_blocks) {
     if (!context) {
@@ -328,7 +337,7 @@ BiwaNsoResult biwa_nso_run(const BiwaNsoProgram* program, BiwaCpu* cpu, uint64_t
 }
 
 BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number) {
-    sem_clrex(cpu);
+    biwa_nso_clear_exclusive(cpu, context);
     context->svc = number;
     cpu->pc += 4;
     if (!context->supervisor_call) {

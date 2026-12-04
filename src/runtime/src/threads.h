@@ -4,8 +4,13 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <functional>
+#include <mutex>
 #include <optional>
+#include <thread>
+#include <utility>
 
 #include "biwa/runtime/boot.h"
 
@@ -15,9 +20,14 @@ class Ipc;
 
 class GuestThreads {
    public:
-    GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootIdentity& identity);
+    GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootOptions& options, BiwaNsoControl& control);
+    ~GuestThreads();
 
-    [[nodiscard]] std::optional<std::uint64_t> Id(std::uint32_t handle);
+    void SetRunner(std::function<void(BiwaCpu&)> runner) { runner_ = std::move(runner); }
+    void Stop();
+    void JoinWorkers();
+    void WaitAfterMainExit();
+    [[nodiscard]] std::optional<std::uint64_t> Id(const BiwaCpu& cpu, std::uint32_t handle);
     [[nodiscard]] bool Close(std::uint32_t handle);
     BiwaCpu* Schedule(BiwaCpu& cpu, bool returned);
     BiwaNsoResult Call(BiwaCpu& cpu, std::uint16_t svc, const Ipc& ipc);
@@ -41,22 +51,41 @@ class GuestThreads {
         std::uint64_t mutex = 0;
         std::uint64_t condition = 0;
         std::uint64_t order = 0;
+        std::uint32_t pending_result = 0;
+        std::condition_variable ready;
+        GuestThreads* owner = nullptr;
+#ifdef _WIN32
+        void* native = nullptr;
+#else
+        std::thread native;
+#endif
     };
 
     Thread* Find(std::uint32_t handle);
+    Thread* Current(const BiwaCpu& cpu);
     BiwaNsoResult Create(BiwaCpu& cpu);
-    BiwaNsoResult Wait(BiwaCpu& cpu, const Ipc& ipc);
-    BiwaNsoResult Lock(BiwaCpu& cpu);
-    BiwaNsoResult WaitCondition(BiwaCpu& cpu);
+    BiwaNsoResult Start(BiwaCpu& cpu);
+    static void Join(Thread& thread);
+    void Run(Thread& thread);
+    BiwaNsoResult Wait(Thread& thread, const Ipc& ipc, std::unique_lock<std::mutex>& lock);
+    BiwaNsoResult Lock(Thread& thread);
+    BiwaNsoResult WaitCondition(Thread& thread);
+    BiwaNsoResult CallLocked(Thread& thread, std::uint16_t svc, const Ipc& ipc, std::unique_lock<std::mutex>& lock);
     void SignalCondition(std::uint64_t address, std::int32_t count);
     bool ReleaseMutex(std::uint64_t address);
+    void Reacquire(Thread& thread, std::uint32_t result);
+    bool HasConditionWaiter(std::uint64_t address) const;
+    Thread* FirstWaiter(State state, std::uint64_t address);
     void Wake(Thread& thread, std::uint32_t result);
-    std::optional<std::uint32_t> ReadWord(std::uint64_t address) const;
-    bool WriteWord(std::uint64_t address, std::uint32_t value);
     Clock::time_point WakeReady();
 
     GuestMemory& memory_;
+    const BootOptions& options_;
+    BiwaNsoControl& control_;
+    std::mutex mutex_;
+    std::condition_variable exited_;
     std::deque<Thread> threads_;
+    std::function<void(BiwaCpu&)> runner_;
     std::size_t current_ = 0;
     std::uint64_t next_id_;
     std::uint32_t next_handle_ = 0x100;

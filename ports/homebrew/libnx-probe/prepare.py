@@ -93,6 +93,7 @@ def prepare(output, devkitpro, mode):
                 "runtime": {
                     "run_main_initializers": False,
                     "apply_main_relocations": False,
+                    "condvar_timeout_reacquires": mode == "threads",
                     "main_thread_handle": 64,
                     "max_blocks": 2000000 if mode == "headless" else 50000000,
                 },

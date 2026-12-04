@@ -584,6 +584,9 @@ void GenerateLauncherInputs(const Workspace& workspace, const lift::PortRuntime&
     if (runtime.boot_rtld) {
         source += "    options.boot_rtld = true;\n";
     }
+    if (runtime.condvar_timeout_reacquires) {
+        source += std::format("    options.condvar_timeout_reacquires = {};\n", *runtime.condvar_timeout_reacquires);
+    }
     if (runtime.main_thread_handle) {
         source += std::format("    options.identity.thread_handle = UINT32_C({});\n", *runtime.main_thread_handle);
     }

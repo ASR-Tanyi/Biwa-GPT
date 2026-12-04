@@ -150,6 +150,14 @@ jobs:
             }
             printf '%s\n' "$output"
             [[ "$output" == *"Biwa libnx $probe probe passed"* && "$output" == *"ExitProcess frames=0"* ]]
+            if [[ "$probe" == threads ]]; then
+              output=$("./$probe probe/$name$EXE_SUFFIX" --offscreen 2>&1) || {
+                printf '%s\n' "$output"
+                exit 1
+              }
+              printf '%s\n' "$output"
+              [[ "$output" == *"Biwa libnx threads probe passed"* && "$output" == *"ExitProcess frames=0"* ]]
+            fi
           done
 
       - name: Upload commit archive
@@ -161,9 +169,52 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  thread-sanitizer:
+    name: ThreadSanitizer (Linux x64)
+    needs: libnx-probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CFLAGS: -fsanitize=thread -fno-omit-frame-pointer
+      CXXFLAGS: -fsanitize=thread -fno-omit-frame-pointer --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14
+      LDFLAGS: -fsanitize=thread
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: libnx-probe-input
+          path: ci-libnx
+      - name: Build and run concurrent guest probes
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libclang-rt-19-dev g++-14
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure -R '^threads_(checked|fastmem)$'
+          cmake --install build --prefix "$RUNNER_TEMP/kit"
+          "$RUNNER_TEMP/kit/biwa" build --port ci-libnx/threads/libnx-threads \
+            --workspace ci-libnx/threads/workspace --out probe
+          for mode in checked fastmem; do
+            args=(--offscreen)
+            if [[ "$mode" == fastmem ]]; then args+=(--fastmem); fi
+            output=$(./probe/libnx-threads "${args[@]}" 2>&1) || {
+              printf '%s\n' "$output"
+              exit 1
+            }
+            printf '%s\n' "$output"
+            [[ "$output" == *"Biwa libnx threads probe passed"* && "$output" == *"ExitProcess frames=0"* ]]
+          done
+
   publish:
     name: Publish dev prerelease
-    needs: build
+    needs: [build, thread-sanitizer]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

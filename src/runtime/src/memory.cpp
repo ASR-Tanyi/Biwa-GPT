@@ -3,11 +3,14 @@
 #include "biwa/runtime/memory.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <new>
 #include <utility>
+
+#include "biwa/a64/a64_sem.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -22,11 +25,39 @@ namespace biwa::runtime {
 namespace {
 
 constexpr std::uint64_t kPageSize = 4096;
+// CTR_EL0.ERG on Cortex-A57 encodes 16 words per reservation granule.
+constexpr std::uint64_t kReservationGranule = 64;
+
+std::size_t BackingPrefix(std::uint64_t address) { return address % 16; }
 
 std::uint64_t PageDown(std::uint64_t address) { return address & ~(kPageSize - 1); }
 std::uint64_t PageUp(std::uint64_t address) { return PageDown(address + kPageSize - 1); }
 
+std::array<std::uint64_t, 2> ReadAtomic(const std::byte* p, std::size_t size) {
+    const auto address = reinterpret_cast<std::uintptr_t>(p);
+    std::array<std::uint64_t, 2> value{};
+    if (size == 16) {
+        sem_read16_acquire(address, &value[0], &value[1]);
+    } else {
+        value[0] = sem_read_acquire(address, static_cast<unsigned>(size));
+    }
+    return value;
+}
+
 }  // namespace
+
+std::unique_lock<std::mutex> GuestMemory::Lock() const {
+    return mutex_ ? std::unique_lock(*mutex_) : std::unique_lock<std::mutex>{};
+}
+
+void GuestMemory::EnableConcurrency() { mutex_ = std::make_unique<std::mutex>(); }
+
+void GuestMemory::EnterFastmem() { mutex_->lock(); }
+
+void GuestMemory::LeaveFastmem(std::uint64_t address, std::size_t written) {
+    InvalidateReservations(address, written);
+    mutex_->unlock();
+}
 
 void GuestMemory::WindowDeleter::operator()(std::uint8_t* base) const {
 #ifdef _WIN32
@@ -115,7 +146,9 @@ bool GuestMemory::OverlapsMappings(std::uint64_t begin, std::uint64_t end) const
 
 Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess access,
                         std::span<const std::byte> initial, GuestMemoryType type) {
-    if (size == 0 || !ContainsRange(address, size) || size > std::vector<std::byte>{}.max_size() ||
+    const auto lock = Lock();
+    const auto prefix = BackingPrefix(address);
+    if (size == 0 || !ContainsRange(address, size) || size > std::vector<std::byte>{}.max_size() - prefix ||
         initial.size() > size) {
         return Failf(Errc::kInvalidArgument, "invalid mapping of {:#x} bytes at {:#x}", size, address);
     }
@@ -127,8 +160,8 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
     Region region{.end = end, .access = access, .type = type, .backed = backed};
     try {
         if (backed && !window_) {
-            region.bytes.resize(static_cast<std::size_t>(size));
-            std::ranges::copy(initial, region.bytes.begin());
+            region.bytes.resize(static_cast<std::size_t>(size) + prefix);
+            std::ranges::copy(initial, region.bytes.begin() + prefix);
         }
         regions_.emplace(address, std::move(region));
     } catch (const std::bad_alloc&) {
@@ -149,11 +182,12 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
 }
 
 bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryType type) {
+    const auto lock = Lock();
     const auto region = regions_.find(address);
     if (region == regions_.end() || region->second.type != type || region->second.end - address != size) {
         return false;
     }
-    biwa_invalidate_reservation(&fastmem_.reservation, address, size);
+    InvalidateReservations(address, size);
     ClearFastmemCache();
     if (window_ && region->second.backed) {
         const auto end = address + size;
@@ -169,9 +203,11 @@ bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryTy
 }
 
 Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
+    const auto lock = Lock();
     if (heap_ || capacity == 0 || !ContainsRange(address, capacity) ||
         (window_ && (address % kPageSize != 0 || capacity % kPageSize != 0)) ||
-        capacity > std::vector<std::byte>{}.max_size() || OverlapsMappings(address, address + capacity)) {
+        capacity > std::vector<std::byte>{}.max_size() - BackingPrefix(address) ||
+        OverlapsMappings(address, address + capacity)) {
         return Failf(Errc::kInvalidArgument, "cannot reserve a {:#x}-byte heap at {:#x}", capacity, address);
     }
     heap_.emplace(address, address + capacity);
@@ -179,6 +215,7 @@ Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
 }
 
 std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
+    const auto lock = Lock();
     if (!heap_ || size > heap_->end - heap_->address) {
         return std::nullopt;
     }
@@ -196,7 +233,7 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
                                                   .type = GuestMemoryType::kHeap}).first;
         }
         if (!window_) {
-            region->second.bytes.resize(static_cast<std::size_t>(size));
+            region->second.bytes.resize(static_cast<std::size_t>(size) + BackingPrefix(base));
         } else if (new_end > old_end) {
             if (!Commit(old_end, new_end)) {
                 if (inserted) {
@@ -219,7 +256,7 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
         region->second.end = new_end;
     }
     if (new_end < old_end) {
-        biwa_invalidate_reservation(&fastmem_.reservation, new_end, old_end - new_end);
+        InvalidateReservations(new_end, old_end - new_end);
         ClearFastmemCache();
         if (window_) {
             DiscardPages(PageUp(new_end), PageUp(old_end));
@@ -230,6 +267,7 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
 
 GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
     std::uint64_t address, std::size_t size, std::optional<GuestAccess> access, bool lock) {
+    const auto guard = Lock();
     const auto region = Find(address, size, GuestAccess::kNone);
     if (size == 0 || region == regions_.end() || region->second.type != GuestMemoryType::kCodeData ||
         (access && (region->second.attributes & kPermissionLocked) != 0)) {
@@ -252,13 +290,13 @@ GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
         Regions replacement;
         const auto add = [&](std::uint64_t first, std::uint64_t last, GuestAccess flags, std::uint32_t attrs) {
             if (first != last) {
-                replacement.emplace(first, Region{
-                    .end = last, .access = flags, .type = current.type,
-                    .bytes = window_ ? std::vector<std::byte>{}
-                                     : std::vector(current.bytes.begin() + (first - begin),
-                                                   current.bytes.begin() + (last - begin)),
-                    .attributes = attrs,
-                });
+                Region piece{.end = last, .access = flags, .type = current.type, .attributes = attrs};
+                if (!window_) {
+                    const auto prefix = BackingPrefix(first);
+                    piece.bytes.resize(prefix + last - first);
+                    std::memcpy(piece.bytes.data() + prefix, Backing(region) + (first - begin), last - first);
+                }
+                replacement.emplace(first, std::move(piece));
             }
         };
         try {
@@ -271,12 +309,13 @@ GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
         regions_.erase(region);
         regions_.merge(replacement);
     }
-    biwa_invalidate_reservation(&fastmem_.reservation, address, size);
+    InvalidateReservations(address, size);
     ClearFastmemCache();
     return GuestProtectionResult::kOk;
 }
 
 GuestMapping GuestMemory::Query(std::uint64_t address) const {
+    const auto lock = Lock();
     if (address_limit_ != 0 && address >= address_limit_) {
         return {address_limit_, std::uint64_t{0} - address_limit_, GuestAccess::kNone, GuestMemoryType::kReserved};
     }
@@ -296,6 +335,7 @@ GuestMapping GuestMemory::Query(std::uint64_t address) const {
 }
 
 std::uint64_t GuestMemory::AccessibleBytes() const {
+    const auto lock = Lock();
     std::uint64_t size = 0;
     for (const auto& [address, region] : regions_) {
         if (region.access != GuestAccess::kNone) {
@@ -321,7 +361,16 @@ GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, st
 }
 
 const std::byte* GuestMemory::Backing(Regions::const_iterator region) const {
-    return window_ ? reinterpret_cast<const std::byte*>(window_.get() + region->first) : region->second.bytes.data();
+    return window_ ? reinterpret_cast<const std::byte*>(window_.get() + region->first)
+                   : region->second.bytes.data() + BackingPrefix(region->first);
+}
+
+const std::byte* GuestMemory::AtomicBacking(std::uint64_t address, std::size_t size, GuestAccess access) const {
+    if (!std::has_single_bit(size) || size > 16 || address % size != 0) {
+        return nullptr;
+    }
+    const auto region = Find(address, size, access);
+    return region == regions_.end() ? nullptr : Backing(region) + (address - region->first);
 }
 
 bool GuestMemory::CacheFastmem(std::uint64_t address, std::size_t size, bool writable) {
@@ -334,6 +383,7 @@ bool GuestMemory::CacheFastmem(std::uint64_t address, std::size_t size, bool wri
 }
 
 bool GuestMemory::Read(std::uint64_t address, std::span<std::byte> out) const {
+    const auto lock = Lock();
     const auto region = Find(address, out.size(), GuestAccess::kRead);
     if (region == regions_.end()) {
         return false;
@@ -345,6 +395,7 @@ bool GuestMemory::Read(std::uint64_t address, std::span<std::byte> out) const {
 }
 
 bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) {
+    const auto lock = Lock();
     const auto region = Find(address, data.size(), GuestAccess::kWrite);
     if (region == regions_.end()) {
         return false;
@@ -352,36 +403,151 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
     if (!data.empty()) {
         auto* const bytes = const_cast<std::byte*>(Backing(region));
         std::memcpy(bytes + (address - region->first), data.data(), data.size());
-        biwa_invalidate_reservation(&fastmem_.reservation, address, data.size());
+        InvalidateReservations(address, data.size());
     }
     return true;
 }
 
-bool GuestMemory::ReadExclusive(std::uint64_t address, std::span<std::byte> out) {
-    ClearExclusive();
-    if (out.empty() || !Read(address, out)) {
+void GuestMemory::InvalidateReservations(std::uint64_t address, std::size_t size) {
+    if (size == 0) {
+        return;
+    }
+    biwa_invalidate_reservation(&fastmem_.reservation, address, size);
+    const auto first = address / kReservationGranule;
+    const auto last = (address + size - 1) / kReservationGranule;
+    std::erase_if(reservations_, [first, last](const auto& item) {
+        const auto granule = item.second.address / kReservationGranule;
+        return first <= granule && granule <= last;
+    });
+}
+
+void GuestMemory::ClearExclusive(const BiwaCpu* owner) {
+    const auto lock = Lock();
+    if (owner) {
+        reservations_.erase(owner);
+    } else {
+        fastmem_.reservation.end = 0;
+    }
+}
+
+bool GuestMemory::ReadOrdered(std::uint64_t address, std::span<std::byte> out) const {
+    const auto lock = Lock();
+    const auto* p = AtomicBacking(address, out.size(), GuestAccess::kRead);
+    if (!p) {
         return false;
     }
-    fastmem_.reservation = {address, address + out.size()};
+    const auto bits = ReadAtomic(p, out.size());
+    std::memcpy(out.data(), bits.data(), out.size());
     return true;
 }
 
-bool GuestMemory::WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored) {
-    const auto reservation = fastmem_.reservation;
-    ClearExclusive();
+bool GuestMemory::WriteOrdered(std::uint64_t address, std::span<const std::byte> data) {
+    const auto lock = Lock();
+    const auto* p = AtomicBacking(address, data.size(), GuestAccess::kWrite);
+    if (!p || data.size() > 8) {
+        return false;
+    }
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, data.data(), data.size());
+    sem_write_release(reinterpret_cast<std::uintptr_t>(p), static_cast<unsigned>(data.size()), bits);
+    InvalidateReservations(address, data.size());
+    return true;
+}
+
+bool GuestMemory::ReadExclusive(std::uint64_t address, std::span<std::byte> out, const BiwaCpu* owner) {
+    const auto lock = Lock();
+    const auto* p = AtomicBacking(address, out.size(), GuestAccess::kRead);
+    if (!p) {
+        if (owner) {
+            reservations_.erase(owner);
+        } else {
+            fastmem_.reservation.end = 0;
+        }
+        return false;
+    }
+    const auto bits = ReadAtomic(p, out.size());
+    if (owner) {
+        reservations_.insert_or_assign(owner, Reservation{address, out.size(), bits});
+    } else {
+        fastmem_.reservation = {address, address + out.size()};
+        serial_expected_ = bits;
+    }
+    std::memcpy(out.data(), bits.data(), out.size());
+    return true;
+}
+
+bool GuestMemory::WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored,
+                                 const BiwaCpu* owner) {
+    const auto lock = Lock();
+    Reservation reservation{};
+    if (owner) {
+        if (const auto entry = reservations_.extract(owner)) {
+            reservation = entry.mapped();
+        }
+    } else if (const auto span = std::exchange(fastmem_.reservation, {}); span.end != 0) {
+        reservation = {span.begin, span.end - span.begin, serial_expected_};
+    }
     stored = false;
-    if (reservation.end == 0 || reservation.begin != address || reservation.end - address != data.size()) {
+    if (data.empty() || reservation.address != address || reservation.size != data.size()) {
         return true;
     }
-    stored = Write(address, data);
+    const auto* p = AtomicBacking(address, data.size(), GuestAccess::kWrite);
+    if (!p) {
+        return false;
+    }
+    std::array<std::uint64_t, 2> bits{};
+    std::memcpy(bits.data(), data.data(), data.size());
+    const auto host = reinterpret_cast<std::uintptr_t>(p);
+    stored = data.size() == 16 ? sem_cas16(host, reservation.bits[0], reservation.bits[1], bits[0], bits[1])
+                               : sem_cas(host, static_cast<unsigned>(data.size()), reservation.bits[0], bits[0]);
+    if (stored) {
+        InvalidateReservations(address, data.size());
+    }
+    return true;
+}
+
+std::optional<std::uint32_t> GuestMemory::ReadSyncWord(std::uint64_t address) const {
+    const auto lock = Lock();
+    const auto* p = AtomicBacking(address, 4, GuestAccess::kRead | GuestAccess::kWrite);
+    if (!p) {
+        return std::nullopt;
+    }
+    return __atomic_load_n(reinterpret_cast<const std::uint32_t*>(p), __ATOMIC_ACQUIRE);
+}
+
+bool GuestMemory::WriteSyncWord(std::uint64_t address, std::uint32_t value) {
+    const auto lock = Lock();
+    auto* p = const_cast<std::byte*>(AtomicBacking(address, 4, GuestAccess::kRead | GuestAccess::kWrite));
+    if (!p) {
+        return false;
+    }
+    __atomic_store_n(reinterpret_cast<std::uint32_t*>(p), value, __ATOMIC_SEQ_CST);
+    InvalidateReservations(address, sizeof(value));
+    return true;
+}
+
+std::optional<bool> GuestMemory::CompareExchangeSyncWord(std::uint64_t address, std::uint32_t& expected,
+                                                       std::uint32_t value) {
+    const auto lock = Lock();
+    auto* p = const_cast<std::byte*>(AtomicBacking(address, 4, GuestAccess::kRead | GuestAccess::kWrite));
+    if (!p) {
+        return std::nullopt;
+    }
+    const bool stored = __atomic_compare_exchange_n(reinterpret_cast<std::uint32_t*>(p), &expected, value,
+                                                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (stored) {
+        InvalidateReservations(address, sizeof(value));
+    }
     return stored;
 }
 
 bool GuestMemory::CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const {
+    const auto lock = Lock();
     return access != GuestAccess::kNone && Find(address, size, access) != regions_.end();
 }
 
 bool GuestMemory::Fetch(std::uint64_t pc, std::uint32_t& word) const {
+    const auto lock = Lock();
     const auto region = Find(pc, sizeof(word), GuestAccess::kExecute);
     if (pc % 4 != 0 || region == regions_.end()) {
         return false;

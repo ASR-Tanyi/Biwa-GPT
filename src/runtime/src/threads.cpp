@@ -3,16 +3,22 @@
 #include "threads.h"
 
 #include <algorithm>
-#include <array>
 #include <bit>
+#include <cstring>
 #include <new>
 #include <span>
-#include <thread>
+#include <system_error>
 #include <tuple>
 
 #include "biwa/a64/a64_sem.h"
 #include "horizon_result.h"
 #include "ipc.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace biwa::runtime {
 namespace {
@@ -47,10 +53,61 @@ BiwaNsoResult Complete(BiwaCpu& cpu, std::uint32_t result) {
 
 }  // namespace
 
-GuestThreads::GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootIdentity& identity)
-    : memory_(memory), next_id_(identity.thread_id), main_tlr_(main.tpidrro_el0) {
-    threads_.push_back({.cpu = &main, .id = identity.thread_id, .handle = identity.thread_handle,
-                        .handle_open = identity.thread_handle != 0, .priority = 44, .state = State::kRunnable});
+GuestThreads::GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootOptions& options, BiwaNsoControl& control)
+    : memory_(memory), options_(options), control_(control), next_id_(options.identity.thread_id),
+      main_tlr_(main.tpidrro_el0) {
+    auto& thread = threads_.emplace_back();
+    thread.cpu = &main;
+    thread.id = options.identity.thread_id;
+    thread.handle = options.identity.thread_handle;
+    thread.handle_open = thread.handle != 0;
+    thread.priority = 44;
+    thread.state = State::kRunnable;
+}
+
+GuestThreads::~GuestThreads() {
+    Stop();
+    JoinWorkers();
+}
+
+void GuestThreads::Stop() {
+    const std::lock_guard lock(mutex_);
+    biwa_nso_stop(&control_);
+    for (auto& thread : threads_) {
+        thread.ready.notify_one();
+    }
+    exited_.notify_all();
+}
+
+void GuestThreads::Join(Thread& thread) {
+#ifdef _WIN32
+    if (thread.native) {
+        WaitForSingleObject(thread.native, INFINITE);
+        CloseHandle(thread.native);
+        thread.native = nullptr;
+    }
+#else
+    if (thread.native.joinable()) {
+        thread.native.join();
+    }
+#endif
+}
+
+void GuestThreads::JoinWorkers() {
+    for (auto& thread : threads_) {
+        Join(thread);
+    }
+}
+
+void GuestThreads::WaitAfterMainExit() {
+    std::unique_lock lock(mutex_);
+    threads_.front().state = State::kExited;
+    WakeReady();
+    exited_.wait(lock, [&] {
+        return biwa_nso_stopped(&control_) || std::ranges::all_of(threads_, [](const Thread& thread) {
+            return thread.state == State::kExited || thread.state == State::kCreated;
+        });
+    });
 }
 
 GuestThreads::Thread* GuestThreads::Find(std::uint32_t handle) {
@@ -60,12 +117,22 @@ GuestThreads::Thread* GuestThreads::Find(std::uint32_t handle) {
     return found == threads_.end() ? nullptr : &*found;
 }
 
-std::optional<std::uint64_t> GuestThreads::Id(std::uint32_t handle) {
-    const auto* thread = handle == kCurrentThreadHandle ? &threads_[current_] : Find(handle);
+GuestThreads::Thread* GuestThreads::Current(const BiwaCpu& cpu) {
+    if (options_.cooperative_threads) {
+        return &threads_[current_];
+    }
+    const auto found = std::ranges::find_if(threads_, [&cpu](const Thread& thread) { return thread.cpu == &cpu; });
+    return found == threads_.end() ? nullptr : &*found;
+}
+
+std::optional<std::uint64_t> GuestThreads::Id(const BiwaCpu& cpu, std::uint32_t handle) {
+    const std::lock_guard lock(mutex_);
+    const auto* thread = handle == kCurrentThreadHandle ? Current(cpu) : Find(handle);
     return thread ? std::optional{thread->id} : std::nullopt;
 }
 
 bool GuestThreads::Close(std::uint32_t handle) {
+    const std::lock_guard lock(mutex_);
     auto* thread = Find(handle);
     if (!thread) {
         return false;
@@ -73,6 +140,8 @@ bool GuestThreads::Close(std::uint32_t handle) {
     thread->handle_open = false;
     if (thread->state == State::kCreated) {
         thread->state = State::kExited;
+        WakeReady();
+        exited_.notify_all();
     }
     return true;
 }
@@ -100,7 +169,7 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     if (next_handle_ >= 0x10000) {
         return Complete(cpu, kOutOfHandles);
     }
-    // Complete joins before reusing an exited thread's slot and TLR page.
+    // Resolve joins before recycling a closed, exited thread's slot.
     WakeReady();
     const auto free = std::ranges::find_if(threads_.begin() + 1, threads_.end(), [](const Thread& thread) {
         return thread.state == State::kExited && !thread.handle_open;
@@ -111,10 +180,12 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     }
     const auto tlr = main_tlr_ + slot * kPageSize;
     const auto page = tlr & ~(kPageSize - 1);
+    std::array<std::byte, kPageSize> initial{};
+    std::memcpy(initial.data() + (tlr - page) + kGuestTlrHandleOffset, &next_handle_, sizeof(next_handle_));
     if (free == threads_.end()) {
         try {
             threads_.emplace_back();
-            if (!memory_.Map(page, kPageSize, kReadWrite, {}, GuestMemoryType::kThreadLocal)) {
+            if (!memory_.Map(page, initial.size(), kReadWrite, initial, GuestMemoryType::kThreadLocal)) {
                 threads_.pop_back();
                 return Complete(cpu, kOutOfMemory);
             }
@@ -125,14 +196,22 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
             return Complete(cpu, kOutOfMemory);
         }
     } else {
-        const std::array<std::byte, kPageSize> zero{};
-        if (!memory_.Write(page, zero)) {
+        Join(*free);
+        if (!memory_.Write(page, initial)) {
             return Complete(cpu, kResultInvalidPointer);
         }
     }
     auto& thread = threads_[slot];
-    thread = {.id = ++next_id_, .handle = next_handle_++, .handle_open = true, .priority = priority};
+    thread.storage = {};
     thread.cpu = &thread.storage;
+    thread.id = ++next_id_;
+    thread.handle = next_handle_++;
+    thread.handle_open = true;
+    thread.priority = priority;
+    thread.state = State::kCreated;
+    thread.deadline = Clock::time_point::max();
+    thread.join_count = 0;
+    thread.owner = this;
     thread.cpu->pc = entry;
     thread.cpu->sp = sp;
     thread.cpu->x[0] = argument;
@@ -142,7 +221,50 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     return Complete(cpu, 0);
 }
 
-BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu, const Ipc& ipc) {
+BiwaNsoResult GuestThreads::Start(BiwaCpu& cpu) {
+    auto* thread = Find(static_cast<std::uint32_t>(cpu.x[0]));
+    if (!thread) {
+        return Complete(cpu, kResultInvalidHandle);
+    }
+    if (thread->state != State::kCreated) {
+        return Complete(cpu, kInvalidState);
+    }
+    if (!options_.cooperative_threads) {
+#ifdef _WIN32
+        constexpr SIZE_T kStackReservation = 2 * 1024 * 1024;
+        thread->native = CreateThread(nullptr, kStackReservation, [](void* argument) -> DWORD {
+            auto& worker = *static_cast<Thread*>(argument);
+            worker.owner->Run(worker);
+            return 0;
+        }, thread, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (!thread->native) {
+            return Complete(cpu, kOutOfMemory);
+        }
+#else
+        try {
+            thread->native = std::thread([this, thread] { Run(*thread); });
+        } catch (const std::system_error&) {
+            return Complete(cpu, kOutOfMemory);
+        }
+#endif
+    }
+    thread->state = State::kRunnable;
+    return Complete(cpu, 0);
+}
+
+void GuestThreads::Run(Thread& thread) {
+    runner_(*thread.cpu);
+    memory_.ClearExclusive(thread.cpu);
+    const std::lock_guard lock(mutex_);
+    thread.state = State::kExited;
+    thread.deadline = Clock::time_point::max();
+    thread.join_count = 0;
+    WakeReady();
+    exited_.notify_all();
+}
+
+BiwaNsoResult GuestThreads::Wait(Thread& thread, const Ipc& ipc, std::unique_lock<std::mutex>& lock) {
+    auto& cpu = *thread.cpu;
     const auto count = static_cast<std::uint32_t>(cpu.x[2]);
     const auto delay = std::bit_cast<std::int64_t>(cpu.x[3]);
     std::array<std::uint32_t, kMaxWaitHandles> handles;
@@ -152,22 +274,27 @@ BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu, const Ipc& ipc) {
     if (count != 0 && !memory_.Read(cpu.x[1], std::as_writable_bytes(std::span(handles).first(count)))) {
         return Complete(cpu, kResultInvalidPointer);
     }
-    std::array<std::uint8_t, kMaxWaitHandles> joins{};
+    // IPC lookup uses its own lock. Keep it outside the synchronization critical section.
+    std::array<bool, kMaxWaitHandles> idle{};
+    lock.unlock();
     for (std::size_t i = 0; i < count; ++i) {
-        if (ipc.IsIdleEvent(handles[i])) {
-            joins[i] = kIdleEvent;
+        idle[i] = ipc.IsIdleEvent(handles[i]);
+    }
+    lock.lock();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (idle[i]) {
+            thread.joins[i] = kIdleEvent;
             continue;
         }
-        const auto target = std::ranges::find_if(threads_, [handle = handles[i]](const Thread& thread) {
-            return thread.handle_open && thread.handle == handle;
-        });
-        if (target == threads_.end()) {
+        const auto* target = Find(handles[i]);
+        if (!target) {
             return Complete(cpu, kResultInvalidHandle);
         }
-        joins[i] = static_cast<std::uint8_t>(target - threads_.begin());
+        const auto it = std::ranges::find_if(threads_, [target](const Thread& other) { return &other == target; });
+        thread.joins[i] = static_cast<std::uint8_t>(it - threads_.begin());
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (joins[i] != kIdleEvent && threads_[joins[i]].state == State::kExited) {
+        if (thread.joins[i] != kIdleEvent && threads_[thread.joins[i]].state == State::kExited) {
             cpu.x[1] = i;
             return Complete(cpu, 0);
         }
@@ -176,47 +303,32 @@ BiwaNsoResult GuestThreads::Wait(BiwaCpu& cpu, const Ipc& ipc) {
     if (delay == 0) {
         return Complete(cpu, kTimedOut);
     }
-    auto& thread = threads_[current_];
-    thread.state = State::kJoin;
-    thread.joins = joins;
     thread.join_count = count;
+    thread.state = State::kJoin;
     thread.deadline = Deadline(delay);
     return BIWA_NSO_YIELD;
 }
 
-std::optional<std::uint32_t> GuestThreads::ReadWord(std::uint64_t address) const {
-    std::uint32_t value = 0;
-    if (address % sizeof(value) != 0 || !memory_.CanAccess(address, sizeof(value), GuestAccess::kWrite) ||
-        !memory_.Read(address, std::as_writable_bytes(std::span(&value, 1)))) {
-        return std::nullopt;
-    }
-    return value;
-}
-
-bool GuestThreads::WriteWord(std::uint64_t address, std::uint32_t value) {
-    return memory_.Write(address, std::as_bytes(std::span(&value, 1)));
-}
-
-BiwaNsoResult GuestThreads::Lock(BiwaCpu& cpu) {
+BiwaNsoResult GuestThreads::Lock(Thread& thread) {
+    auto& cpu = *thread.cpu;
     const auto owner = static_cast<std::uint32_t>(cpu.x[0]);
     const auto address = cpu.x[1];
-    const auto tag = ReadWord(address);
-    auto& current = threads_[current_];
-    if (!tag) {
+    const auto word = memory_.ReadSyncWord(address);
+    if (!word) {
         return Complete(cpu, kResultInvalidPointer);
     }
-    if (static_cast<std::uint32_t>(cpu.x[2]) != current.handle || (owner == current.handle && *tag == (owner | kWaiters))) {
-        return Complete(cpu, kResultInvalidHandle);
-    }
-    if (*tag != (owner | kWaiters)) {
+    // An owner can release in guest code before the contender reaches the SVC.
+    if (*word != (owner | kWaiters)) {
         return Complete(cpu, 0);
     }
-    if (!Find(owner)) {
+    if (thread.handle == 0 || static_cast<std::uint32_t>(cpu.x[2]) != thread.handle ||
+        owner == thread.handle || !Find(owner)) {
         return Complete(cpu, kResultInvalidHandle);
     }
-    current.state = State::kMutex;
-    current.mutex = address;
-    current.order = next_order_++;
+    thread.state = State::kMutex;
+    thread.mutex = address;
+    thread.order = next_order_++;
+    thread.pending_result = 0;
     return BIWA_NSO_YIELD;
 }
 
@@ -225,48 +337,62 @@ void GuestThreads::Wake(Thread& thread, std::uint32_t result) {
     thread.deadline = Clock::time_point::max();
     thread.join_count = 0;
     thread.cpu->x[0] = result;
+    thread.ready.notify_one();
+}
+
+GuestThreads::Thread* GuestThreads::FirstWaiter(State state, std::uint64_t address) {
+    Thread* first = nullptr;
+    for (auto& thread : threads_) {
+        const auto key = state == State::kMutex ? thread.mutex : thread.condition;
+        if (thread.state == state && key == address &&
+            (!first || std::tie(thread.priority, thread.order) < std::tie(first->priority, first->order))) {
+            first = &thread;
+        }
+    }
+    return first;
 }
 
 bool GuestThreads::ReleaseMutex(std::uint64_t address) {
-    Thread* next = nullptr;
-    bool more = false;
-    for (auto& thread : threads_) {
-        if (thread.state != State::kMutex || thread.mutex != address) {
-            continue;
-        }
-        more |= next != nullptr;
-        if (!next || std::tie(thread.priority, thread.order) < std::tie(next->priority, next->order)) {
-            next = &thread;
-        }
-    }
-    if (!WriteWord(address, next ? (next->handle | (more ? kWaiters : 0)) : 0)) {
+    auto* next = FirstWaiter(State::kMutex, address);
+    const bool more = next && std::ranges::any_of(threads_, [&](const Thread& thread) {
+        return &thread != next && thread.state == State::kMutex && thread.mutex == address;
+    });
+    const auto tag = next ? next->handle | (more ? kWaiters : 0) : 0;
+    if (!memory_.WriteSyncWord(address, tag)) {
         return false;
     }
     if (next) {
-        Wake(*next, 0);
+        Wake(*next, next->pending_result);
     }
     return true;
 }
 
-BiwaNsoResult GuestThreads::WaitCondition(BiwaCpu& cpu) {
-    auto& thread = threads_[current_];
+bool GuestThreads::HasConditionWaiter(std::uint64_t address) const {
+    return std::ranges::any_of(threads_, [address](const Thread& thread) {
+        return thread.state == State::kCondition && thread.condition == address;
+    });
+}
+
+BiwaNsoResult GuestThreads::WaitCondition(Thread& thread) {
+    auto& cpu = *thread.cpu;
     const auto mutex = cpu.x[0];
     const auto condition = cpu.x[1];
     const auto delay = std::bit_cast<std::int64_t>(cpu.x[3]);
-    const auto tag = ReadWord(mutex);
-    if (!tag || mutex == condition || !ReadWord(condition)) {
+    const auto tag = memory_.ReadSyncWord(mutex);
+    if (!tag || mutex == condition || !memory_.ReadSyncWord(condition)) {
         return Complete(cpu, kResultInvalidPointer);
     }
-    if (static_cast<std::uint32_t>(cpu.x[2]) != thread.handle || (*tag & ~kWaiters) != thread.handle) {
+    if (thread.handle == 0 || static_cast<std::uint32_t>(cpu.x[2]) != thread.handle ||
+        (*tag & ~kWaiters) != thread.handle) {
         return Complete(cpu, kResultInvalidHandle);
     }
-    if (!ReleaseMutex(mutex)) {
+    if (!memory_.WriteSyncWord(condition, 1)) {
         return Complete(cpu, kResultInvalidPointer);
     }
-    if (delay == 0) {
-        return Complete(cpu, kTimedOut);
-    }
-    if (!WriteWord(condition, 1)) {
+    if (!ReleaseMutex(mutex)) {
+        if (!HasConditionWaiter(condition)) {
+            (void)memory_.WriteSyncWord(condition, 0);
+        }
         return Complete(cpu, kResultInvalidPointer);
     }
     thread.state = State::kCondition;
@@ -277,39 +403,51 @@ BiwaNsoResult GuestThreads::WaitCondition(BiwaCpu& cpu) {
     return BIWA_NSO_YIELD;
 }
 
+void GuestThreads::Reacquire(Thread& thread, std::uint32_t result) {
+    const auto word = memory_.ReadSyncWord(thread.mutex);
+    if (!word) {
+        Wake(thread, kResultInvalidPointer);
+        return;
+    }
+    auto expected = *word;
+    for (;;) {
+        const bool available = expected == 0;
+        const auto tag = available ? thread.handle : expected | kWaiters;
+        const auto exchanged = memory_.CompareExchangeSyncWord(thread.mutex, expected, tag);
+        if (!exchanged) {
+            Wake(thread, kResultInvalidPointer);
+            return;
+        }
+        if (!*exchanged) {
+            continue;
+        }
+        if (available) {
+            Wake(thread, result);
+        } else {
+            thread.state = State::kMutex;
+            thread.deadline = Clock::time_point::max();
+            thread.order = next_order_++;
+            thread.pending_result = result;
+        }
+        return;
+    }
+}
+
 void GuestThreads::SignalCondition(std::uint64_t address, std::int32_t count) {
-    if (!ReadWord(address)) {
+    if (!memory_.ReadSyncWord(address)) {
         return;
     }
     WakeReady();
-    while (true) {
-        Thread* next = nullptr;
-        for (auto& thread : threads_) {
-            if (thread.state == State::kCondition && thread.condition == address &&
-                (!next || std::tie(thread.priority, thread.order) < std::tie(next->priority, next->order))) {
-                next = &thread;
-            }
-        }
+    const auto limit = count > 0 ? static_cast<std::size_t>(count) : kMaxThreads;
+    for (std::size_t i = 0; i < limit; ++i) {
+        auto* next = FirstWaiter(State::kCondition, address);
         if (!next) {
-            (void)WriteWord(address, 0);
-            return;
+            break;
         }
-        if (count == 0) {
-            return;
-        }
-        if (count > 0) {
-            --count;
-        }
-        const auto tag = ReadWord(next->mutex);
-        if (!tag || !WriteWord(next->mutex, *tag == 0 ? next->handle : *tag | kWaiters)) {
-            Wake(*next, kResultInvalidPointer);
-        } else if (*tag == 0) {
-            Wake(*next, 0);
-        } else {
-            next->state = State::kMutex;
-            next->deadline = Clock::time_point::max();
-            next->order = next_order_++;
-        }
+        Reacquire(*next, 0);
+    }
+    if (!HasConditionWaiter(address)) {
+        (void)memory_.WriteSyncWord(address, 0);
     }
 }
 
@@ -328,8 +466,17 @@ GuestThreads::Clock::time_point GuestThreads::WakeReady() {
         }
         if (thread.deadline <= now) {
             if (thread.state == State::kSleeping) {
-                thread.state = State::kRunnable;
-                thread.deadline = Clock::time_point::max();
+                Wake(thread, 0);
+            } else if (thread.state == State::kCondition) {
+                const auto condition = thread.condition;
+                if (options_.condvar_timeout_reacquires) {
+                    Reacquire(thread, kTimedOut);
+                } else {
+                    Wake(thread, kTimedOut);
+                }
+                if (!HasConditionWaiter(condition)) {
+                    (void)memory_.WriteSyncWord(condition, 0);
+                }
             } else {
                 Wake(thread, kTimedOut);
             }
@@ -364,62 +511,88 @@ BiwaCpu* GuestThreads::Schedule(BiwaCpu& cpu, bool returned) {
     }
 }
 
-BiwaNsoResult GuestThreads::Call(BiwaCpu& cpu, std::uint16_t svc, const Ipc& ipc) {
+BiwaNsoResult GuestThreads::CallLocked(Thread& thread, std::uint16_t svc, const Ipc& ipc,
+                                      std::unique_lock<std::mutex>& lock) {
+    auto& cpu = *thread.cpu;
     switch (svc) {
         case 0x08:  // CreateThread
             return Create(cpu);
-        case 0x09: {  // StartThread
-            auto* thread = Find(static_cast<std::uint32_t>(cpu.x[0]));
-            if (!thread) {
-                return Complete(cpu, kResultInvalidHandle);
-            }
-            if (thread->state != State::kCreated) {
-                return Complete(cpu, kInvalidState);
-            }
-            thread->state = State::kRunnable;
-            return Complete(cpu, 0);
-        }
+        case 0x09:  // StartThread
+            return Start(cpu);
         case 0x0a:  // ExitThread
-            threads_[current_].state = State::kExited;
+            if (!options_.cooperative_threads) {
+                return BIWA_NSO_THREAD_EXIT;
+            }
+            thread.state = State::kExited;
             return BIWA_NSO_YIELD;
         case 0x0b: {  // SleepThread
             const auto delay = std::bit_cast<std::int64_t>(cpu.x[0]);
             if (delay > 0) {
-                auto& thread = threads_[current_];
                 thread.state = State::kSleeping;
                 thread.deadline = Deadline(delay);
+            } else if (!options_.cooperative_threads) {
+                lock.unlock();
+                std::this_thread::yield();
+                return BIWA_NSO_OK;
             }
             return BIWA_NSO_YIELD;
         }
         case 0x0c: {  // GetThreadPriority
             const auto handle = static_cast<std::uint32_t>(cpu.x[1]);
-            const auto* thread = handle == kCurrentThreadHandle ? &threads_[current_] : Find(handle);
-            cpu.x[1] = thread ? thread->priority : 0;
-            return Complete(cpu, thread ? 0 : kResultInvalidHandle);
+            const auto* target = handle == kCurrentThreadHandle ? &thread : Find(handle);
+            cpu.x[1] = target ? target->priority : 0;
+            return Complete(cpu, target ? 0 : kResultInvalidHandle);
         }
         case 0x18:  // WaitSynchronization
-            return Wait(cpu, ipc);
+            return Wait(thread, ipc, lock);
         case 0x1a:  // ArbitrateLock
-            return Lock(cpu);
+            return Lock(thread);
         case 0x1b: {  // ArbitrateUnlock
             const auto address = cpu.x[0];
-            const auto tag = ReadWord(address);
+            const auto tag = memory_.ReadSyncWord(address);
             if (!tag) {
                 return Complete(cpu, kResultInvalidPointer);
             }
-            if ((*tag & ~kWaiters) != threads_[current_].handle) {
+            if (thread.handle == 0 || (*tag & ~kWaiters) != thread.handle) {
                 return Complete(cpu, kResultInvalidHandle);
             }
             return Complete(cpu, ReleaseMutex(address) ? 0 : kResultInvalidPointer);
         }
         case 0x1c:  // WaitProcessWideKeyAtomic
-            return WaitCondition(cpu);
+            return WaitCondition(thread);
         case 0x1d:  // SignalProcessWideKey
             SignalCondition(cpu.x[0], static_cast<std::int32_t>(cpu.x[1]));
             return BIWA_NSO_OK;
         default:
             return BIWA_NSO_SUPERVISOR_CALL;
     }
+}
+
+BiwaNsoResult GuestThreads::Call(BiwaCpu& cpu, std::uint16_t svc, const Ipc& ipc) {
+    std::unique_lock lock(mutex_);
+    if (biwa_nso_stopped(&control_)) {
+        return BIWA_NSO_BLOCK_LIMIT;
+    }
+    auto* thread = Current(cpu);
+    if (!thread) {
+        return Complete(cpu, kResultInvalidHandle);
+    }
+    const auto result = CallLocked(*thread, svc, ipc, lock);
+    if (result != BIWA_NSO_YIELD || options_.cooperative_threads) {
+        return result;
+    }
+    while (!biwa_nso_stopped(&control_)) {
+        WakeReady();
+        if (thread->state == State::kRunnable) {
+            return BIWA_NSO_OK;
+        }
+        if (thread->deadline == Clock::time_point::max()) {
+            thread->ready.wait(lock);
+        } else {
+            thread->ready.wait_until(lock, thread->deadline);
+        }
+    }
+    return BIWA_NSO_BLOCK_LIMIT;
 }
 
 }  // namespace biwa::runtime

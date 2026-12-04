@@ -2,10 +2,12 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -49,14 +51,18 @@ struct GuestMapping {
 inline constexpr std::uint32_t kPermissionLocked = 0x10;
 enum class GuestProtectionResult { kOk, kInvalidRange, kOutOfMemory };
 
-// All accesses use a virtual guest address and stay within a mapping. The scheduler serializes guest threads.
+// All guest accesses stay within a mapping. Enable concurrency before publishing the address space to workers.
 class GuestMemory {
    public:
     GuestMemory() = default;
     explicit GuestMemory(std::uint64_t address_limit) : address_limit_(address_limit) {}
 
     Status ReserveFastmem();
+    void EnableConcurrency();
     [[nodiscard]] BiwaFastmem* Fastmem() { return window_ ? &fastmem_ : nullptr; }
+    void EnterFastmem();
+    void LeaveFastmem(std::uint64_t address, std::size_t written);
+    // A concurrent miss is resolved with the lock already held by EnterFastmem.
     [[nodiscard]] bool CacheFastmem(std::uint64_t address, std::size_t size, bool writable);
     Status Map(std::uint64_t address, std::uint64_t size, GuestAccess access, std::span<const std::byte> initial = {},
                GuestMemoryType type = GuestMemoryType::kNormal);
@@ -69,9 +75,16 @@ class GuestMemory {
     [[nodiscard]] std::uint64_t AccessibleBytes() const;
     [[nodiscard]] bool Read(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] bool Write(std::uint64_t address, std::span<const std::byte> data);
-    [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out);
-    [[nodiscard]] bool WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored);
-    void ClearExclusive() { fastmem_.reservation.end = 0; }
+    [[nodiscard]] bool ReadOrdered(std::uint64_t address, std::span<std::byte> out) const;
+    [[nodiscard]] bool WriteOrdered(std::uint64_t address, std::span<const std::byte> data);
+    [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out, const BiwaCpu* owner = nullptr);
+    [[nodiscard]] bool WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored,
+                                      const BiwaCpu* owner = nullptr);
+    void ClearExclusive(const BiwaCpu* owner = nullptr);
+    [[nodiscard]] std::optional<std::uint32_t> ReadSyncWord(std::uint64_t address) const;
+    [[nodiscard]] bool WriteSyncWord(std::uint64_t address, std::uint32_t value);
+    [[nodiscard]] std::optional<bool> CompareExchangeSyncWord(std::uint64_t address, std::uint32_t& expected,
+                                                              std::uint32_t value);
     [[nodiscard]] bool CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const;
     [[nodiscard]] bool Fetch(std::uint64_t pc, std::uint32_t& word) const;
 
@@ -89,6 +102,9 @@ class GuestMemory {
     [[nodiscard]] bool ContainsRange(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool OverlapsMappings(std::uint64_t begin, std::uint64_t end) const;
     [[nodiscard]] const std::byte* Backing(Regions::const_iterator region) const;
+    [[nodiscard]] const std::byte* AtomicBacking(std::uint64_t address, std::size_t size, GuestAccess access) const;
+    [[nodiscard]] std::unique_lock<std::mutex> Lock() const;
+    void InvalidateReservations(std::uint64_t address, std::size_t size);
     [[nodiscard]] bool Commit(std::uint64_t begin, std::uint64_t end);
     void DiscardPages(std::uint64_t begin, std::uint64_t end);
     void ClearFastmemCache();
@@ -108,6 +124,14 @@ class GuestMemory {
     std::uint64_t address_limit_ = 0;  // Exclusive upper bound. Zero represents the full 64-bit range.
     std::unique_ptr<std::uint8_t[], WindowDeleter> window_{nullptr, {}};
     BiwaFastmem fastmem_{};
+    struct Reservation {
+        std::uint64_t address;
+        std::size_t size;
+        std::array<std::uint64_t, 2> bits;
+    };
+    std::array<std::uint64_t, 2> serial_expected_{};
+    std::map<const BiwaCpu*, Reservation> reservations_;
+    std::unique_ptr<std::mutex> mutex_;
 };
 
 }  // namespace biwa::runtime

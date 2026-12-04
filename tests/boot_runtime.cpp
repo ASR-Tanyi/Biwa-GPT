@@ -271,6 +271,12 @@ bool TestBoot(const std::filesystem::path& path) {
         std::cerr << "The relocated fixture must produce the same state with the full guest Fastmem window\n";
         return false;
     }
+    const auto cooperative = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .cooperative_threads = true});
+    if (!cooperative || cooperative->result != normal->result || cooperative->svc != normal->svc ||
+        !std::ranges::equal(cooperative->cpu.x, normal->cpu.x) || cooperative->coverage != normal->coverage) {
+        std::cerr << "Cooperative dispatch must preserve the deterministic boot fixture\n";
+        return false;
+    }
     auto fallback_program = biwa_nso_program;
     // The dispatcher requires a compiled main entry. Its branch enters fallback.
     fallback_program.block_count = 1;

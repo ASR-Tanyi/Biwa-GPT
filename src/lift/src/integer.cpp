@@ -114,7 +114,7 @@ std::expected<std::string, IntegerEmitError> EmitMemory(a64::Op op, std::uint32_
     using Form = a64::OrderedMemoryForm;
     const auto form = a64::ClassifyOrderedMemory(op);
     if (form == Form::kClearExclusive) {
-        return std::format("{}sem_clrex(c);\n", indent);
+        return std::format("{}biwa_nso_clear_exclusive(c, ctx);\n", indent);
     }
     if (form != Form::kOther) {
         const bool store = form == Form::kStoreRelease || form == Form::kStoreExclusive ||

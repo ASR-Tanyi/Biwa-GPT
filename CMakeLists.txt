@@ -51,6 +51,7 @@ target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
 add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
     src/runtime/src/threads.cpp)
+set_source_files_properties(src/runtime/src/memory.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
 target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64 biwa_nx Threads::Threads)
 
 add_library(biwa_lift STATIC

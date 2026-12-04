@@ -6,8 +6,11 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
+#include <exception>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -32,9 +35,10 @@ using a64::Op;
 constexpr std::uint64_t kAddressSpaceSize = UINT64_C(1) << 39;
 constexpr std::uint64_t kStackTop = UINT64_C(0x7fff010000);
 constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
-constexpr std::uint64_t kThreadLocalPageSize = 4096;
 constexpr std::uint64_t kPageSize = 4096;
 constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
+static_assert(kMainThreadLocalOffset + kGuestTlrSize <= kPageSize &&
+              kGuestTlrHandleOffset + sizeof(std::uint32_t) <= kGuestTlrSize);
 constexpr std::uint64_t kHeapGranularity = 2 * 1024 * 1024;
 constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
 constexpr std::uint16_t kSvcSetHeapSize = 0x01;
@@ -63,49 +67,83 @@ struct Execution {
     GuestMemory& memory;
     const BootOptions& options;
     std::uint64_t total_memory;
-    GuestThreads threads;
     Ipc ipc;
+    BiwaNsoControl control;
+    std::mutex state_mutex;
+    std::mutex debug_mutex;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
     std::chrono::steady_clock::time_point counter_start = std::chrono::steady_clock::now();
     std::optional<std::array<std::uint64_t, 4>> entropy;
+    struct Stop {
+        BiwaCpu cpu;
+        BiwaNsoResult result;
+        std::uint64_t fault_address;
+        std::uint16_t svc;
+    };
+    std::optional<Stop> worker_stop;
+    std::exception_ptr worker_error;
+    GuestThreads threads;
 };
 
+struct DispatchState {
+    Execution& execution;
+    const BiwaCpu* owner;
+};
+
+DispatchState& Dispatch(void* state) { return *static_cast<DispatchState*>(state); }
+Execution& Process(void* state) { return Dispatch(state).execution; }
+
 BiwaCpu* Reschedule(void* state, BiwaCpu* cpu, bool returned) {
-    return static_cast<Execution*>(state)->threads.Schedule(*cpu, returned);
+    return Process(state).threads.Schedule(*cpu, returned);
 }
 
 std::uint64_t ReadCounter(void* state) {
     using namespace std::chrono;
     using GuestTicks = duration<std::uint64_t, std::ratio<1, SEM_CNTFRQ_EL0>>;
-    return duration_cast<GuestTicks>(steady_clock::now() - static_cast<Execution*>(state)->counter_start).count();
+    return duration_cast<GuestTicks>(steady_clock::now() - Process(state).counter_start).count();
 }
 
 bool ReadGuest(void* state, std::uint64_t address, void* out, std::size_t size) {
-    return static_cast<Execution*>(state)->memory.Read(address, {static_cast<std::byte*>(out), size});
+    return Process(state).memory.Read(address, {static_cast<std::byte*>(out), size});
 }
 
 bool WriteGuest(void* state, std::uint64_t address, const void* data, std::size_t size) {
-    return static_cast<Execution*>(state)->memory.Write(address, {static_cast<const std::byte*>(data), size});
+    return Process(state).memory.Write(address, {static_cast<const std::byte*>(data), size});
 }
 
 bool ProbeGuest(void* state, std::uint64_t address, std::size_t size, bool writable) {
     const auto access = writable ? GuestAccess::kWrite : GuestAccess::kRead;
-    return static_cast<Execution*>(state)->memory.CanAccess(address, size, access);
+    return Process(state).memory.CanAccess(address, size, access);
 }
 
 bool CacheFastmem(void* state, std::uint64_t address, std::size_t size, bool writable) {
-    return static_cast<Execution*>(state)->memory.CacheFastmem(address, size, writable);
+    return Process(state).memory.CacheFastmem(address, size, writable);
+}
+
+void EnterFastmem(void* state) { Process(state).memory.EnterFastmem(); }
+void LeaveFastmem(void* state, std::uint64_t address, std::size_t written) {
+    Process(state).memory.LeaveFastmem(address, written);
+}
+
+bool ReadOrdered(void* state, std::uint64_t address, void* out, std::size_t size) {
+    return Process(state).memory.ReadOrdered(address, {static_cast<std::byte*>(out), size});
+}
+
+bool WriteOrdered(void* state, std::uint64_t address, const void* data, std::size_t size) {
+    return Process(state).memory.WriteOrdered(address, {static_cast<const std::byte*>(data), size});
 }
 
 bool ReadExclusive(void* state, std::uint64_t address, void* out, std::size_t size) {
-    return static_cast<Execution*>(state)->memory.ReadExclusive(address, {static_cast<std::byte*>(out), size});
+    return Process(state).memory.ReadExclusive(address, {static_cast<std::byte*>(out), size}, Dispatch(state).owner);
 }
 
 bool WriteExclusive(void* state, std::uint64_t address, const void* data, std::size_t size, bool* stored) {
-    return static_cast<Execution*>(state)->memory.WriteExclusive(
-        address, {static_cast<const std::byte*>(data), size}, *stored);
+    return Process(state).memory.WriteExclusive(
+        address, {static_cast<const std::byte*>(data), size}, *stored, Dispatch(state).owner);
 }
+
+void ClearExclusive(void* state) { Process(state).memory.ClearExclusive(Dispatch(state).owner); }
 
 // Horizon's 64-bit MemoryInfo output buffer. No IPC or device reference counts are modeled yet.
 struct SvcMemoryInfo {
@@ -274,6 +312,7 @@ BiwaNsoResult GetInfo(BiwaCpu& cpu, Execution& execution) {
         } else if (index >= 4) {
             cpu.x[0] = kResultInvalidCombination;
         } else {
+            const std::lock_guard lock(execution.state_mutex);
             if (!execution.entropy) {
                 std::random_device random;
                 std::uniform_int_distribution<std::uint64_t> word;
@@ -326,7 +365,7 @@ std::uint32_t MapHidMemory(const BiwaCpu& cpu, Execution& execution, bool unmap)
 }
 
 BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
-    auto& execution = *static_cast<Execution*>(context->state);
+    auto& execution = Process(context->state);
     const auto& identity = execution.options.identity;
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
     switch (number) {
@@ -359,20 +398,22 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
                                                       cpu->tpidrro_el0);
             return BIWA_NSO_OK;
         case kSvcGetProcessId: {
-            const bool valid = handle == kCurrentProcessHandle || execution.threads.Id(handle).has_value();
+            const bool valid = handle == kCurrentProcessHandle || execution.threads.Id(*cpu, handle).has_value();
             cpu->x[0] = valid ? 0 : kResultInvalidHandle;
             cpu->x[1] = valid ? identity.process_id : 0;
             return BIWA_NSO_OK;
         }
         case kSvcGetThreadId: {
-            const auto id = execution.threads.Id(handle);
+            const auto id = execution.threads.Id(*cpu, handle);
             cpu->x[0] = id ? 0 : kResultInvalidHandle;
             cpu->x[1] = id.value_or(0);
             return BIWA_NSO_OK;
         }
-        case kSvcOutputDebugString:
+        case kSvcOutputDebugString: {
+            const std::lock_guard lock(execution.debug_mutex);
             cpu->x[0] = OutputDebugString(execution.memory, execution.options.debug_output, cpu->x[0], cpu->x[1]);
             return BIWA_NSO_OK;
+        }
         case kSvcGetInfo:
             return GetInfo(*cpu, execution);
         default:
@@ -437,7 +478,7 @@ BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t w
 }
 
 BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
-    auto& execution = *static_cast<Execution*>(context->state);
+    auto& execution = Process(context->state);
     const auto pc = cpu->pc;
     std::uint32_t word = 0;
     if (!execution.memory.Fetch(pc, word)) {
@@ -446,12 +487,31 @@ BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
     }
     const auto result = StepChecked(*cpu, *context, word);
     if (result == BIWA_NSO_OK || result == BIWA_NSO_SUPERVISOR_CALL) {
+        const std::lock_guard lock(execution.state_mutex);
         ++execution.interpreted;
         if (new_entry) {
             execution.coverage[context->base].insert(pc - context->base);
         }
     }
     return result;
+}
+
+BiwaNsoContext MakeContext(DispatchState& state, std::uint64_t base) {
+    auto& execution = state.execution;
+    const auto& options = execution.options;
+    return {
+        .base = base, .state = &state, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
+        .port_data = options.port_data,
+        .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
+        .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
+        .supervisor_call = SupervisorCall, .read_counter = ReadCounter,
+        .reschedule = options.cooperative_threads ? Reschedule : nullptr,
+        .fastmem = execution.memory.Fastmem(), .resolve_fastmem = CacheFastmem,
+        .enter_fastmem = options.cooperative_threads ? nullptr : EnterFastmem,
+        .leave_fastmem = options.cooperative_threads ? nullptr : LeaveFastmem,
+        .read_ordered = ReadOrdered, .write_ordered = WriteOrdered, .clear_exclusive = ClearExclusive,
+        .control = options.cooperative_threads ? nullptr : &execution.control,
+    };
 }
 
 struct LoadedImage {
@@ -841,7 +901,11 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     }
     BIWA_RETURN_IF_ERROR(process->memory.Map(kStackTop - options.stack_size, options.stack_size, kReadWrite, {},
                                              GuestMemoryType::kStack));
-    BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, kThreadLocalPageSize, kReadWrite, {},
+    constexpr auto main_tlr = kThreadLocalPage + kMainThreadLocalOffset;
+    std::array<std::byte, kPageSize> tlr{};
+    std::memcpy(tlr.data() + kMainThreadLocalOffset + kGuestTlrHandleOffset, &options.identity.thread_handle,
+                sizeof(options.identity.thread_handle));
+    BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, tlr.size(), kReadWrite, tlr,
                                              GuestMemoryType::kThreadLocal));
     BIWA_RETURN_IF_ERROR(process->memory.ReserveHeap(options.heap_base, options.heap_capacity));
     nx::StoragePtr romfs;
@@ -855,32 +919,66 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     BootReport report;
     report.cpu.sp = kStackTop;
     report.cpu.x[1] = options.identity.thread_handle;
-    report.cpu.tpidrro_el0 = kThreadLocalPage + kMainThreadLocalOffset;
+    report.cpu.tpidrro_el0 = main_tlr;
+    if (!options.cooperative_threads) {
+        process->memory.EnableConcurrency();
+    }
     Execution execution{
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
-        .threads = GuestThreads(process->memory, report.cpu, options.identity),
         .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs), options.identity.process_id),
+        .control = {.remaining = options.max_blocks, .limited = options.max_blocks != 0},
         .coverage = {},
+        .threads = GuestThreads(process->memory, report.cpu, options, execution.control),
     };
-    BiwaNsoContext context{
-        .base = process->modules.front().base, .state = &execution, .read = ReadGuest, .write = WriteGuest, .fallback = Fallback,
-        .fault_address = 0, .svc = 0, .port_data = options.port_data,
-        .thunk_base = options.thunk_base, .thunks = options.thunks.data(), .thunk_count = options.thunks.size(),
-        .probe = ProbeGuest, .read_exclusive = ReadExclusive, .write_exclusive = WriteExclusive,
-        .supervisor_call = SupervisorCall,
-        .read_counter = ReadCounter,
-        .reschedule = Reschedule,
-        .fastmem = process->memory.Fastmem(), .resolve_fastmem = CacheFastmem,
-    };
+    constexpr auto return_pc = UINT64_MAX - 3;
+    execution.threads.SetRunner([&](BiwaCpu& cpu) {
+        DispatchState state{execution, &cpu};
+        auto context = MakeContext(state, process->modules.front().base);
+        try {
+            const auto result = biwa_nso_resume(process->modules.data(), process->modules.size(), &cpu, &context, return_pc);
+            if (result != BIWA_NSO_OK && result != BIWA_NSO_THREAD_EXIT) {
+                const std::lock_guard lock(execution.state_mutex);
+                if (!biwa_nso_stopped(&execution.control)) {
+                    execution.worker_stop.emplace(cpu, result, context.fault_address, context.svc);
+                    execution.threads.Stop();
+                }
+            }
+        } catch (...) {
+            const std::lock_guard lock(execution.state_mutex);
+            if (!biwa_nso_stopped(&execution.control)) {
+                execution.worker_error = std::current_exception();
+                execution.threads.Stop();
+            }
+        }
+    });
+    DispatchState state{execution, options.cooperative_threads ? nullptr : &report.cpu};
+    auto context = MakeContext(state, process->modules.front().base);
     BiwaNsoStartup startup{.initializers = process->initializers.data(), .count = process->initializers.size(),
                            .entry_module = process->entry_module};
     report.result = biwa_nso_execute_startup(process->modules.data(), process->modules.size(), &report.cpu, &context,
-                                            UINT64_MAX - 3, options.max_blocks, &startup);
+                                            return_pc, options.cooperative_threads ? options.max_blocks : 0, &startup);
+    if (report.result == BIWA_NSO_THREAD_EXIT) {
+        execution.threads.WaitAfterMainExit();
+    }
+    {
+        const std::lock_guard lock(execution.state_mutex);
+        execution.threads.Stop();
+    }
+    execution.threads.JoinWorkers();
+    if (execution.worker_error) {
+        std::rethrow_exception(execution.worker_error);
+    }
     report.initializers_scheduled = startup.count;
     report.initializers_completed = startup.completed;
     report.fault_address = context.fault_address;
     report.svc = context.svc;
+    if (const auto& stopped = execution.worker_stop) {
+        report.cpu = stopped->cpu;
+        report.result = stopped->result;
+        report.fault_address = stopped->fault_address;
+        report.svc = stopped->svc;
+    }
     report.interpreted_instructions = execution.interpreted;
     if (const auto main = execution.coverage.find(process->modules.front().base); main != execution.coverage.end()) {
         report.coverage.assign(main->second.begin(), main->second.end());

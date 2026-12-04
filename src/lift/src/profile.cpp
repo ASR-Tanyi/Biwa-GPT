@@ -215,7 +215,7 @@ void ReadAnalysisHints(const Json& revision, PortModules& modules) {
 
 PortRuntime ReadRuntime(const Json& settings) {
     CheckFields(settings, {"stack_size", "max_blocks", "run_main_initializers", "apply_main_relocations",
-                           "main_thread_handle", "boot_rtld"}, "runtime");
+                           "main_thread_handle", "boot_rtld", "condvar_timeout_reacquires"}, "runtime");
     PortRuntime options;
     if (const auto size = settings.find("stack_size"); size != settings.end()) {
         const auto bytes = size->is_number_unsigned() ? size->get<std::uint64_t>() : 0;
@@ -247,6 +247,12 @@ PortRuntime ReadRuntime(const Json& settings) {
             Invalid("runtime boot_rtld must be a boolean");
         }
         options.boot_rtld = rtld->get<bool>();
+    }
+    if (const auto timeout = settings.find("condvar_timeout_reacquires"); timeout != settings.end()) {
+        if (!timeout->is_boolean()) {
+            Invalid("runtime condvar_timeout_reacquires must be a boolean");
+        }
+        options.condvar_timeout_reacquires = timeout->get<bool>();
     }
     if (const auto thread = settings.find("main_thread_handle"); thread != settings.end()) {
         if (!thread->is_number_unsigned() || *thread >= runtime::kCurrentThreadHandle) {

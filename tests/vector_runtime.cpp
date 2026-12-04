@@ -20,7 +20,7 @@ namespace {
 
 constexpr std::size_t kArenaSize = 0x10000;
 constexpr std::uint32_t kReturn = 0xd65f0360;  // RET X27
-constexpr std::size_t kFpModeProbeSize = 9 * sizeof(std::uint32_t);
+constexpr std::size_t kFpModeProbeSize = 13 * sizeof(std::uint32_t);
 constexpr std::array kFaultOffsets{kArenaSize - 16, kArenaSize - 32, kArenaSize - 32, kArenaSize - 64, kArenaSize - 5};
 
 struct Arena {
@@ -176,15 +176,21 @@ bool CheckFpModeWrites(Arena& arena, BiwaNsoProgram& program, const biwa::nx::Ns
         auto before = RandomCpu(rng, arena.Base(), program.entry, (1 - flush) * 4);
         before.x[10] = flush ? SEM_FPCR_FZ : 0;
         before.x[11] = SEM_FPSR_QC;
+        before.x[15] = (flush ? 0 : SEM_FPCR_FZ) | (1u << SEM_FPCR_RMODE_SHIFT);
         sem_write_v(&before, 1, sem_vector_halves(0x4180000041000000, 0));  // 8, 16, 0, 0
         sem_write_v(&before, 2, sem_vector_halves(0x4000000040000000, 0));  // 2, 2, 0, 0
         sem_write_v(&before, 4, sem_vector_halves(0x8000010000000100, 0));  // Positive and negative subnormal.
         sem_write_v(&before, 5, sem_vector_halves(0x7e9676997e967699, 0));
         sem_write_v(&before, 7, sem_vector_halves(0x380fffffffffffff, 0));  // Just below single min normal.
+        sem_write_v(&before, 18, sem_vector_halves(0x3f800000, 0));  // 1.0
+        sem_write_v(&before, 19, sem_vector_halves(0x33800000, 0));  // Half an ULP at 1.0.
         auto compiled = before;
         auto context = arena.Context();
         const auto result = biwa_nso_execute(&program, &compiled, &context, before.x[27], 2);
-        if (result != BIWA_NSO_OK || compiled.x[12] != SEM_FPSR_QC) {
+        if (result != BIWA_NSO_OK || compiled.x[12] != SEM_FPSR_QC ||
+            sem_v_get(&compiled, 16, 4) != 0x3f800000 || sem_v_get(&compiled, 17, 4) != 0x3f800001 ||
+            ((sem_v_get(&compiled, 3, 4) == 0) != (flush != 0)) ||
+            ((sem_v_get(&compiled, 20, 4) == 0) != (flush == 0))) {
             std::cerr << std::format("FP mode probe FZ={} result={} PC={:#x}, FDIV FPSR={:#x}\n", flush,
                                      static_cast<int>(result), compiled.pc, compiled.x[12]);
             return false;
