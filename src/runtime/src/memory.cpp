@@ -9,7 +9,99 @@
 #include <new>
 #include <utility>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace biwa::runtime {
+namespace {
+
+constexpr std::uint64_t kPageSize = 4096;
+
+std::uint64_t PageDown(std::uint64_t address) { return address & ~(kPageSize - 1); }
+std::uint64_t PageUp(std::uint64_t address) { return PageDown(address + kPageSize - 1); }
+
+}  // namespace
+
+void GuestMemory::WindowDeleter::operator()(std::uint8_t* base) const {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, size);
+#endif
+}
+
+Status GuestMemory::ReserveFastmem() {
+    if (window_ || !regions_.empty() || heap_ || address_limit_ == 0 || address_limit_ % kPageSize != 0 ||
+        address_limit_ > std::numeric_limits<std::size_t>::max()) {
+        return Fail(Errc::kInvalidArgument, "Fastmem needs an empty, bounded page-aligned address space");
+    }
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto host_page_size = info.dwPageSize;
+#else
+    const auto host_page_size = sysconf(_SC_PAGESIZE);
+#endif
+    if (host_page_size != kPageSize) {
+        return Fail(Errc::kUnsupported, "Fastmem needs 4 KiB host pages");
+    }
+#ifdef _WIN32
+    auto* base = VirtualAlloc(nullptr, address_limit_, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    auto* base = mmap(nullptr, address_limit_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        base = nullptr;
+    }
+#endif
+    if (!base) {
+        return Failf(Errc::kIo, "could not reserve the {:#x}-byte Fastmem window", address_limit_);
+    }
+    window_ = decltype(window_)(static_cast<std::uint8_t*>(base), {address_limit_});
+    fastmem_.base = window_.get();
+    return {};
+}
+
+bool GuestMemory::Commit(std::uint64_t begin, std::uint64_t end) {
+    const auto page = PageDown(begin);
+    const auto size = PageUp(end) - page;
+    // Guest permissions stay in the map because adjacent NSO segments can share a host page.
+#ifdef _WIN32
+    return VirtualAlloc(window_.get() + page, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+    return mprotect(window_.get() + page, size, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+void GuestMemory::DiscardPages(std::uint64_t begin, std::uint64_t end) {
+    if (begin >= end) {
+        return;
+    }
+    auto* const page = window_.get() + begin;
+    const auto size = end - begin;
+#ifdef _WIN32
+    if (VirtualFree(page, size, MEM_DECOMMIT)) {
+        return;
+    }
+#else
+    if (madvise(page, size, MADV_DONTNEED) == 0) {
+        mprotect(page, size, PROT_NONE);
+        return;
+    }
+#endif
+    // A subsequent heap grow still has to expose zeroes if the OS could not discard the pages.
+    std::memset(page, 0, size);
+}
+
+void GuestMemory::ClearFastmemCache() {
+    fastmem_.readable = {};
+    fastmem_.writable = {};
+}
 
 bool GuestMemory::ContainsRange(std::uint64_t address, std::uint64_t size) const {
     return size <= UINT64_MAX - address && (address_limit_ == 0 || address + size <= address_limit_);
@@ -23,7 +115,7 @@ bool GuestMemory::OverlapsMappings(std::uint64_t begin, std::uint64_t end) const
 
 Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess access,
                         std::span<const std::byte> initial, GuestMemoryType type) {
-    if (size == 0 || !ContainsRange(address, size) || size > std::numeric_limits<std::size_t>::max() ||
+    if (size == 0 || !ContainsRange(address, size) || size > std::vector<std::byte>{}.max_size() ||
         initial.size() > size) {
         return Failf(Errc::kInvalidArgument, "invalid mapping of {:#x} bytes at {:#x}", size, address);
     }
@@ -31,12 +123,28 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
     if (OverlapsMappings(address, end) || (heap_ && address < heap_->end && heap_->address < end)) {
         return Failf(Errc::kInvalidArgument, "overlapping mapping at {:#x}", address);
     }
-    Region region{.end = end, .access = access, .type = type};
-    if (type != GuestMemoryType::kReserved || access != GuestAccess::kNone || !initial.empty()) {
-        region.bytes.resize(static_cast<std::size_t>(size));
-        std::ranges::copy(initial, region.bytes.begin());
+    const bool backed = type != GuestMemoryType::kReserved || access != GuestAccess::kNone || !initial.empty();
+    Region region{.end = end, .access = access, .type = type, .backed = backed};
+    try {
+        if (backed && !window_) {
+            region.bytes.resize(static_cast<std::size_t>(size));
+            std::ranges::copy(initial, region.bytes.begin());
+        }
+        regions_.emplace(address, std::move(region));
+    } catch (const std::bad_alloc&) {
+        return Fail(Errc::kIo, "could not allocate the guest mapping");
     }
-    regions_.emplace(address, std::move(region));
+    if (backed && window_) {
+        if (!Commit(address, end)) {
+            regions_.erase(address);
+            return Fail(Errc::kIo, "could not commit the Fastmem mapping");
+        }
+        auto* const bytes = window_.get() + address;
+        if (!initial.empty()) {
+            std::memcpy(bytes, initial.data(), initial.size());
+        }
+        std::memset(bytes + initial.size(), 0, size - initial.size());
+    }
     return {};
 }
 
@@ -45,13 +153,24 @@ bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryTy
     if (region == regions_.end() || region->second.type != type || region->second.end - address != size) {
         return false;
     }
-    InvalidateReservation(address, size);
+    biwa_invalidate_reservation(&fastmem_.reservation, address, size);
+    ClearFastmemCache();
+    if (window_ && region->second.backed) {
+        const auto end = address + size;
+        const auto first_page = std::min(end, PageUp(address));
+        const auto after_pages = std::max(first_page, PageDown(end));
+        // Preserve neighboring regions sharing the ends of this span.
+        std::memset(window_.get() + address, 0, first_page - address);
+        DiscardPages(first_page, after_pages);
+        std::memset(window_.get() + after_pages, 0, end - after_pages);
+    }
     regions_.erase(region);
     return true;
 }
 
 Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
     if (heap_ || capacity == 0 || !ContainsRange(address, capacity) ||
+        (window_ && (address % kPageSize != 0 || capacity % kPageSize != 0)) ||
         capacity > std::vector<std::byte>{}.max_size() || OverlapsMappings(address, address + capacity)) {
         return Failf(Errc::kInvalidArgument, "cannot reserve a {:#x}-byte heap at {:#x}", capacity, address);
     }
@@ -64,28 +183,47 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
         return std::nullopt;
     }
     const auto base = heap_->address;
-    const auto region = regions_.find(base);
+    auto region = regions_.find(base);
     const auto old_end = region == regions_.end() ? base : region->second.end;
     const auto new_end = base + size;
     if (old_end == new_end) {
         return base;
     }
+    const bool inserted = region == regions_.end();
     try {
-        if (size == 0) {
-            regions_.erase(region);
-        } else if (region == regions_.end()) {
-            regions_.emplace(base, Region{.end = new_end, .access = GuestAccess::kRead | GuestAccess::kWrite,
-                                          .type = GuestMemoryType::kHeap,
-                                          .bytes = std::vector<std::byte>(static_cast<std::size_t>(size))});
-        } else {
+        if (inserted) {
+            region = regions_.emplace(base, Region{.end = base, .access = GuestAccess::kRead | GuestAccess::kWrite,
+                                                  .type = GuestMemoryType::kHeap}).first;
+        }
+        if (!window_) {
             region->second.bytes.resize(static_cast<std::size_t>(size));
-            region->second.end = new_end;
+        } else if (new_end > old_end) {
+            if (!Commit(old_end, new_end)) {
+                if (inserted) {
+                    regions_.erase(region);
+                }
+                return std::nullopt;
+            }
+            // If the old end was not page-aligned, a shrink could have left bytes on that page.
+            std::memset(window_.get() + old_end, 0, std::min(new_end, PageUp(old_end)) - old_end);
         }
     } catch (const std::bad_alloc&) {
+        if (inserted && region != regions_.end()) {
+            regions_.erase(region);
+        }
         return std::nullopt;
     }
+    if (size == 0) {
+        regions_.erase(region);
+    } else {
+        region->second.end = new_end;
+    }
     if (new_end < old_end) {
-        InvalidateReservation(new_end, old_end - new_end);
+        biwa_invalidate_reservation(&fastmem_.reservation, new_end, old_end - new_end);
+        ClearFastmemCache();
+        if (window_) {
+            DiscardPages(PageUp(new_end), PageUp(old_end));
+        }
     }
     return base;
 }
@@ -116,7 +254,9 @@ GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
             if (first != last) {
                 replacement.emplace(first, Region{
                     .end = last, .access = flags, .type = current.type,
-                    .bytes = std::vector(current.bytes.begin() + (first - begin), current.bytes.begin() + (last - begin)),
+                    .bytes = window_ ? std::vector<std::byte>{}
+                                     : std::vector(current.bytes.begin() + (first - begin),
+                                                   current.bytes.begin() + (last - begin)),
                     .attributes = attrs,
                 });
             }
@@ -131,7 +271,8 @@ GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
         regions_.erase(region);
         regions_.merge(replacement);
     }
-    InvalidateReservation(address, size);
+    biwa_invalidate_reservation(&fastmem_.reservation, address, size);
+    ClearFastmemCache();
     return GuestProtectionResult::kOk;
 }
 
@@ -179,13 +320,26 @@ GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, st
     return region;
 }
 
+const std::byte* GuestMemory::Backing(Regions::const_iterator region) const {
+    return window_ ? reinterpret_cast<const std::byte*>(window_.get() + region->first) : region->second.bytes.data();
+}
+
+bool GuestMemory::CacheFastmem(std::uint64_t address, std::size_t size, bool writable) {
+    const auto region = Find(address, size, writable ? GuestAccess::kWrite : GuestAccess::kRead);
+    if (region == regions_.end()) {
+        return false;
+    }
+    (writable ? fastmem_.writable : fastmem_.readable) = {region->first, region->second.end};
+    return true;
+}
+
 bool GuestMemory::Read(std::uint64_t address, std::span<std::byte> out) const {
     const auto region = Find(address, out.size(), GuestAccess::kRead);
     if (region == regions_.end()) {
         return false;
     }
     if (!out.empty()) {
-        std::memcpy(out.data(), region->second.bytes.data() + (address - region->first), out.size());
+        std::memcpy(out.data(), Backing(region) + (address - region->first), out.size());
     }
     return true;
 }
@@ -196,33 +350,27 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
         return false;
     }
     if (!data.empty()) {
-        auto& bytes = regions_.find(region->first)->second.bytes;
-        std::memcpy(bytes.data() + (address - region->first), data.data(), data.size());
-        InvalidateReservation(address, data.size());
+        auto* const bytes = const_cast<std::byte*>(Backing(region));
+        std::memcpy(bytes + (address - region->first), data.data(), data.size());
+        biwa_invalidate_reservation(&fastmem_.reservation, address, data.size());
     }
     return true;
 }
 
-void GuestMemory::InvalidateReservation(std::uint64_t address, std::uint64_t size) {
-    if (reservation_ && address < reservation_->address + reservation_->size &&
-        reservation_->address < address + size) {
-        reservation_.reset();
-    }
-}
-
 bool GuestMemory::ReadExclusive(std::uint64_t address, std::span<std::byte> out) {
-    reservation_.reset();
+    ClearExclusive();
     if (out.empty() || !Read(address, out)) {
         return false;
     }
-    reservation_.emplace(address, out.size());
+    fastmem_.reservation = {address, address + out.size()};
     return true;
 }
 
 bool GuestMemory::WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored) {
-    const auto reservation = std::exchange(reservation_, std::nullopt);
+    const auto reservation = fastmem_.reservation;
+    ClearExclusive();
     stored = false;
-    if (!reservation || reservation->address != address || reservation->size != data.size()) {
+    if (reservation.end == 0 || reservation.begin != address || reservation.end - address != data.size()) {
         return true;
     }
     stored = Write(address, data);
@@ -238,7 +386,7 @@ bool GuestMemory::Fetch(std::uint64_t pc, std::uint32_t& word) const {
     if (pc % 4 != 0 || region == regions_.end()) {
         return false;
     }
-    std::memcpy(&word, region->second.bytes.data() + (pc - region->first), sizeof(word));
+    std::memcpy(&word, Backing(region) + (pc - region->first), sizeof(word));
     return true;
 }
 

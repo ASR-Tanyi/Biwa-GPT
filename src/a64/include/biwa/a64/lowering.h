@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 
 #include "biwa/a64/a64_sem.h"
 #include "biwa/a64/decoder.h"
+#include "biwa/a64/fp_fast.h"
 
 // Lowering: each instruction form's operand fields read once, reserved values rejected, and its
 // semantics described as typed operations (docs/design/04-cpu-recompiler.md, "Lowering"):
@@ -76,6 +78,7 @@ struct RegisterBackend {
     [[nodiscard]] Value ReadXsp(unsigned n) const { return Value{sem_xsp(cpu, n)}; }
     [[nodiscard]] Vector ReadV(unsigned n) const { return sem_read_v(cpu, n); }
     [[nodiscard]] Value ReadFlags() const { return Value{cpu->nzcv}; }
+    [[nodiscard]] Value ReadFpRegister(bool status) const { return {status ? cpu->fpsr : cpu->fpcr}; }
     [[nodiscard]] Value ReadThreadPointer(bool read_only) const {
         return {read_only ? cpu->tpidrro_el0 : cpu->tpidr_el0};
     }
@@ -90,10 +93,22 @@ struct RegisterBackend {
         }
     }
 
+    template <class Fn, class... Args>
+    auto FpCall(Semantic<Fn>, Fn exact, const Args&... args) {
+        return Call(Semantic<Fn>{exact, {}}, cpu->fpcr, &cpu->fpsr, args...);
+    }
+
     void WriteX(unsigned d, Value value) const { sem_set_x(cpu, d, value.bits); }
     void WriteXsp(unsigned d, Value value) const { sem_set_xsp(cpu, d, value.bits); }
     void WriteV(unsigned d, Vector value) const { sem_write_v(cpu, d, value); }
     void WriteFlags(Value value) const { cpu->nzcv = static_cast<std::uint32_t>(value.bits); }
+    void WriteFpRegister(bool status, Value value) const {
+        if (status) {
+            cpu->fpsr = static_cast<std::uint32_t>(value.bits) & SEM_FPSR_MASK;
+        } else {
+            cpu->fpcr = static_cast<std::uint32_t>(value.bits) & SEM_FPCR_MASK;
+        }
+    }
     void WriteThreadPointer(Value value) const { cpu->tpidr_el0 = value.bits; }
     void Commit() const {}
 
@@ -135,7 +150,9 @@ struct CallWriter {
     static constexpr unsigned kFlags = 32;
     static constexpr unsigned kTpidr = 33;
     static constexpr unsigned kTpidrro = 34;
-    static constexpr unsigned kFirstV = 35;
+    static constexpr unsigned kFpcr = 35;
+    static constexpr unsigned kFpsr = 36;
+    static constexpr unsigned kFirstV = 37;
     using RegisterSet = std::bitset<kFirstV + 32>;
 
    public:
@@ -165,6 +182,9 @@ struct CallWriter {
     Value ReadXsp(unsigned n) { return n == 31 ? Read("c->sp", "uint64_t", kSp) : ReadX(n); }
     Vector ReadV(unsigned n) { return Read(std::format("sem_read_v(c, {})", n), "SemVector", kFirstV + n); }
     Value ReadFlags() { return Read("c->nzcv", "uint32_t", kFlags); }
+    Value ReadFpRegister(bool status) {
+        return status ? Read("biwa_fp_read_status(c)", "uint32_t", kFpsr) : Read("c->fpcr", "uint32_t", kFpcr);
+    }
     Value ReadThreadPointer(bool read_only) {
         return read_only ? Read("c->tpidrro_el0", "uint64_t", kTpidrro) : Read("c->tpidr_el0", "uint64_t", kTpidr);
     }
@@ -177,6 +197,11 @@ struct CallWriter {
         ((call.text += separator, call.text += Argument(args, call.reads), separator = ", "), ...);
         call.text += ')';
         return call;
+    }
+
+    template <class Fn, class... Args>
+    Value FpCall(Semantic<Fn> fast, Fn, const Args&... args) {
+        return Call(fast, ReadFpRegister(false), Value{"&c->fpsr", "uint32_t*"}, args...);
     }
 
     void WriteX(unsigned d, Value value) {
@@ -195,6 +220,10 @@ struct CallWriter {
         Write(std::format("sem_write_v(c, {}, ", d), kFirstV + d, std::move(value), ");\n");
     }
     void WriteFlags(Value value) { Write("c->nzcv = ", kFlags, std::move(value)); }
+    void WriteFpRegister(bool status, Value value) {
+        Write(status ? "biwa_fp_write_status(c, " : "biwa_fp_write_control(c, ", status ? kFpsr : kFpcr,
+              std::move(value), ");\n");
+    }
     void WriteThreadPointer(Value value) { Write("c->tpidr_el0 = ", kTpidr, std::move(value)); }
 
     void Commit() {
@@ -887,6 +916,116 @@ void WriteVector(B& b, unsigned reg, bool q, const typename B::Vector& value) {
     b.WriteV(reg, q ? value : b.Call(BIWA_SEM(sem_vector_low64), value));
 }
 
+inline std::optional<unsigned> FpBinaryKind(Op op) {
+    switch (op) {
+        case Op::FADD_float:
+        case Op::FADD_2: return SEM_VF_ADD;
+        case Op::FSUB_float:
+        case Op::FSUB_2: return SEM_VF_SUB;
+        case Op::FMUL_float:
+        case Op::FMUL_vec_2: return SEM_VF_MUL;
+        case Op::FDIV_float:
+        case Op::FDIV_2: return SEM_VF_DIV;
+        case Op::FMAX_float:
+        case Op::FMAX_2: return SEM_VF_MAX;
+        case Op::FMIN_float:
+        case Op::FMIN_2: return SEM_VF_MIN;
+        case Op::FMAXNM_float:
+        case Op::FMAXNM_2: return SEM_VF_MAXNM;
+        case Op::FMINNM_float:
+        case Op::FMINNM_2: return SEM_VF_MINNM;
+        case Op::FCMEQ_reg_2:
+        case Op::FCMEQ_reg_4:
+        case Op::FCMEQ_zero_2:
+        case Op::FCMEQ_zero_4: return SEM_VF_CMEQ;
+        case Op::FCMGE_reg_2:
+        case Op::FCMGE_reg_4:
+        case Op::FCMGE_zero_2:
+        case Op::FCMGE_zero_4:
+        case Op::FCMLE_2:
+        case Op::FCMLE_4: return SEM_VF_CMGE;
+        case Op::FCMGT_reg_2:
+        case Op::FCMGT_reg_4:
+        case Op::FCMGT_zero_2:
+        case Op::FCMGT_zero_4:
+        case Op::FCMLT_2:
+        case Op::FCMLT_4: return SEM_VF_CMGT;
+        default: return std::nullopt;
+    }
+}
+
+template <class B>
+Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
+    const unsigned d = word & 31;
+    if (op == Op::MRS || op == Op::MSR_reg) {
+        constexpr auto fpcr = SystemRegisterEncoding(3, 3, 4, 4, 0);
+        constexpr auto fpsr = SystemRegisterEncoding(3, 3, 4, 4, 1);
+        const auto reg = (word >> 5) & 0x7fff;
+        if (reg != fpcr && reg != fpsr) {
+            return Lowered::kOther;
+        }
+        if (op == Op::MRS) {
+            b.WriteX(d, b.ReadFpRegister(reg == fpsr));
+        } else {
+            b.WriteFpRegister(reg == fpsr, b.ReadX(d));
+        }
+        return Lowered::kDone;
+    }
+    const unsigned n = (word >> 5) & 31;
+    const unsigned type = (word >> 22) & 3;
+    const bool dbl = (type & 1) != 0;
+    const bool q = ((word >> 30) & 1) != 0;
+    if (op == Op::FCVT_float) {
+        const unsigned to = (word >> 15) & 3;
+        if (type == to || type == 2 || to == 2) {
+            return Lowered::kUndefined;
+        }
+        b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_convert_fast), biwa_fp_convert_exact,
+                            type == 3 ? 1u : type + 2, to == 3 ? 1u : to + 2, 1u, b.ReadV(n)));
+        return Lowered::kDone;
+    }
+    if (op == Op::FCVTN) {
+        const auto low = b.FpCall(BIWA_SEM(biwa_fp_convert_fast), biwa_fp_convert_exact,
+                                  dbl ? 3u : 2u, dbl ? 2u : 1u, dbl ? 2u : 4u, b.ReadV(n));
+        if (q) {
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(d), 3u, 0u),
+                                b.Call(BIWA_SEM(sem_vector_extract), low, 3u, 0u)));
+        } else {
+            b.WriteV(d, low);
+        }
+        return Lowered::kDone;
+    }
+    const auto zero = [&] { return b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u); };
+    const unsigned m = (word >> 16) & 31;
+    if (op == Op::FCMP_float || op == Op::FCMPE_float) {
+        if (type > 1) {
+            return Lowered::kUndefined;
+        }
+        const auto rhs = (word & 8) != 0 ? zero() : b.ReadV(m);
+        b.WriteFlags(b.FpCall(BIWA_SEM(biwa_fp_compare_fast), biwa_fp_compare_exact, dbl, op == Op::FCMPE_float,
+                              b.ReadV(n), rhs));
+        return Lowered::kDone;
+    }
+    const auto kind = FpBinaryKind(op);
+    if (!kind) {
+        return Lowered::kOther;
+    }
+    const bool scalar_fp = (word >> 24) == 0x1e;
+    const bool scalar = scalar_fp || (word >> 28) == 5 || (word >> 28) == 7;
+    if ((scalar_fp && type > 1) || (!scalar && dbl && !q)) {
+        return Lowered::kUndefined;
+    }
+    const bool reverse = op == Op::FCMLE_2 || op == Op::FCMLE_4 || op == Op::FCMLT_2 || op == Op::FCMLT_4;
+    const bool against_zero = reverse || op == Op::FCMEQ_zero_2 || op == Op::FCMEQ_zero_4 ||
+        op == Op::FCMGT_zero_2 || op == Op::FCMGT_zero_4 || op == Op::FCMGE_zero_2 || op == Op::FCMGE_zero_4;
+    const auto value = b.ReadV(n);
+    const auto rhs = against_zero ? zero() : b.ReadV(m);
+    const unsigned lanes = scalar ? 1 : dbl || !q ? 2 : 4;
+    b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_fast), biwa_fp_binary_exact, *kind, dbl, lanes,
+                        reverse ? rhs : value, reverse ? value : rhs));
+    return Lowered::kDone;
+}
+
 template <class B>
 Lowered VectorCopy(B& b, Op op, std::uint32_t word) {
     const unsigned imm5 = (word >> 16) & 31;
@@ -1189,6 +1328,9 @@ Lowered LowerRegisters(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     auto lowered = lowering_detail::LowerGeneralRegisterForm(b, op, word, pc);
     if (lowered == Lowered::kOther) {
         lowered = lowering_detail::LowerVectorRegisterForm(b, op, word);
+    }
+    if (lowered == Lowered::kOther) {
+        lowered = lowering_detail::LowerFpRegisterForm(b, op, word);
     }
     if (lowered == Lowered::kDone) {
         b.Commit();

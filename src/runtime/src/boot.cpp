@@ -94,6 +94,10 @@ bool ProbeGuest(void* state, std::uint64_t address, std::size_t size, bool writa
     return static_cast<Execution*>(state)->memory.CanAccess(address, size, access);
 }
 
+bool CacheFastmem(void* state, std::uint64_t address, std::size_t size, bool writable) {
+    return static_cast<Execution*>(state)->memory.CacheFastmem(address, size, writable);
+}
+
 bool ReadExclusive(void* state, std::uint64_t address, void* out, std::size_t size) {
     return static_cast<Execution*>(state)->memory.ReadExclusive(address, {static_cast<std::byte*>(out), size});
 }
@@ -717,6 +721,10 @@ Status AppendInitializers(LoadedProcess& process, const LoadedImage& image) {
 
 Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNsoProgram& program,
                                  const BootOptions& options, std::uint64_t address_limit = 0) {
+    LoadedProcess process{.memory = GuestMemory{address_limit}};
+    if (options.fastmem) {
+        BIWA_RETURN_IF_ERROR(process.memory.ReserveFastmem());
+    }
     auto main = ReadImage({"main", path, options.base, &program, options.run_main_initializers});
     if (!main) {
         return std::unexpected(main.error());
@@ -763,7 +771,6 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
         BIWA_RETURN_IF_ERROR(PlaceImages(images, options.base));
     }
 
-    LoadedProcess process{.memory = GuestMemory{address_limit}};
     process.modules.reserve(images.size());
     auto& memory = process.memory;
     Exports exports;
@@ -864,6 +871,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .supervisor_call = SupervisorCall,
         .read_counter = ReadCounter,
         .reschedule = Reschedule,
+        .fastmem = process->memory.Fastmem(), .resolve_fastmem = CacheFastmem,
     };
     BiwaNsoStartup startup{.initializers = process->initializers.data(), .count = process->initializers.size(),
                            .entry_module = process->entry_module};

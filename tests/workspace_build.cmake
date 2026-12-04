@@ -154,7 +154,7 @@ if(NOT build_log MATCHES "Reusing lifted peer" OR NOT build_log MATCHES "Reusing
    build_log MATCHES "Copying|Verifying")
     message(FATAL_ERROR "Retrying a failed link must reuse verified RomFS and both lifted modules: ${build_log}")
 endif()
-execute_process(COMMAND "${game}/linked${SUFFIX}" --offscreen WORKING_DIRECTORY "${WORK}"
+execute_process(COMMAND "${game}/linked${SUFFIX}" --offscreen --fastmem WORKING_DIRECTORY "${WORK}"
     RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT status STREQUAL "0" OR NOT log STREQUAL "ExitProcess frames=0")
     message(FATAL_ERROR "Linked workspace failed to boot (exit ${status}): ${log} ${err}")
@@ -174,7 +174,7 @@ file(WRITE "${linked_port}/port.json" "${named_takeover}")
 file(APPEND "${linked_port}/port.cpp" "\nextern \"C\" void biwa_port_test_tick(BiwaCpu* cpu) { cpu->x[9] = 23; }\n")
 build("" "${linked_port}" "${linked}" "${game}")
 file(READ "${game}.biwa-build/generated/chunks/peer/0.c" peer_source)
-if(NOT peer_source MATCHES "biwa_port_test_tick\\(c\\)" OR NOT build_log MATCHES "Reusing lifted main")
+if(NOT peer_source MATCHES "biwa_nso_call_hook\\(c, biwa_port_test_tick\\)" OR NOT build_log MATCHES "Reusing lifted main")
     message(FATAL_ERROR "A named peer takeover must resolve into only the peer's source: ${build_log}")
 endif()
 

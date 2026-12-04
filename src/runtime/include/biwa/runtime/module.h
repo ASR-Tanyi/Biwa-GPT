@@ -29,8 +29,29 @@ typedef enum BiwaNsoResult {
 } BiwaNsoResult;
 
 typedef struct BiwaNsoContext BiwaNsoContext;
+typedef void (*BiwaNsoHook)(BiwaCpu* cpu);
 typedef BiwaNsoResult (*BiwaGuestThunk)(BiwaCpu* cpu, BiwaNsoContext* context);
 typedef BiwaNsoResult (*BiwaNsoNative)(BiwaCpu* cpu, uint64_t ret);
+
+typedef struct BiwaMemorySpan {
+    uint64_t begin;
+    uint64_t end;
+} BiwaMemorySpan;
+
+/* The cooperative scheduler serializes access to this window and its cached spans. */
+typedef struct BiwaFastmem {
+    uint8_t* base;
+    BiwaMemorySpan readable;
+    BiwaMemorySpan writable;
+    BiwaMemorySpan reservation;
+} BiwaFastmem;
+
+static inline void biwa_invalidate_reservation(BiwaMemorySpan* reservation, uint64_t address, size_t size) {
+    if (size != 0 && address < reservation->end && reservation->begin < address + size) {
+        reservation->end = 0;
+    }
+}
+
 struct BiwaNsoContext {
     uint64_t base;
     void* state;
@@ -58,6 +79,9 @@ struct BiwaNsoContext {
     uint64_t (*read_counter)(void* state); /* Monotonic guest system ticks at 19.2 MHz. */
     /* Optional cooperative scheduler. Returns a CPU at a saved guest PC, or null if none can run. */
     BiwaCpu* (*reschedule)(void* state, BiwaCpu* current, bool returned);
+    BiwaFastmem* fastmem;
+    /* On a cache miss, validate the whole span and cache its mapping for this access mode. */
+    bool (*resolve_fastmem)(void* state, uint64_t address, size_t size, bool writable);
 };
 
 static inline bool biwa_nso_next_block(BiwaNsoContext* ctx) {
@@ -99,6 +123,8 @@ struct BiwaThread {
     size_t module_count;
     uint64_t return_pc;
     unsigned native_depth;
+    const struct BiwaFpEnvironment* host_fp;
+    bool in_host_callback;
 };
 
 /* Cap non-tail native recursion independently of the guest stack and dispatch budget. The
@@ -114,6 +140,9 @@ static inline bool biwa_nso_push_call(BiwaCpu* cpu) {
 static inline void biwa_nso_pop_call(BiwaCpu* cpu) { --cpu->thread->native_depth; }
 
 BiwaNsoResult rt_jump(BiwaCpu* cpu, uint64_t ret);
+void biwa_nso_call_hook(BiwaCpu* cpu, BiwaNsoHook callback);
+BiwaNsoResult biwa_nso_call_callback(BiwaCpu* cpu, BiwaNsoContext* context, BiwaGuestThunk callback);
+BiwaNsoResult biwa_nso_fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry);
 
 typedef struct BiwaNsoStartup {
     const uint64_t* initializers;  /* Resolved guest PCs in invocation order. */

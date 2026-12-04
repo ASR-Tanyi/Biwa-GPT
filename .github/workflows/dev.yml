@@ -144,7 +144,7 @@ jobs:
             name="libnx-$probe"
             input="../ci-libnx/$probe"
             "./biwa$EXE_SUFFIX" build --port "$input/$name" --workspace "$input/workspace" --out "$probe probe"
-            output=$("./$probe probe/$name$EXE_SUFFIX" --offscreen 2>&1) || {
+            output=$("./$probe probe/$name$EXE_SUFFIX" --offscreen --fastmem 2>&1) || {
               printf '%s\n' "$output"
               exit 1
             }

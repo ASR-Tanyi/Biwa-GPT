@@ -10,6 +10,7 @@
 #include <random>
 
 #include "biwa/a64/interpreter.h"
+#include "biwa/a64/fp.h"
 #include "biwa/nx/nso.h"
 #include "biwa/runtime/module.h"
 
@@ -19,7 +20,8 @@ namespace {
 
 constexpr std::size_t kArenaSize = 0x10000;
 constexpr std::uint32_t kReturn = 0xd65f0360;  // RET X27
-constexpr std::array kFaultOffsets{kArenaSize - 16, kArenaSize - 32, kArenaSize - 32, kArenaSize - 64};
+constexpr std::size_t kFpModeProbeSize = 9 * sizeof(std::uint32_t);
+constexpr std::array kFaultOffsets{kArenaSize - 16, kArenaSize - 32, kArenaSize - 32, kArenaSize - 64, kArenaSize - 5};
 
 struct Arena {
     alignas(4096) std::array<std::uint8_t, kArenaSize> bytes;
@@ -58,11 +60,14 @@ struct Arena {
     }
 };
 
-BiwaCpu RandomCpu(std::mt19937_64& rng, std::uint64_t base, std::uint64_t entry) {
+BiwaCpu RandomCpu(std::mt19937_64& rng, std::uint64_t base, std::uint64_t entry, unsigned sample) {
     BiwaCpu cpu{};
     for (auto& reg : cpu.x) {
         reg = rng();
     }
+    cpu.fpcr = ((sample & 3) << SEM_FPCR_RMODE_SHIFT) | ((sample & 4) ? SEM_FPCR_FZ : 0) |
+               ((rng() & 1) ? SEM_FPCR_DN : 0) | ((rng() & 1) ? SEM_FPCR_AHP : 0);
+    cpu.fpsr = (sample & 1) ? SEM_FPSR_QC : 0;
     for (auto& reg : cpu.v) {
         for (auto& byte : reg) {
             byte = static_cast<std::uint8_t>(rng());
@@ -82,9 +87,29 @@ BiwaCpu RandomCpu(std::mt19937_64& rng, std::uint64_t base, std::uint64_t entry)
     return cpu;
 }
 
+void EdgeInputs(BiwaCpu& cpu, std::uint32_t word, unsigned sample) {
+    const unsigned n = (word >> 5) & 31;
+    const unsigned m = (word >> 16) & 31;
+    // Active subnormals, signed-zero ties, and minimum-normal narrowing. Inactive lanes include NaNs.
+    const std::array single_a{0x00000100u, 0x80000000u, 0x7f800001u, 0u};
+    const std::array single_b{0x7e967699u, 0x00000000u, 0x7fc00400u, 0u};
+    const std::array double_a{UINT64_C(0x380fffffffffffff), UINT64_C(0x8000000000000000)};
+    const std::array double_b{UINT64_C(0x0000000000000001), UINT64_C(0x7ff0000000000001)};
+    const bool dbl = (word & (1u << 22)) != 0;
+    const bool reverse = (sample & 1) != 0;
+    const auto* a = dbl ? static_cast<const void*>((reverse ? double_b : double_a).data())
+                        : static_cast<const void*>((reverse ? single_b : single_a).data());
+    const auto* b = dbl ? static_cast<const void*>((reverse ? double_a : double_b).data())
+                        : static_cast<const void*>((reverse ? single_a : single_b).data());
+    std::memcpy(cpu.v[n], a, 16);
+    if (n != m) {
+        std::memcpy(cpu.v[m], b, 16);
+    }
+}
+
 bool SameCpu(const BiwaCpu& a, const BiwaCpu& b) {
     return a.pc == b.pc && a.sp == b.sp && a.nzcv == b.nzcv && std::ranges::equal(a.x, b.x) &&
-           std::memcmp(a.v, b.v, sizeof(a.v)) == 0;
+           a.fpcr == b.fpcr && (a.fpsr & ~0x9Fu) == (b.fpsr & ~0x9Fu) && std::memcmp(a.v, b.v, sizeof(a.v)) == 0;
 }
 
 bool Compare(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_t word) {
@@ -102,9 +127,13 @@ bool Compare(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_
 
     auto reference = before;
     using biwa::a64::StepResult;
-    if (biwa::a64::Step(reference, word) != StepResult::kOk ||
-        biwa::a64::Step(reference, kReturn) != StepResult::kOk ||
-        !SameCpu(compiled, reference) || arena.bytes != output) {
+    const auto host_fp = biwa_fp_save();
+    sem_fp_enter(&reference);
+    const bool ran = biwa::a64::Step(reference, word) == StepResult::kOk &&
+                     biwa::a64::Step(reference, kReturn) == StepResult::kOk;
+    sem_fp_fold(&reference);
+    biwa_fp_restore(&host_fp);
+    if (!ran || !SameCpu(compiled, reference) || arena.bytes != output) {
         return false;
     }
     if (memory) {
@@ -141,6 +170,47 @@ bool Faults(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_t
            SameCpu(checked, before) && arena.bytes == initial;
 }
 
+bool CheckFpModeWrites(Arena& arena, BiwaNsoProgram& program, const biwa::nx::Nso& nso, std::mt19937_64& rng) {
+    program.entry = program.text_size - kFpModeProbeSize;
+    for (unsigned flush = 0; flush < 2; ++flush) {
+        auto before = RandomCpu(rng, arena.Base(), program.entry, (1 - flush) * 4);
+        before.x[10] = flush ? SEM_FPCR_FZ : 0;
+        before.x[11] = SEM_FPSR_QC;
+        sem_write_v(&before, 1, sem_vector_halves(0x4180000041000000, 0));  // 8, 16, 0, 0
+        sem_write_v(&before, 2, sem_vector_halves(0x4000000040000000, 0));  // 2, 2, 0, 0
+        sem_write_v(&before, 4, sem_vector_halves(0x8000010000000100, 0));  // Positive and negative subnormal.
+        sem_write_v(&before, 5, sem_vector_halves(0x7e9676997e967699, 0));
+        sem_write_v(&before, 7, sem_vector_halves(0x380fffffffffffff, 0));  // Just below single min normal.
+        auto compiled = before;
+        auto context = arena.Context();
+        const auto result = biwa_nso_execute(&program, &compiled, &context, before.x[27], 2);
+        if (result != BIWA_NSO_OK || compiled.x[12] != SEM_FPSR_QC) {
+            std::cerr << std::format("FP mode probe FZ={} result={} PC={:#x}, FDIV FPSR={:#x}\n", flush,
+                                     static_cast<int>(result), compiled.pc, compiled.x[12]);
+            return false;
+        }
+        auto reference = before;
+        const auto host_fp = biwa_fp_save();
+        sem_fp_enter(&reference);
+        bool ran = true;
+        for (auto pc = program.entry; pc < program.text_size && ran; pc += 4) {
+            std::uint32_t word;
+            std::memcpy(&word, nso.image.data() + pc, sizeof(word));
+            ran = biwa::a64::Step(reference, word) == biwa::a64::StepResult::kOk;
+        }
+        sem_fp_fold(&reference);
+        biwa_fp_restore(&host_fp);
+        if (!ran || !SameCpu(compiled, reference) || compiled.fpsr != reference.fpsr) {
+            std::cerr << std::format("FP mode probe FZ={} FMUL FPSR={:#x}/{:#x}, FCVT FPSR={:#x}/{:#x}, "
+                                     "FCVT result={:#x}/{:#x}\n", flush, compiled.x[13], reference.x[13],
+                                     compiled.x[14], reference.x[14], sem_v_get(&compiled, 6, 4),
+                                     sem_v_get(&reference, 6, 4));
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -158,7 +228,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto program = biwa_nso_program;
-    const auto end = program.text_size;
+    const auto end = program.text_size - kFpModeProbeSize;
     const auto fault_begin = end - 8 * kFaultOffsets.size();
     std::mt19937_64 rng(0xb17a);
     Arena arena;
@@ -169,8 +239,11 @@ int main(int argc, char** argv) {
         program.entry = pc;
         std::uint32_t word;
         std::memcpy(&word, nso->image.data() + pc, sizeof(word));
-        for (unsigned sample = 0; sample < 4; ++sample) {
-            const auto cpu = RandomCpu(rng, arena.Base(), pc);
+        for (unsigned sample = 0; sample < 8; ++sample) {
+            auto cpu = RandomCpu(rng, arena.Base(), pc, sample);
+            if ((sample & 2) != 0) {
+                EdgeInputs(cpu, word, sample);
+            }
             const bool pass = pc < fault_begin ? Compare(arena, program, cpu, word)
                                               : Faults(arena, program, cpu, word, kFaultOffsets[(pc - fault_begin) / 8]);
             if (!pass) {
@@ -178,6 +251,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+    }
+    if (!CheckFpModeWrites(arena, program, *nso, rng)) {
+        std::cerr << "In-block FP mode, FPSR, or active-lane handling differs from the interpreter\n";
+        return 1;
     }
     return 0;
 }

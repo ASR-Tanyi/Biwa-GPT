@@ -2,7 +2,7 @@
 
 #include "biwa/runtime/module.h"
 
-#include "biwa/a64/a64_sem.h"
+#include "biwa/a64/fp.h"
 
 static const BiwaNsoBlock* find_block(const BiwaNsoProgram* program, uint64_t offset) {
     size_t first = 0;
@@ -63,12 +63,53 @@ static const BiwaNsoLoadedModule* find_module(const BiwaNsoLoadedModule* modules
     return NULL;
 }
 
+typedef struct HostCall {
+    BiwaCpu* cpu;
+    struct BiwaThread* thread;
+} HostCall;
+
+static HostCall pause_guest_fp(BiwaCpu* cpu) {
+    struct BiwaThread* const thread = cpu->thread;
+    if (!thread || !thread->host_fp || thread->in_host_callback) {
+        return (HostCall){0};
+    }
+    sem_fp_fold(cpu);
+    biwa_fp_restore(thread->host_fp);
+    thread->in_host_callback = true;
+    return (HostCall){cpu, thread};
+}
+
+static void resume_guest_fp(HostCall* call) {
+    if (call->thread) {
+        call->thread->in_host_callback = false;
+        biwa_fp_enter(call->cpu);
+    }
+}
+
+void biwa_nso_call_hook(BiwaCpu* cpu, BiwaNsoHook callback) {
+    HostCall call __attribute__((cleanup(resume_guest_fp))) = pause_guest_fp(cpu);
+    callback(cpu);
+}
+
+BiwaNsoResult biwa_nso_call_callback(BiwaCpu* cpu, BiwaNsoContext* context, BiwaGuestThunk callback) {
+    HostCall call __attribute__((cleanup(resume_guest_fp))) = pause_guest_fp(cpu);
+    return callback(cpu, context);
+}
+
+BiwaNsoResult biwa_nso_fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
+    if (!context->fallback) {
+        return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
+    }
+    HostCall call __attribute__((cleanup(resume_guest_fp))) = pause_guest_fp(cpu);
+    return context->fallback(cpu, context, new_entry);
+}
+
 static BiwaNsoResult run_thunk(BiwaCpu* cpu, BiwaNsoContext* context) {
     const BiwaGuestThunk thunk = context->thunks[(cpu->pc - context->thunk_base) / 4];
     if (!thunk) {
         return BIWA_NSO_MISSING_BLOCK;
     }
-    const BiwaNsoResult result = thunk(cpu, context);
+    const BiwaNsoResult result = biwa_nso_call_callback(cpu, context, thunk);
     if (result == BIWA_NSO_OK) {
         cpu->pc = cpu->x[30];
     }
@@ -114,19 +155,27 @@ typedef struct RunBinding {
     struct BiwaThread* previous;
     BiwaNsoContext* context;
     uint64_t* previous_budget;
+    BiwaFpEnvironment host_fp;
 } RunBinding;
 
 static void restore_binding(RunBinding* binding) {
+    sem_fp_fold(binding->cpu);
+    biwa_fp_restore(&binding->host_fp);
     binding->cpu->thread = binding->previous;
     binding->context->block_budget = binding->previous_budget;
 }
 
 static BiwaNsoResult run_slice(const BiwaNsoLoadedModule* modules, size_t count, BiwaCpu* cpu,
                                BiwaNsoContext* context, uint64_t return_pc, uint64_t* remaining) {
-    struct BiwaThread thread = {.context = context, .modules = modules, .module_count = count, .return_pc = return_pc};
-    RunBinding binding __attribute__((cleanup(restore_binding))) = {cpu, cpu->thread, context, context->block_budget};
+    RunBinding binding __attribute__((cleanup(restore_binding))) = {
+        cpu, cpu->thread, context, context->block_budget, biwa_fp_save()
+    };
+    struct BiwaThread thread = {
+        .context = context, .modules = modules, .module_count = count, .return_pc = return_pc, .host_fp = &binding.host_fp
+    };
     cpu->thread = &thread;
     context->block_budget = remaining;
+    biwa_fp_enter(cpu);
     const BiwaNsoLoadedModule* active = NULL;
     bool interpreted = false;
     uint64_t fallthrough = 0;
@@ -160,7 +209,7 @@ static BiwaNsoResult run_slice(const BiwaNsoLoadedModule* modules, size_t count,
             result = block->native ? block->native(cpu, return_pc) : block->run(cpu, context);
         } else if (context->fallback) {
             const uint64_t pc = cpu->pc;
-            result = context->fallback(cpu, context, !interpreted || pc != fallthrough);
+            result = biwa_nso_fallback(cpu, context, !interpreted || pc != fallthrough);
             fallthrough = pc + 4;
             interpreted = true;
         } else {
@@ -247,8 +296,10 @@ BiwaNsoResult biwa_nso_execute_startup(const BiwaNsoLoadedModule* modules, size_
             if (result != BIWA_NSO_OK) {
                 return result;
             }
-            // The guest can initialize its thread register before main starts.
+            // Thread-local and FP state survive initializer returns.
             entry_state.tpidr_el0 = cpu->tpidr_el0;
+            entry_state.fpcr = cpu->fpcr;
+            entry_state.fpsr = cpu->fpsr;
             ++startup->completed;
         }
         *cpu = entry_state;
@@ -283,6 +334,7 @@ BiwaNsoResult biwa_nso_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t numbe
     if (!context->supervisor_call) {
         return BIWA_NSO_SUPERVISOR_CALL;
     }
+    HostCall call __attribute__((cleanup(resume_guest_fp))) = pause_guest_fp(cpu);
     const BiwaNsoResult result = context->supervisor_call(cpu, context, number);
     if (result == BIWA_NSO_OK || result == BIWA_NSO_YIELD) {
         context->svc = 0;
@@ -294,6 +346,7 @@ bool biwa_nso_read_counter(BiwaCpu* cpu, const BiwaNsoContext* context, unsigned
     if (!context->read_counter || reg > 31) {
         return false;
     }
+    HostCall call __attribute__((cleanup(resume_guest_fp))) = pause_guest_fp(cpu);
     sem_set_x(cpu, reg, context->read_counter(context->state));
     return true;
 }

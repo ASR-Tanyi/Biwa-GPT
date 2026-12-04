@@ -31,6 +31,10 @@ target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_peer
 add_executable(biwa_boot_ipc_test boot_ipc.cpp)
 target_link_libraries(biwa_boot_ipc_test PRIVATE biwa_boot_fixture biwa_boot)
 
+add_executable(biwa_fastmem_test fastmem.cpp)
+target_compile_options(biwa_fastmem_test PRIVATE -O2)
+target_link_libraries(biwa_fastmem_test PRIVATE biwa_boot biwa_a64)
+
 add_executable(biwa_guest_thunks_test guest_thunks.c)
 target_link_libraries(biwa_guest_thunks_test PRIVATE biwa_runtime)
 
@@ -75,6 +79,7 @@ add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
 add_test(NAME boot_runtime COMMAND biwa_boot_runtime_test "${biwa_boot_fixture}" "${biwa_peer_fixture}"
     "${CMAKE_CURRENT_BINARY_DIR}/boot-invalid-fallback.nso")
 add_test(NAME boot_ipc COMMAND biwa_boot_ipc_test "${biwa_boot_fixture}" "${CMAKE_CURRENT_BINARY_DIR}/romfs-stream.bin")
+add_test(NAME fastmem COMMAND biwa_fastmem_test)
 add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
     "-DBOOT=$<TARGET_FILE:biwa-demo-boot>"
     "-DCOVERED_BOOT=$<TARGET_FILE:biwa-demo-boot-covered>"

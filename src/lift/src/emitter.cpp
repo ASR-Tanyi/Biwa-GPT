@@ -211,10 +211,10 @@ std::optional<std::string> EmitTransfer(Op op, std::uint32_t word, std::uint64_t
 
 std::string EmitCallback(const PortBinding& binding, std::uint64_t offset) {
     if (!binding.with_context) {
-        return std::format("{}{}(c);\n", kIndent, binding.callback);
+        return std::format("{}biwa_nso_call_hook(c, {});\n", kIndent, binding.callback);
     }
     return std::format(
-        "{}const BiwaNsoResult callback_{:x} = {}(c, ctx);\n"
+        "{}const BiwaNsoResult callback_{:x} = biwa_nso_call_callback(c, ctx, {});\n"
         "{}if (callback_{:x} != BIWA_NSO_OK) return callback_{:x};\n",
         kIndent, offset, binding.callback, kIndent, offset, offset);
 }
@@ -267,7 +267,7 @@ std::string EmitBlock(std::uint64_t start, const Plan& plan, const PortRevision&
                 if (code.error() == IntegerEmitError::kUnsupported && port.fallback_on_unsupported) {
                     return source + std::format(
                         "{}c->pc = {};\n"
-                        "{}const BiwaNsoResult result = ctx->fallback ? ctx->fallback(c, ctx, true) : BIWA_NSO_UNSUPPORTED_INSTRUCTION;\n"
+                        "{}const BiwaNsoResult result = biwa_nso_fallback(c, ctx, true);\n"
                         "{}if (result != BIWA_NSO_OK) return result;\n",
                         kIndent, GuestPc(pc), kIndent, kIndent) + TailJump() + "}\n";
                 }
@@ -328,7 +328,7 @@ std::string Emit(const Module& module, const Analysis& analysis, const PortRevis
         chunks[plan.Chunk(offset)][owner].push_back(offset);
     }
     const auto preamble = std::string(kGeneratedCHeader) +
-        "#include \"biwa/a64/a64_sem.h\"\n"
+        "#include \"biwa/a64/fp_fast.h\"\n"
         "#include \"biwa/runtime/mem_access.h\"\n\n";
     std::string source = preamble;
     for (const auto& [chunk, functions] : chunks) {

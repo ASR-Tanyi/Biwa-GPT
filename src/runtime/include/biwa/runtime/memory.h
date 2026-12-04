@@ -5,11 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "biwa/core/error.h"
+#include "biwa/runtime/module.h"
 
 namespace biwa::runtime {
 
@@ -53,6 +55,9 @@ class GuestMemory {
     GuestMemory() = default;
     explicit GuestMemory(std::uint64_t address_limit) : address_limit_(address_limit) {}
 
+    Status ReserveFastmem();
+    [[nodiscard]] BiwaFastmem* Fastmem() { return window_ ? &fastmem_ : nullptr; }
+    [[nodiscard]] bool CacheFastmem(std::uint64_t address, std::size_t size, bool writable);
     Status Map(std::uint64_t address, std::uint64_t size, GuestAccess access, std::span<const std::byte> initial = {},
                GuestMemoryType type = GuestMemoryType::kNormal);
     [[nodiscard]] bool Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryType type);
@@ -66,7 +71,7 @@ class GuestMemory {
     [[nodiscard]] bool Write(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out);
     [[nodiscard]] bool WriteExclusive(std::uint64_t address, std::span<const std::byte> data, bool& stored);
-    void ClearExclusive() { reservation_.reset(); }
+    void ClearExclusive() { fastmem_.reservation.end = 0; }
     [[nodiscard]] bool CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const;
     [[nodiscard]] bool Fetch(std::uint64_t pc, std::uint32_t& word) const;
 
@@ -77,16 +82,20 @@ class GuestMemory {
         GuestMemoryType type;
         std::vector<std::byte> bytes;
         std::uint32_t attributes = 0;
+        bool backed = true;
     };
     using Regions = std::map<std::uint64_t, Region>;
     [[nodiscard]] Regions::const_iterator Find(std::uint64_t address, std::size_t size, GuestAccess access) const;
     [[nodiscard]] bool ContainsRange(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool OverlapsMappings(std::uint64_t begin, std::uint64_t end) const;
-    void InvalidateReservation(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] const std::byte* Backing(Regions::const_iterator region) const;
+    [[nodiscard]] bool Commit(std::uint64_t begin, std::uint64_t end);
+    void DiscardPages(std::uint64_t begin, std::uint64_t end);
+    void ClearFastmemCache();
 
-    struct Reservation {
-        std::uint64_t address;
-        std::size_t size;
+    struct WindowDeleter {
+        std::uint64_t size = 0;
+        void operator()(std::uint8_t* base) const;
     };
 
     struct Heap {
@@ -95,9 +104,10 @@ class GuestMemory {
     };
 
     Regions regions_;
-    std::optional<Reservation> reservation_;
     std::optional<Heap> heap_;
     std::uint64_t address_limit_ = 0;  // Exclusive upper bound. Zero represents the full 64-bit range.
+    std::unique_ptr<std::uint8_t[], WindowDeleter> window_{nullptr, {}};
+    BiwaFastmem fastmem_{};
 };
 
 }  // namespace biwa::runtime

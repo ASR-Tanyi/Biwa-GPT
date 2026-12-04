@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -261,6 +262,13 @@ bool TestBoot(const std::filesystem::path& path) {
         normal->initializers_scheduled != 1 || normal->initializers_completed != 1 ||
         normal->coverage != std::vector<std::uint64_t>{0xa0}) {
         std::cerr << "The relocated fixture should preserve pair writeback, signed loads, shifts, coverage, and the SVC\n";
+        return false;
+    }
+    const auto fastmem = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .fastmem = true});
+    if (!fastmem || fastmem->result != normal->result || fastmem->svc != normal->svc ||
+        fastmem->cpu.pc != normal->cpu.pc || fastmem->cpu.sp != normal->cpu.sp ||
+        !std::ranges::equal(fastmem->cpu.x, normal->cpu.x) || fastmem->coverage != normal->coverage) {
+        std::cerr << "The relocated fixture must produce the same state with the full guest Fastmem window\n";
         return false;
     }
     auto fallback_program = biwa_nso_program;

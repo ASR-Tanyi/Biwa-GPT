@@ -119,22 +119,74 @@ def memory_words(rng):
     yield 0xD53B00E7            # MRS X7, DCZID_EL0
 
 
+def fp_words(rng):
+    # FADD, FSUB, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, then register compares.
+    scalar = (0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800,
+              0x1E204800, 0x1E205800, 0x1E206800, 0x1E207800,
+              0x5E20E400, 0x7E20E400, 0x7EA0E400)
+    packed = (0x0E20D400, 0x0EA0D400, 0x2E20DC00, 0x2E20FC00,
+              0x0E20F400, 0x0EA0F400, 0x0E20C400, 0x0EA0C400,
+              0x0E20E400, 0x2E20E400, 0x2EA0E400)
+    for forms, arrangements in ((scalar, ((0, 0), (0, 1))), (packed, ((0, 0), (1, 0), (1, 1)))):
+        for form in forms:
+            for q, dbl in arrangements:
+                for sample in range(5):
+                    d, n = code_registers(rng, sample)
+                    m = d if sample == 2 else n if sample == 3 else rng.randrange(32)
+                    yield form | (q << 30) | (dbl << 22) | (m << 16) | (n << 5) | d
+
+    zero_comparisons = (0x0EA0D800, 0x2EA0C800, 0x0EA0C800, 0x2EA0D800, 0x0EA0E800)
+    for form in zero_comparisons:
+        for arrangement in (0, 0x40000000, 0x40400000, 0x50000000, 0x50400000):
+            d, n = code_registers(rng, rng.randrange(6))
+            yield form | arrangement | (n << 5) | d
+    for dbl in range(2):
+        for signal in range(2):
+            for zero in range(2):
+                m = 0 if zero else rng.randrange(32)
+                yield 0x1E202000 | (dbl << 22) | (m << 16) | (rng.randrange(32) << 5) | (signal << 4) | (zero << 3)
+    for source, dest in ((0, 1), (1, 0), (0, 3), (3, 0), (1, 3), (3, 1)):
+        for sample in range(4):
+            d, n = code_registers(rng, sample)
+            yield 0x1E224000 | (source << 22) | (dest << 15) | (n << 5) | d
+    for q in range(2):
+        for dbl in range(2):
+            for sample in range(4):
+                d, n = code_registers(rng, sample)
+                yield 0x0E216800 | (q << 30) | (dbl << 22) | (n << 5) | d
+    yield from (0xD53B4402, 0xD53B4422, 0xD51B4402, 0xD51B4422)  # MRS/MSR FPCR and FPSR.
+
+
 def main(nso_path, profile_path):
     rng = random.Random(0xB17A)
-    words = list(vector_words(rng)) + list(memory_words(rng))
-    # In order, a faulting load with pre-index, both pair directions with post-index, and ZVA.
+    words = list(vector_words(rng)) + list(memory_words(rng)) + list(fp_words(rng))
+    # Faulting pre-index load, both post-index pairs, ZVA, and a load with a discarded result.
     words += [
         0x3CC10FFF,  # LDR Q31, [SP, #16]!
         pair(1, 4, 1, 30, 31, 31, 2),
         pair(0, 4, 1, 1, 2, 31, 2),
         0xD50B7420,
+        0xF9400C1F,  # LDR XZR, [X0, #24]
     ]
     entries = [0x40 + 8 * i for i in range(len(words))]
     instructions = {0: RETURN}
     for entry, word in zip(entries, words):
         instructions[entry] = word
         instructions[entry + 4] = RETURN
-    text_size = entries[-1] + 8
+    entries.append(entries[-1] + 8)
+    mode_probe = (
+        0xD51B440A,  # MSR FPCR, X10
+        0xD51B442B,  # MSR FPSR, X11
+        0x2E22FC20,  # FDIV V0.2S, V1.2S, V2.2S
+        0xD53B442C,  # MRS X12, FPSR
+        0x2E25DC83,  # FMUL V3.2S, V4.2S, V5.2S
+        0xD53B442D,  # MRS X13, FPSR
+        0x1E6240E6,  # FCVT S6, D7
+        0xD53B442E,  # MRS X14, FPSR
+        RETURN,
+    )
+    instructions.update({entries[-1] + 4 * i: word for i, word in enumerate(mode_probe)})
+    text_size = entries[-1] + 4 * len(mode_probe)
     image = build_nso(instructions, text_size=text_size, data_base=(text_size + 0xFFF) & ~0xFFF)
     Path(nso_path).write_bytes(image)
     profile = {

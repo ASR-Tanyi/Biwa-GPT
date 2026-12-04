@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "biwa/a64/fp.h"
 #include "biwa/runtime/module.h"
 
 static const uint64_t kReturn = UINT64_C(0x10000);
@@ -39,6 +40,72 @@ static BiwaNsoResult supervisor_call(BiwaCpu* cpu, BiwaNsoContext* context, uint
     }
     cpu->x[1] = 42;
     return BIWA_NSO_OK;
+}
+
+static const unsigned kCallerMxcsr = SEM_MXCSR_MASKS | 0x2000u | 0x20u;
+static const unsigned kGuestFlush = SEM_MXCSR_MASKS | 0x8040u;
+
+static BiwaNsoResult fp_nested_entry(BiwaCpu* cpu, BiwaNsoContext* context) {
+    return _mm_getcsr() == kGuestFlush ? finish(cpu, context) : BIWA_NSO_HOST_CALLBACK_FAILED;
+}
+
+static BiwaNsoResult fp_thunk(BiwaCpu* cpu, BiwaNsoContext* context) {
+    (void)context;
+    if (_mm_getcsr() != kCallerMxcsr || cpu->fpsr != (SEM_FPSR_QC | SEM_FPSR_DZC)) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    static const BiwaNsoBlock block = {.run = fp_nested_entry};
+    static const BiwaNsoProgram program = {.text_size = 4, .blocks = &block, .block_count = 1};
+    BiwaCpu nested = {.fpcr = SEM_FPCR_FZ};
+    BiwaNsoContext inner = {.base = 0x6000};
+    _mm_setcsr(SEM_MXCSR_MASKS | 0x08u);
+    if (biwa_nso_execute(&program, &nested, &inner, kReturn, 1) != BIWA_NSO_OK ||
+        _mm_getcsr() != (SEM_MXCSR_MASKS | 0x08u) || nested.fpsr != 0) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    cpu->fpcr = SEM_FPCR_FZ;
+    return BIWA_NSO_OK;
+}
+
+static BiwaNsoResult fp_svc(BiwaCpu* cpu, BiwaNsoContext* context, uint16_t number) {
+    (void)context;
+    if (number != 0x24 || _mm_getcsr() != kCallerMxcsr || cpu->fpsr != (SEM_FPSR_QC | SEM_FPSR_DZC)) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    cpu->fpcr = 0;
+    _mm_setcsr(SEM_MXCSR_MASKS | 0x01u);
+    return BIWA_NSO_OK;
+}
+
+static BiwaNsoResult fp_start(BiwaCpu* cpu, BiwaNsoContext* context) {
+    if (_mm_getcsr() != kGuestFlush) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    _mm_setcsr(kGuestFlush | 0x04u);
+    if (biwa_nso_svc(cpu, context, 0x24) != BIWA_NSO_OK || _mm_getcsr() != SEM_MXCSR_MASKS) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    return call_target(cpu, context);
+}
+
+static BiwaNsoResult fp_finish(BiwaCpu* cpu, BiwaNsoContext* context) {
+    return _mm_getcsr() == kGuestFlush ? finish(cpu, context) : BIWA_NSO_HOST_CALLBACK_FAILED;
+}
+
+static bool check_mxcsr(void) {
+    static const BiwaNsoBlock blocks[] = {{0, fp_start}, {4, fp_finish}};
+    static const BiwaNsoProgram program = {.text_size = 8, .blocks = blocks, .block_count = 2};
+    const BiwaGuestThunk slots[] = {fp_thunk};
+    BiwaNsoContext context = {
+        .base = 0x4000, .thunk_base = kSlots, .thunks = slots, .thunk_count = 1, .supervisor_call = fp_svc,
+    };
+    BiwaCpu cpu = {.x = {kSlots}, .fpcr = SEM_FPCR_FZ, .fpsr = SEM_FPSR_QC};
+    const BiwaFpEnvironment host = biwa_fp_save();
+    _mm_setcsr(kCallerMxcsr);
+    const bool ok = biwa_nso_execute(&program, &cpu, &context, kReturn, 3) == BIWA_NSO_OK &&
+                    _mm_getcsr() == kCallerMxcsr && cpu.fpsr == (SEM_FPSR_QC | SEM_FPSR_DZC);
+    biwa_fp_restore(&host);
+    return ok;
 }
 
 int main(void) {
@@ -86,6 +153,10 @@ int main(void) {
         biwa_nso_svc(&svc_cpu, &svc_context, 0x1234) != BIWA_NSO_SUPERVISOR_CALL ||
         svc_context.svc != 0x1234 || svc_cpu.pc != 0x4008) {
         fputs("Handled and unhandled SVCs should report the expected resume PC and SVC state\n", stderr);
+        return 1;
+    }
+    if (!check_mxcsr()) {
+        fputs("SVCs, thunks and nested guest entry must isolate FP state\n", stderr);
         return 1;
     }
     return 0;

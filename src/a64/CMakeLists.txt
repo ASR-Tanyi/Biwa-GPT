@@ -40,7 +40,7 @@ target_include_directories(biwa_a64_headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
-add_library(biwa_a64 STATIC src/decoder.cpp src/interpreter.cpp)
+add_library(biwa_a64 STATIC src/decoder.cpp src/interpreter.cpp src/fp_slow.c)
 target_link_libraries(biwa_a64 PUBLIC biwa_a64_headers)
 # The lifted and interpreted FP helpers do not use errno.
 target_compile_options(biwa_a64 PRIVATE -fno-math-errno)

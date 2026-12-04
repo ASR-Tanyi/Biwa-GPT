@@ -29,7 +29,7 @@ constexpr auto kDefaultMode = FrameMode::kOffscreen;
 // The NSO group starts between the default heap and the stack, TLS and thunk mappings.
 constexpr std::uint64_t kImageBase = UINT64_C(0x5000000000);
 
-int Launch(const std::filesystem::path& data, FrameMode mode) {
+int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
     const auto workspace = ReadWorkspace(data);
     if (!workspace) {
         std::cerr << workspace.error() << '\n';
@@ -43,6 +43,7 @@ int Launch(const std::filesystem::path& data, FrameMode mode) {
     options.contiguous_modules = true;
     options.identity.thread_handle = runtime::kMainThreadHandle;
     ConfigurePortBoot(options);
+    options.fastmem = fastmem || options.fastmem;
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
     options.debug_output = &std::cerr;
@@ -104,9 +105,18 @@ int Launch(const std::filesystem::path& data, FrameMode mode) {
 }  // namespace biwa::game
 
 int main(int argc, char** argv) {
-    if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--offscreen")) {
-        std::cerr << "Usage: " << argv[0] << " [--offscreen]\n";
-        return 2;
+    bool offscreen = false;
+    bool fastmem = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option = argv[i];
+        if (option == "--offscreen" && !offscreen) {
+            offscreen = true;
+        } else if (option == "--fastmem" && !fastmem) {
+            fastmem = true;
+        } else {
+            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem]\n";
+            return 2;
+        }
     }
     try {
         const auto exe = biwa::ExecutablePath();
@@ -115,7 +125,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         return biwa::game::Launch(exe->parent_path() / "data",
-                                  argc == 2 ? biwa::graphics::FrameMode::kOffscreen : biwa::game::kDefaultMode);
+                                  offscreen ? biwa::graphics::FrameMode::kOffscreen : biwa::game::kDefaultMode,
+                                  fastmem);
     } catch (const std::exception& error) {
         std::cerr << "Biwa: " << error.what() << '\n';
         return 1;

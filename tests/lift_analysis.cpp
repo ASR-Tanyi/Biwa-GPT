@@ -140,7 +140,7 @@ bool CheckUnsupportedFallback() {
     const auto source = EmitModule(module, analysis, port);
     const auto write = source.find("c->x[0] =");
     const auto pc = source.find("c->pc = ctx->base + UINT64_C(0x4)");
-    const auto fallback = source.find("ctx->fallback(c, ctx, true)");
+    const auto fallback = source.find("biwa_nso_fallback(c, ctx, true)");
     return write < pc && pc < fallback && fallback != std::string::npos;
 }
 

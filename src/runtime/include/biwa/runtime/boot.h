@@ -63,6 +63,7 @@ struct BootOptions {
     std::string_view settings_language_code = "en-US";
     std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.
     std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
+    bool fastmem = false;  // Reserve the guest window before loading any images.
 };
 
 struct BootReport {

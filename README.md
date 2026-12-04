@@ -35,6 +35,8 @@ Build the packaged workspace and launch the resulting Windows executable.
 
 On Linux, use `./biwa` and `./play/frame/frame --offscreen`. Run the same build command again after editing the port or updating the SDK. The prepared files in `play/frame/data` travel with the executable. Biwa reuses generated C and native objects in the sibling `play/frame.biwa-build` directory. A successful link replaces the game executable.
 
+Pass `--fastmem` to the built game to use the reserved guest memory window. The flag also works with `--offscreen`. [Memory backend](docs/architecture.md#cpu-loader-and-dispatch)
+
 The prepared workspace supplies a manifest and pinned ExeFS modules. The port supplies the profile and native hooks. [Workspace format](docs/player-workflow.md#prepared-workspaces)
 
 ## Build from an NSP
