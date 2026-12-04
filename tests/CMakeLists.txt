@@ -45,6 +45,28 @@ target_link_libraries(biwa_guest_thunks_test PRIVATE biwa_runtime)
 add_executable(biwa_nvn_calls_test nvn_calls.cpp)
 target_link_libraries(biwa_nvn_calls_test PRIVATE biwa_boot biwa_graphics)
 
+set(maxwell_nso "${CMAKE_CURRENT_BINARY_DIR}/maxwell-main.nso")
+set(maxwell_profile "${CMAKE_CURRENT_BINARY_DIR}/maxwell-port.json")
+set(maxwell_vertex "${CMAKE_CURRENT_BINARY_DIR}/maxwell.vert.sph")
+set(maxwell_fragment "${CMAKE_CURRENT_BINARY_DIR}/maxwell.frag.sph")
+set(maxwell_source "${CMAKE_CURRENT_BINARY_DIR}/maxwell.c")
+add_custom_command(OUTPUT "${maxwell_nso}" "${maxwell_profile}" "${maxwell_vertex}" "${maxwell_fragment}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/make_maxwell_nso.py"
+        "${maxwell_nso}" "${maxwell_profile}" "${maxwell_vertex}" "${maxwell_fragment}"
+    DEPENDS make_maxwell_nso.py "${PROJECT_SOURCE_DIR}/ports/synthetic/nso/make_nso.py"
+    VERBATIM)
+add_custom_command(OUTPUT "${maxwell_source}"
+    COMMAND "${biwa_lifter}" lift-nso "${maxwell_profile}" maxwell-probe "${maxwell_nso}" "${maxwell_source}"
+    DEPENDS "${maxwell_nso}" "${maxwell_profile}" "${biwa_lifter_dependency}"
+    VERBATIM)
+add_executable(biwa_maxwell_frame_test "${maxwell_source}"
+    "${biwa_frame_port_dir}/launch.cpp" "${biwa_frame_port_dir}/port.cpp")
+target_include_directories(biwa_maxwell_frame_test PRIVATE "${PROJECT_SOURCE_DIR}/src/game/include")
+target_link_libraries(biwa_maxwell_frame_test PRIVATE biwa_boot biwa_graphics)
+add_executable(biwa_maxwell_test maxwell.cpp)
+target_link_libraries(biwa_maxwell_test PRIVATE biwa_graphics)
+add_dependencies(biwa_maxwell_test biwa_maxwell_frame_test)
+
 if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     return()
 endif()
@@ -108,6 +130,15 @@ add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
     "-DNSO=${biwa_frame_fixture}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/frame_readback.cmake")
 set_tests_properties(frame_readback PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
+
+add_test(NAME maxwell_translation COMMAND biwa_maxwell_test "${maxwell_vertex}" "${maxwell_fragment}")
+add_test(NAME maxwell_frame COMMAND "${CMAKE_COMMAND}"
+    "-DFRAME=$<TARGET_FILE:biwa_maxwell_frame_test>"
+    "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+    "-DNSO=${maxwell_nso}"
+    "-DEXPECTED=ExitProcess frames=1 center=0,128,191,255 corner=64,128,191,255"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/frame_readback.cmake")
+set_tests_properties(maxwell_frame PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
 
 if(NOT CMAKE_CROSSCOMPILING)
     add_executable(biwa_nsp_fixture nsp_fixture.cpp)

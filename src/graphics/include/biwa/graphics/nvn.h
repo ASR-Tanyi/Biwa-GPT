@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -37,7 +38,9 @@ class NvnFrame {
     };
     static std::span<const Procedure> Procedures();
 
-    enum class Object : std::size_t { kDevice, kQueue, kPool, kTexture, kWindow, kCommandBuffer, kBuffer, kCount };
+    enum class Object : std::size_t {
+        kDevice, kQueue, kPool, kTexture, kWindow, kCommandBuffer, kBuffer, kProgram, kCount
+    };
     struct ObjectLayout {
         std::size_t size;
         std::size_t builder_size;
@@ -48,17 +51,17 @@ class NvnFrame {
     // Each builder uses the same small value record in its opaque guest storage.
     // Storage is an address for a pool, a pool object for a buffer or texture, or a texture for a window.
     struct Builder {
-        std::uint64_t tag = 0;
-        std::uint64_t device = 0;
-        std::uint64_t storage = 0;
-        std::uint64_t byte_count_or_offset = 0;
-        std::uint32_t flags = 0;
-        std::uint32_t width = 0;
-        std::uint32_t height = 0;
-        std::uint32_t target = 0;
-        std::uint32_t format = 0;
-        std::uint32_t reserved = 0;
-        std::uint64_t byte_count = 0;
+        std::uint64_t tag;
+        std::uint64_t device;
+        std::uint64_t storage;
+        std::uint64_t byte_count_or_offset;
+        std::uint32_t flags;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t target;
+        std::uint32_t format;
+        std::uint32_t reserved;
+        std::uint64_t byte_count;
     };
     static_assert(sizeof(Builder) == 64);
 
@@ -70,6 +73,23 @@ class NvnFrame {
         std::uint32_t reserved;
     };
     static_assert(sizeof(WindowBuilder) == sizeof(Builder));
+    static_assert(std::is_trivial_v<Builder> && std::is_trivial_v<WindowBuilder>);
+
+    struct ColorState {
+        std::uint32_t blend_enable;
+    };
+    struct VertexAttribState {
+        std::uint8_t format;
+        std::uint8_t stream;
+        std::uint16_t offset;
+    };
+    struct VertexStreamState {
+        std::uint32_t stride;
+        std::uint32_t divisor;
+    };
+    static_assert(sizeof(ColorState) == 4 && std::is_trivial_v<ColorState>);
+    static_assert(sizeof(VertexAttribState) == 4 && std::is_trivial_v<VertexAttribState>);
+    static_assert(sizeof(VertexStreamState) == 8 && std::is_trivial_v<VertexStreamState>);
 
     struct Clear {
         Rgba8 color{};
@@ -86,7 +106,8 @@ class NvnFrame {
         std::uint64_t texture;
         std::uint64_t buffer;
         std::uint64_t address;
-        std::uint32_t count;
+        std::size_t bytes;
+        FrameDraw draw;
     };
 
     struct UniformUpdate {
@@ -105,13 +126,13 @@ class NvnFrame {
 
     struct FrameContents {
         Rgba8 color{};
-        std::vector<DrawTriangle> triangles;
+        std::vector<std::byte> vertices;
+        std::vector<FrameDraw> draws;
     };
 
     struct Texture {
         FrameContents contents;
         std::uint64_t submission = 0;
-        std::optional<VulkanFrame> offscreen;
     };
 
     struct Window {
@@ -129,12 +150,15 @@ class NvnFrame {
         std::uint64_t vertex_buffer = 0;
         std::uint64_t vertex_address = 0;
         std::uint64_t vertex_size = 0;
+        VertexAttribState attrib{};
+        VertexStreamState stream{};
+        GraphicsShaders shaders{};
     };
 
     struct Resource {
         Object kind;
         Builder builder;
-        std::variant<std::monostate, Texture, Window, CommandBuffer> state;
+        std::variant<std::monostate, Texture, Window, CommandBuffer, GraphicsShaders> state;
     };
 
     using Handler = BiwaNsoResult (NvnFrame::*)(BiwaCpu&, BiwaNsoContext&);
@@ -145,6 +169,11 @@ class NvnFrame {
     template <Object kind, auto... fields> BiwaNsoResult SetBuilderFields(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Initialize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Finalize(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <typename State> BiwaNsoResult StateDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <typename State, unsigned wide_arguments, auto... fields>
+    BiwaNsoResult SetStateFields(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <typename State, State CommandBuffer::*field>
+    BiwaNsoResult BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context);
 
     static std::uint64_t BuilderTag(Object kind);
     static Builder DefaultBuilder(Object kind);
@@ -166,20 +195,22 @@ class NvnFrame {
     BiwaNsoResult Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap);
     BiwaNsoResult GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult MapPool(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult PoolAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PoolSize(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BufferAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureHandle(BiwaCpu& cpu, BiwaNsoContext& context);
-    BiwaNsoResult ColorDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BeginRecording(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult ClearColor(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
-    BiwaNsoResult DrawArrays(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool instanced> BiwaNsoResult DrawArrays(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult UpdateUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult CallCommands(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult EndRecording(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -196,6 +227,7 @@ class NvnFrame {
     std::uint64_t submission_ = 0;
     std::size_t frames_ = 0;
     std::uint64_t last_window_ = 0;
+    std::optional<VulkanFrame> offscreen_;
     std::optional<VulkanFrame> retired_display_;
     std::optional<FramePixels> pixels_;
     std::optional<Error> failure_;

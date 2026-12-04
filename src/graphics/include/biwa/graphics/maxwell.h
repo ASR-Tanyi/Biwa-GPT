@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "biwa/core/error.h"
+
+namespace biwa::graphics {
+
+// These indices are also the Vulkan bindings for the two driver buffers.
+enum class ShaderStage : std::uint32_t { kVertex = 0, kFragment = 1 };
+
+struct MaxwellShader {
+    ShaderStage stage;
+    std::vector<std::uint32_t> spirv;
+    bool reads_base_instance;
+};
+
+inline constexpr std::size_t kMaxwellHeaderSize = 0x50;
+inline constexpr std::uint32_t kDriverBaseInstanceOffset = 0x644;
+
+// Accepts a Maxwell Shader Program Header followed by scheduled instructions.
+// Reports unsupported stages, instructions, and resource accesses at translation time.
+Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image);
+
+}  // namespace biwa::graphics

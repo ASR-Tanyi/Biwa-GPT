@@ -208,7 +208,10 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnMemoryPoolMap", {kPool}) || cpu.x[0] != kPoolStorage ||
         !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, 16}) ||
         !call("nvnBufferInitialize", {buffer, buffer_builder}) || cpu.x[0] != 1 ||
-        !call("nvnDeviceGetTextureHandle", {kDevice, 23, 7}) || cpu.x[0] != (UINT64_C(7) << 20 | 23)) {
+        !call("nvnDeviceGetTextureHandle", {kDevice, 23, 7}) || cpu.x[0] != (UINT64_C(7) << 20 | 23) ||
+        !call("nvnDeviceGetTextureHandle", {kDevice, 0xfffff, 0xfff}) || cpu.x[0] != UINT32_MAX ||
+        call("nvnDeviceGetTextureHandle", {kDevice, 0x100000, 0}) ||
+        call("nvnDeviceGetTextureHandle", {kDevice, 0, 0x1000})) {
         std::cerr << "Resource identity and texture handles must survive a second initialization\n";
         return false;
     }
@@ -265,12 +268,16 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         std::cerr << "Submission must apply owned uniform bytes only after validating all handles\n";
         return false;
     }
-    std::uint8_t mask = 0;
-    if (!call("nvnColorStateSetDefaults", {data}) ||
+    std::uint32_t mask = 0;
+    constexpr std::uint32_t adjacent = 0x12345678;
+    std::uint32_t guard = 0;
+    if (!Write(&memory, data + 4, &adjacent, sizeof(adjacent)) ||
+        !call("nvnColorStateSetDefaults", {data}) ||
         !call("nvnColorStateSetBlendEnable", {data, 2, 1}) ||
         !Read(&memory, data, &mask, sizeof(mask)) || !Write(&memory, data + 8, &mask, sizeof(mask)) ||
         !call("nvnColorStateSetDefaults", {data}) ||
-        !call("nvnColorStateGetBlendEnable", {data + 8, 2}) || cpu.x[0] != 1) {
+        !call("nvnColorStateGetBlendEnable", {data + 8, 2}) || cpu.x[0] != 1 ||
+        !Read(&memory, data + 4, &guard, sizeof(guard)) || guard != adjacent) {
         std::cerr << "Color state should copy entirely in guest memory\n";
         return false;
     }

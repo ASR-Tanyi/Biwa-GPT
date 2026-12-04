@@ -22,12 +22,15 @@ namespace {
 constexpr std::uint32_t kRgbaMask = 0xf;
 constexpr std::uint32_t kTexture2D = 1;
 constexpr std::uint32_t kRgba8Format = 0x25;
+constexpr std::uint32_t kRg32fFormat = 0x16;
 constexpr std::uint32_t kTriangles = 4;
 constexpr std::uint32_t kCpuNoAccess = 0x01;
 constexpr std::uint32_t kGpuNoAccess = 0x08;
 constexpr std::uint32_t kCpuAccessMask = 0x07;
 constexpr std::uint32_t kGpuAccessMask = 0x38;
+constexpr std::uint32_t kShaderCodePool = 0x40;
 constexpr std::uint32_t kTextureIdBits = 20;
+constexpr std::uint32_t kSamplerIdBits = 12;
 constexpr std::uint64_t kPoolPage = 4096;
 
 bool Overlaps(std::uint64_t left, std::uint64_t left_size, std::uint64_t right, std::uint64_t right_size) {
@@ -99,6 +102,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnMemoryPoolBuilderSetFlags", Invoke<&NvnFrame::SetBuilderFields<Object::kPool, &Builder::flags>>},
         {"nvnMemoryPoolInitialize", Invoke<&NvnFrame::Initialize<Object::kPool>>},
         {"nvnMemoryPoolMap", Invoke<&NvnFrame::MapPool>},
+        {"nvnMemoryPoolGetBufferAddress", Invoke<&NvnFrame::PoolAddress>},
         {"nvnMemoryPoolGetSize", Invoke<&NvnFrame::PoolSize>},
         {"nvnMemoryPoolFinalize", Invoke<&NvnFrame::Finalize<Object::kPool>>},
         {"nvnBufferBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kBuffer>>},
@@ -126,20 +130,40 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnWindowFinalize", Invoke<&NvnFrame::Finalize<Object::kWindow>>},
         {"nvnCommandBufferInitialize", Invoke<&NvnFrame::Initialize<Object::kCommandBuffer>>},
         {"nvnCommandBufferFinalize", Invoke<&NvnFrame::Finalize<Object::kCommandBuffer>>},
+        {"nvnProgramInitialize", Invoke<&NvnFrame::Initialize<Object::kProgram>>},
+        {"nvnProgramFinalize", Invoke<&NvnFrame::Finalize<Object::kProgram>>},
+        {"nvnProgramSetShaders", Invoke<&NvnFrame::SetShaders>},
         {"nvnQueueAcquireTexture", Invoke<&NvnFrame::AcquireTexture>},
         {"nvnCommandBufferBeginRecording", Invoke<&NvnFrame::BeginRecording>},
         {"nvnCommandBufferSetRenderTargets", Invoke<&NvnFrame::SetRenderTargets>},
         {"nvnCommandBufferClearColor", Invoke<&NvnFrame::ClearColor>},
         {"nvnCommandBufferBindVertexBuffer", Invoke<&NvnFrame::BindVertexBuffer>},
-        {"nvnCommandBufferDrawArrays", Invoke<&NvnFrame::DrawArrays>},
+        {"nvnCommandBufferBindProgram", Invoke<&NvnFrame::BindProgram>},
+        {"nvnCommandBufferBindVertexAttribState",
+         Invoke<&NvnFrame::BindVertexState<VertexAttribState, &CommandBuffer::attrib>>},
+        {"nvnCommandBufferBindVertexStreamState",
+         Invoke<&NvnFrame::BindVertexState<VertexStreamState, &CommandBuffer::stream>>},
+        {"nvnCommandBufferDrawArrays", Invoke<&NvnFrame::DrawArrays<false>>},
+        {"nvnCommandBufferDrawArraysInstanced", Invoke<&NvnFrame::DrawArrays<true>>},
         {"nvnCommandBufferUpdateUniformBuffer", Invoke<&NvnFrame::UpdateUniformBuffer>},
         {"nvnCommandBufferCallCommands", Invoke<&NvnFrame::CallCommands>},
         {"nvnCommandBufferEndRecording", Invoke<&NvnFrame::EndRecording>},
         {"nvnQueueSubmitCommands", Invoke<&NvnFrame::SubmitCommands>},
         {"nvnQueuePresentTexture", Invoke<&NvnFrame::PresentTexture>},
-        {"nvnColorStateSetDefaults", Invoke<&NvnFrame::ColorDefaults>},
+        {"nvnColorStateSetDefaults", Invoke<&NvnFrame::StateDefaults<ColorState>>},
         {"nvnColorStateSetBlendEnable", Invoke<&NvnFrame::SetBlendEnable>},
         {"nvnColorStateGetBlendEnable", Invoke<&NvnFrame::GetBlendEnable>},
+        {"nvnVertexAttribStateSetDefaults", Invoke<&NvnFrame::StateDefaults<VertexAttribState>>},
+        {"nvnVertexAttribStateSetFormat",
+         Invoke<&NvnFrame::SetStateFields<VertexAttribState, 1u << 2, &VertexAttribState::format,
+                                         &VertexAttribState::offset>>},
+        {"nvnVertexAttribStateSetStreamIndex",
+         Invoke<&NvnFrame::SetStateFields<VertexAttribState, 0, &VertexAttribState::stream>>},
+        {"nvnVertexStreamStateSetDefaults", Invoke<&NvnFrame::StateDefaults<VertexStreamState>>},
+        {"nvnVertexStreamStateSetStride",
+         Invoke<&NvnFrame::SetStateFields<VertexStreamState, 1u << 1, &VertexStreamState::stride>>},
+        {"nvnVertexStreamStateSetDivisor",
+         Invoke<&NvnFrame::SetStateFields<VertexStreamState, 0, &VertexStreamState::divisor>>},
     };
     return entries;
 }
@@ -204,6 +228,7 @@ const NvnFrame::ObjectLayout& NvnFrame::Layout(Object kind) {
         {0x180, 0x40, "window"},
         {0xa0, 0, "command buffer"},
         {0x30, 0x40, "buffer"},
+        {0xc0, 0, "program"},
     };
     static_assert(std::size(layouts) == static_cast<std::size_t>(Object::kCount));
     return layouts[static_cast<std::size_t>(kind)];
@@ -332,8 +357,8 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
         return reject();
     }
 
-    Builder builder;
-    if constexpr (kind == Object::kCommandBuffer) {
+    Builder builder{};
+    if constexpr (kind == Object::kCommandBuffer || kind == Object::kProgram) {
         builder.device = cpu.x[1];
     } else {
         if (Overlaps(address, layout.size, cpu.x[1], layout.builder_size)) {
@@ -357,7 +382,7 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     Resource object{kind, builder, {}};
     if constexpr (kind == Object::kPool) {
         const auto size = builder.byte_count_or_offset;
-        if ((builder.flags & ~(kCpuAccessMask | kGpuAccessMask)) != 0 ||
+        if ((builder.flags & ~(kCpuAccessMask | kGpuAccessMask | kShaderCodePool)) != 0 ||
             !std::has_single_bit(builder.flags & kCpuAccessMask) ||
             !std::has_single_bit(builder.flags & kGpuAccessMask) ||
             builder.storage == 0 || builder.storage % kPoolPage != 0 || size > UINT64_MAX - builder.storage ||
@@ -416,6 +441,9 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     if constexpr (kind == Object::kCommandBuffer) {
         object.state.emplace<CommandBuffer>();
+    }
+    if constexpr (kind == Object::kProgram) {
+        object.state.emplace<GraphicsShaders>();
     }
 
     objects_.emplace(address, std::move(object));
@@ -482,6 +510,19 @@ BiwaNsoResult NvnFrame::Finalize(BiwaCpu& cpu, BiwaNsoContext&) {
             last_window_ = 0;
         }
     }
+    if constexpr (kind == Object::kTexture) {
+        if (offscreen_) {
+            offscreen_->ReleaseTexture(address);
+        }
+        if (retired_display_) {
+            retired_display_->ReleaseTexture(address);
+        }
+        for (auto& [other, resource] : objects_) {
+            if (auto* window = std::get_if<Window>(&resource.state); window && window->swapchain) {
+                window->swapchain->ReleaseTexture(address);
+            }
+        }
+    }
     objects_.erase(address);
     return BIWA_NSO_OK;
 }
@@ -492,6 +533,15 @@ BiwaNsoResult NvnFrame::MapPool(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnMemoryPoolMap", "unknown pool");
     }
     cpu.x[0] = (pool->builder.flags & kCpuNoAccess) ? 0 : pool->builder.storage;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::PoolAddress(BiwaCpu& cpu, BiwaNsoContext&) {
+    const auto* pool = FindObject(Object::kPool, cpu.x[0]);
+    if (!pool) {
+        return Stop("nvnMemoryPoolGetBufferAddress", "unknown pool");
+    }
+    cpu.x[0] = (pool->builder.flags & kGpuNoAccess) ? 0 : pool->builder.storage;
     return BIWA_NSO_OK;
 }
 
@@ -534,15 +584,48 @@ BiwaNsoResult NvnFrame::WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context) {
 BiwaNsoResult NvnFrame::TextureHandle(BiwaCpu& cpu, BiwaNsoContext&) {
     const auto texture = W(cpu, 1);
     const auto sampler = W(cpu, 2);
-    if (!IsObject(Object::kDevice, cpu.x[0]) || texture >= (1u << kTextureIdBits) || sampler > INT32_MAX) {
+    if (!IsObject(Object::kDevice, cpu.x[0]) || texture >= (1u << kTextureIdBits) || sampler >= (1u << kSamplerIdBits)) {
         return Stop("nvnDeviceGetTextureHandle", "invalid device or descriptor index");
     }
     cpu.x[0] = (std::uint64_t{sampler} << kTextureIdBits) | texture;
     return BIWA_NSO_OK;
 }
 
-BiwaNsoResult NvnFrame::ColorDefaults(BiwaCpu& cpu, BiwaNsoContext& context) {
-    return WriteGuest(context, cpu.x[0], std::uint8_t{0}) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+template <typename State>
+BiwaNsoResult NvnFrame::StateDefaults(BiwaCpu& cpu, BiwaNsoContext& context) {
+    return WriteGuest(context, cpu.x[0], State{}) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+}
+
+template <typename State, unsigned wide_arguments, auto... fields>
+BiwaNsoResult NvnFrame::SetStateFields(BiwaCpu& cpu, BiwaNsoContext& context) {
+    State state;
+    if (!ReadGuest(context, cpu.x[0], state)) {
+        return MemoryFault(context, cpu.x[0]);
+    }
+    // The AArch64 caller supplies ptrdiff_t in Xn and enum/int arguments in Wn.
+    const auto argument = [&](unsigned index) { return (wide_arguments & (1u << index)) ? cpu.x[index] : W(cpu, index); };
+    unsigned reg = 1;
+    if (((argument(reg++) > std::numeric_limits<std::remove_reference_t<decltype(state.*fields)>>::max()) || ...)) {
+        return Stop("NVN vertex state", "value exceeds the supported range");
+    }
+    reg = 1;
+    ((state.*fields = static_cast<std::remove_reference_t<decltype(state.*fields)>>(argument(reg++))), ...);
+    return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+}
+
+template <typename State, State NvnFrame::CommandBuffer::*field>
+BiwaNsoResult NvnFrame::BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context) {
+    auto* state = ActiveCommands(cpu.x[0]);
+    const auto count = W(cpu, 1);
+    if (!state || count > 1) {
+        return Stop("NVN vertex state", "expected zero or one entry during recording");
+    }
+    State value{};
+    if (count != 0 && !ReadGuest(context, cpu.x[2], value)) {
+        return MemoryFault(context, cpu.x[2]);
+    }
+    state->*field = value;
+    return BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
@@ -550,13 +633,13 @@ BiwaNsoResult NvnFrame::SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (target >= 8) {
         return Stop("nvnColorStateSetBlendEnable", "invalid render-target index");
     }
-    std::uint8_t mask;
-    if (!ReadGuest(context, cpu.x[0], mask)) {
+    ColorState state;
+    if (!ReadGuest(context, cpu.x[0], state)) {
         return MemoryFault(context, cpu.x[0]);
     }
     const auto bit = 1u << target;
-    mask = static_cast<std::uint8_t>(W(cpu, 2) != 0 ? mask | bit : mask & ~bit);
-    return WriteGuest(context, cpu.x[0], mask) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+    state.blend_enable = W(cpu, 2) != 0 ? state.blend_enable | bit : state.blend_enable & ~bit;
+    return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
 }
 
 BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
@@ -564,11 +647,105 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (target >= 8) {
         return Stop("nvnColorStateGetBlendEnable", "invalid render-target index");
     }
-    std::uint8_t mask;
-    if (!ReadGuest(context, cpu.x[0], mask)) {
+    ColorState state;
+    if (!ReadGuest(context, cpu.x[0], state)) {
         return MemoryFault(context, cpu.x[0]);
     }
-    cpu.x[0] = (mask >> target) & 1u;
+    cpu.x[0] = (state.blend_enable >> target) & 1u;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::SetShaders(BiwaCpu& cpu, BiwaNsoContext& context) {
+    constexpr std::string_view operation = "nvnProgramSetShaders";
+    auto* program = FindObject(Object::kProgram, cpu.x[0]);
+    const auto count = W(cpu, 1);
+    GraphicsShaders translated{};
+    if (!program || count == 0 || count > translated.size()) {
+        return Stop(operation, "expected one or two graphics stages on a live program");
+    }
+    struct ShaderData {
+        std::uint64_t data;
+        std::uint64_t control;
+    };
+    static_assert(sizeof(ShaderData) == 16);
+    std::array<ShaderData, 2> stages{};
+    if (!biwa_checked_read(&context, cpu.x[2], stages.data(), count * sizeof(ShaderData))) {
+        return MemoryFault(context, cpu.x[2]);
+    }
+
+    constexpr std::size_t sph_offset = 0x30;
+    constexpr std::size_t min_code_size = sph_offset + kMaxwellHeaderSize + 16;
+    constexpr std::size_t max_code_size = 1024 * 1024;
+    for (const auto& stage : std::span(stages).first(count)) {
+        std::array<std::uint32_t, 0x708 / 4> control{};
+        if (!ReadGuest(context, stage.control, control)) {
+            return MemoryFault(context, stage.control);
+        }
+        const auto size = control[0x704 / 4];
+        const auto embedded_constants = control[0x700 / 4];
+        const auto code_end = embedded_constants == 0 ? size : embedded_constants;
+        if (control[0] != 0x98761234 || control[1] == 0xc9 || control[0x20 / 4] < sizeof(control) ||
+            stage.data % 8 || size > max_code_size || code_end > size || code_end < min_code_size || code_end % 8) {
+            return Stop(operation, "invalid Switch Maxwell shader code or control span");
+        }
+        const auto pool = std::ranges::find_if(objects_, [&](const auto& item) {
+            const auto& resource = item.second;
+            const auto& builder = resource.builder;
+            return resource.kind == Object::kPool && builder.device == program->builder.device &&
+                   (builder.flags & kShaderCodePool) && !(builder.flags & kGpuNoAccess) &&
+                   stage.data >= builder.storage && stage.data - builder.storage <= builder.byte_count_or_offset &&
+                   size <= builder.byte_count_or_offset - (stage.data - builder.storage);
+        });
+        if (pool == objects_.end()) {
+            return Stop(operation, "shader code lies outside the device's shader pools");
+        }
+        std::vector<std::byte> image(code_end);
+        if (!biwa_checked_read(&context, stage.data, image.data(), image.size())) {
+            return MemoryFault(context, stage.data);
+        }
+        std::uint32_t magic;
+        std::memcpy(&magic, image.data(), sizeof(magic));
+        if (magic != 0x12345678) {
+            return Stop(operation, "expected a Switch graphics shader");
+        }
+        auto shader = TranslateMaxwell(std::span(image).subspan(sph_offset));
+        if (!shader) {
+            failure_ = std::move(shader.error()).WithContext(operation);
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
+        auto& destination = translated[static_cast<std::size_t>(shader->stage)];
+        if (destination) {
+            return Stop(operation, "duplicate graphics shader stage");
+        }
+        destination = std::make_shared<MaxwellShader>(std::move(*shader));
+    }
+    // Publish only after both stage translations succeed. Recorded draws retain their shaders.
+    std::get<GraphicsShaders>(program->state) = std::move(translated);
+    cpu.x[0] = 1;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::BindProgram(BiwaCpu& cpu, BiwaNsoContext&) {
+    auto* state = ActiveCommands(cpu.x[0]);
+    const auto stages = W(cpu, 2);
+    constexpr std::uint32_t supported = 0x3;
+    constexpr std::uint32_t all_graphics = 0x1f;
+    if (!state || ((stages & ~supported) && stages != all_graphics)) {
+        return Stop("nvnCommandBufferBindProgram", "expected a vertex/fragment stage mask during recording");
+    }
+    GraphicsShaders shaders{};
+    if (cpu.x[1] != 0) {
+        const auto* program = FindObject(Object::kProgram, cpu.x[1]);
+        if (!program || program->builder.device != state->recording->device) {
+            return Stop("nvnCommandBufferBindProgram", "unknown program or wrong device");
+        }
+        shaders = std::get<GraphicsShaders>(program->state);
+    }
+    for (std::size_t i = 0; i < shaders.size(); ++i) {
+        if (stages & (1u << i)) {
+            state->shaders[i] = std::move(shaders[i]);
+        }
+    }
     return BIWA_NSO_OK;
 }
 
@@ -702,23 +879,47 @@ BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
+template <bool instanced>
 BiwaNsoResult NvnFrame::DrawArrays(BiwaCpu& cpu, BiwaNsoContext&) {
     auto* state = ActiveCommands(cpu.x[0]);
     const auto first = W(cpu, 2);
     const auto count = W(cpu, 3);
-    if (!state || !state->texture || !state->vertex_buffer || pipeline_ != FramePipeline::kPositionColor ||
-        W(cpu, 1) != kTriangles || first > INT32_MAX || count > INT32_MAX || count % 3 != 0) {
-        return Stop("nvnCommandBufferDrawArrays", "expected a triangle list using the position/color pipeline");
+    const auto base_instance = instanced ? W(cpu, 4) : 0;
+    const auto instance_count = instanced ? W(cpu, 5) : 1;
+    if (!state || !state->texture || !state->vertex_buffer || W(cpu, 1) != kTriangles ||
+        first > INT32_MAX || count > INT32_MAX || count % 3 != 0 ||
+        base_instance > INT32_MAX || instance_count > INT32_MAX) {
+        return Stop("nvnCommandBufferDrawArrays", "expected valid vertex and instance ranges for a triangle list");
     }
-    const auto offset = std::uint64_t{first} * sizeof(DrawVertex);
-    if (offset > state->vertex_size || std::uint64_t{count} * sizeof(DrawVertex) > state->vertex_size - offset) {
+    if (count == 0 || instance_count == 0) {
+        return BIWA_NSO_OK;
+    }
+    FrameDraw draw{.shaders = state->shaders, .vertex_count = count,
+                   .base_instance = base_instance, .instance_count = instance_count};
+    std::uint32_t last_bytes = sizeof(DrawVertex);
+    if (state->shaders[0] || state->shaders[1]) {
+        const auto& attrib = state->attrib;
+        const auto& stream = state->stream;
+        last_bytes = attrib.offset + 2 * sizeof(float);
+        if (!state->shaders[0] || !state->shaders[1] || attrib.format != kRg32fFormat || attrib.stream != 0 ||
+            attrib.offset % 4 || stream.stride % 4 || stream.stride < last_bytes || stream.stride > 2048 ||
+            stream.divisor != 0) {
+            return Stop("nvnCommandBufferDrawArrays", "expected both shader stages and one per-vertex RG32F attribute");
+        }
+        draw.layout = {stream.stride, attrib.offset};
+    } else if (pipeline_ != FramePipeline::kPositionColor) {
+        return Stop("nvnCommandBufferDrawArrays", "no graphics program is bound");
+    }
+    const auto offset = std::uint64_t{first} * draw.layout.stride;
+    const auto size = std::uint64_t{count - 1} * draw.layout.stride + last_bytes;
+    if (offset > state->vertex_size || size > state->vertex_size - offset ||
+        size > std::numeric_limits<std::size_t>::max()) {
         return Stop("nvnCommandBufferDrawArrays", "draw exceeds the bound vertex range");
     }
-    if (count != 0) {
-        state->recording->commands.emplace_back(DrawRange{
-            state->texture, state->vertex_buffer, state->vertex_address + offset, count,
-        });
-    }
+    state->recording->commands.emplace_back(DrawRange{
+        state->texture, state->vertex_buffer, state->vertex_address + offset, static_cast<std::size_t>(size),
+        std::move(draw),
+    });
     return BIWA_NSO_OK;
 }
 
@@ -843,17 +1044,21 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
             } else if (const auto* clear = std::get_if<ClearTarget>(&command)) {
                 auto& image = edit(clear->texture);
                 if (clear->clear.mask == kRgbaMask) {
-                    image.triangles.clear();
-                } else if (clear->clear.mask != 0 && !image.triangles.empty()) {
+                    image.vertices.clear();
+                    image.draws.clear();
+                } else if (clear->clear.mask != 0 && !image.draws.empty()) {
                     return Stop("nvnQueueSubmitCommands", "masked clear after a draw is unsupported");
                 }
                 clear->clear.Apply(image.color);
             } else {
                 const auto& draw = std::get<DrawRange>(command);
-                auto& triangles = edit(draw.texture).triangles;
-                const auto first = triangles.size();
-                triangles.resize(first + draw.count / 3);
-                auto vertices = std::as_writable_bytes(std::span(triangles).subspan(first));
+                auto& image = edit(draw.texture);
+                const auto first = image.vertices.size();
+                if (draw.bytes > image.vertices.max_size() - first) {
+                    return Stop("nvnQueueSubmitCommands", "vertex upload size overflows");
+                }
+                image.vertices.resize(first + draw.bytes);
+                auto vertices = std::span(image.vertices).subspan(first);
                 if (!biwa_checked_read(&context, draw.address, vertices.data(), vertices.size())) {
                     return MemoryFault(context, draw.address);
                 }
@@ -865,6 +1070,9 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     end - begin);
                     }
                 }
+                auto submitted = draw.draw;
+                submitted.vertex_offset = first;
+                image.draws.push_back(std::move(submitted));
             }
         }
     }
@@ -890,14 +1098,16 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
     if (window.acquiring_queue != cpu.x[0] || W(cpu, 2) != window.active_texture) {
         return Stop("nvnQueuePresentTexture", "expected a submitted frame for the acquired texture");
     }
-    auto& texture = objects_.at(window.textures[window.active_texture]);
+    const auto texture_address = window.textures[window.active_texture];
+    auto& texture = objects_.at(texture_address);
     auto& image = std::get<Texture>(texture.state);
     if (image.submission <= window.acquired_at) {
         return Stop("nvnQueuePresentTexture", "the acquired texture has no new submission");
     }
-    auto& target = mode_ == FrameMode::kWindow ? window.swapchain : image.offscreen;
+    auto& target = mode_ == FrameMode::kWindow ? window.swapchain : offscreen_;
+    const FrameExtent extent{texture.builder.width, texture.builder.height};
     if (!target) {
-        auto opened = VulkanFrame::Create(mode_, {texture.builder.width, texture.builder.height}, pipeline_,
+        auto opened = VulkanFrame::Create(mode_, extent, FramePipeline::kProgrammable,
                                           static_cast<std::uint32_t>(window.textures.size()));
         if (!opened) {
             failure_ = std::move(opened).error();
@@ -905,7 +1115,8 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
         }
         target.emplace(std::move(*opened));
     }
-    auto result = target->Render(image.contents.color, image.contents.triangles);
+    auto result = target->RenderTexture(texture_address, extent, image.contents.color,
+                                       image.contents.vertices, image.contents.draws);
     if (!result) {
         failure_ = std::move(result).error();
         return BIWA_NSO_HOST_CALLBACK_FAILED;

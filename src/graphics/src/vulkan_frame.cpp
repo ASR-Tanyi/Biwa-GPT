@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <ranges>
 #include <string_view>
 #include <utility>
@@ -16,6 +17,8 @@ namespace biwa::graphics {
 namespace {
 
 constexpr VkImageSubresourceRange kColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr std::array kShaderStages{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
 
 Status VkCheck(VkResult result, std::string_view operation) {
     if (result != VK_SUCCESS) {
@@ -48,6 +51,11 @@ struct FrameAttachment {
     VkExtent2D extent;
 };
 
+struct ImageAllocation {
+    FrameAttachment attachment{};
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
 struct BufferAllocation {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -60,6 +68,17 @@ struct DeviceChoice {
     std::uint32_t family = 0;
     bool discrete = false;
 };
+
+struct DrawPipeline {
+    VkPipeline handle;
+    VertexLayout layout;
+    bool programmable;
+    std::array<std::weak_ptr<const MaxwellShader>, 2> shaders;
+};
+
+bool ReadsDriverConstants(const FrameDraw& draw) {
+    return std::ranges::any_of(draw.shaders, [](const auto& shader) { return shader && shader->reads_base_instance; });
+}
 
 #ifdef _WIN32
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -101,30 +120,39 @@ Result<HWND> OpenWindow(HINSTANCE module) {
 
 struct VulkanFrame::Impl {
     explicit Impl(FrameMode target, FrameExtent size, FramePipeline requested, std::uint32_t images)
-        : mode(target), offscreen_extent(size), draw_enabled(requested == FramePipeline::kPositionColor),
+        : mode(target), default_extent(size), draw_enabled(requested != FramePipeline::kClearOnly),
           preferred_images(images) {}
     ~Impl();
 
     Status Initialize();
     Status ChooseDevice();
     Status CreateDevice();
-    Status CreateOffscreen();
+    Result<FrameAttachment> ColorImage(std::uint64_t key, FrameExtent extent);
+    Status CreateColorImage(ImageAllocation& image, FrameExtent extent);
+    void ReleaseImage(ImageAllocation& image);
+    void ReleaseTexture(std::uint64_t key);
     Status CreateBuffer(BufferAllocation& out, VkDeviceSize size, VkBufferUsageFlags usage,
                         VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred);
     void ReleaseBuffer(BufferAllocation& allocation);
-    Status UploadVertices(std::span<const DrawTriangle> triangles);
+    Status WriteBuffer(const BufferAllocation& buffer, std::span<const std::byte> data);
+    Status UploadVertices(std::span<const std::byte> vertices);
+    Status CreateDrawLayout();
+    Status UploadDriverConstants(std::span<const FrameDraw> draws);
+    Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws);
     Result<VkImageView> View(VkImage target, VkFormat format);
-    Status CreateDrawPipeline(VkFormat format);
+    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw);
     Result<VkShaderModule> Shader(std::span<const std::uint32_t> words);
-    void RecordDraw(const FrameAttachment& target, VkClearColorValue clear, std::uint32_t vertex_count) const;
-    VkImageUsageFlags ColorUsage() const;
+    void RecordDraws(const FrameAttachment& target, VkClearColorValue clear, std::span<const FrameDraw> draws,
+                     std::span<const VkPipeline> draw_pipelines) const;
     Result<std::uint32_t> MemoryType(std::uint32_t bits, VkMemoryPropertyFlags required,
                                       VkMemoryPropertyFlags preferred) const;
     void Transition(VkImage target, VkImageLayout before, VkImageLayout after,
                     VkPipelineStageFlags before_stage, VkPipelineStageFlags after_stage,
                     VkAccessFlags before_access, VkAccessFlags after_access) const;
-    Status Record(const FrameAttachment& target, const Rgba8& color, std::span<const DrawTriangle> triangles);
-    Result<std::optional<FramePixels>> Render(const Rgba8& color, std::span<const DrawTriangle> triangles);
+    Status Record(const FrameAttachment& target, const Rgba8& color, std::size_t vertex_bytes,
+                  std::span<const FrameDraw> draws, std::span<const VkPipeline> draw_pipelines, VkImage present_image);
+    Result<std::optional<FramePixels>> Render(std::uint64_t key, FrameExtent extent, const Rgba8& color,
+                                             std::span<const std::byte> vertices, std::span<const FrameDraw> draws);
     Status Submit();
     Result<FramePixels> ReadPixels() const;
 #ifdef _WIN32
@@ -135,7 +163,7 @@ struct VulkanFrame::Impl {
 #endif
 
     const FrameMode mode;
-    const FrameExtent offscreen_extent;
+    const FrameExtent default_extent;
     const bool draw_enabled;
     const std::uint32_t preferred_images;
     VulkanLibrary library;
@@ -148,20 +176,23 @@ struct VulkanFrame::Impl {
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory{};
-    VkImage image = VK_NULL_HANDLE;
-    VkImageView image_view = VK_NULL_HANDLE;
-    VkDeviceMemory image_memory = VK_NULL_HANDLE;
+    VkPhysicalDeviceLimits limits{};
+    std::map<std::uint64_t, ImageAllocation> images;
     BufferAllocation readback;
     BufferAllocation vertex_upload;
     BufferAllocation vertex_buffer;
+    BufferAllocation driver_buffer;
+    VkDeviceSize driver_stride = sizeof(std::uint32_t);
+    VkDescriptorSetLayout driver_layout = VK_NULL_HANDLE;
+    VkDescriptorPool driver_pool = VK_NULL_HANDLE;
+    VkDescriptorSet driver_set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::vector<DrawPipeline> pipelines;
 #ifdef _WIN32
     HWND window = nullptr;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     std::vector<VkImage> swapchain_images;
-    std::vector<VkImageView> swapchain_views;
     VkExtent2D swapchain_extent{};
 #endif
 };
@@ -169,16 +200,19 @@ struct VulkanFrame::Impl {
 VulkanFrame::Impl::~Impl() {
     if (device) {
         vk.DeviceWaitIdle(device);
-        if (pipeline) {
-            vk.DestroyPipeline(device, pipeline, nullptr);
+        for (const auto& pipeline : pipelines) {
+            vk.DestroyPipeline(device, pipeline.handle, nullptr);
         }
         if (pipeline_layout) {
             vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
         }
-#ifdef _WIN32
-        for (const auto view : swapchain_views) {
-            vk.DestroyImageView(device, view, nullptr);
+        if (driver_pool) {
+            vk.DestroyDescriptorPool(device, driver_pool, nullptr);
         }
+        if (driver_layout) {
+            vk.DestroyDescriptorSetLayout(device, driver_layout, nullptr);
+        }
+#ifdef _WIN32
         if (swapchain) {
             vk.DestroySwapchainKHR(device, swapchain, nullptr);
         }
@@ -192,14 +226,9 @@ VulkanFrame::Impl::~Impl() {
         ReleaseBuffer(vertex_buffer);
         ReleaseBuffer(vertex_upload);
         ReleaseBuffer(readback);
-        if (image_view) {
-            vk.DestroyImageView(device, image_view, nullptr);
-        }
-        if (image) {
-            vk.DestroyImage(device, image, nullptr);
-        }
-        if (image_memory) {
-            vk.FreeMemory(device, image_memory, nullptr);
+        ReleaseBuffer(driver_buffer);
+        for (auto& [key, image] : images) {
+            ReleaseImage(image);
         }
         vk.DestroyDevice(device, nullptr);
     }
@@ -267,7 +296,8 @@ Status VulkanFrame::Impl::Initialize() {
         return CreateSwapchain();
     }
 #endif
-    return CreateOffscreen();
+    return CreateBuffer(readback, 2 * sizeof(Rgba8), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 }
 
 Status VulkanFrame::Impl::ChooseDevice() {
@@ -283,9 +313,8 @@ Status VulkanFrame::Impl::ChooseDevice() {
         if (properties.apiVersion < VK_API_VERSION_1_3) {
             continue;
         }
-        if (mode == FrameMode::kOffscreen &&
-            (offscreen_extent.width > properties.limits.maxImageDimension2D ||
-             offscreen_extent.height > properties.limits.maxImageDimension2D)) {
+        if (default_extent.width > properties.limits.maxImageDimension2D ||
+            default_extent.height > properties.limits.maxImageDimension2D) {
             continue;
         }
         if (draw_enabled) {
@@ -320,7 +349,10 @@ Status VulkanFrame::Impl::ChooseDevice() {
             VkSurfaceCapabilitiesKHR capabilities{};
             BIWA_RETURN_IF_ERROR(VkCheck(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(candidate, surface, &capabilities),
                                          "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-            if ((capabilities.supportedUsageFlags & ColorUsage()) != ColorUsage()) {
+            VkFormatProperties source{};
+            vk.GetPhysicalDeviceFormatProperties(candidate, kColorFormat, &source);
+            if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+                !(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
                 continue;
             }
         }
@@ -344,6 +376,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             }
 #endif
             choice = {candidate, i, discrete};
+            limits = properties.limits;
             break;
         }
     }
@@ -354,6 +387,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
 }
 
 Status VulkanFrame::Impl::CreateDevice() {
+    driver_stride = std::max<VkDeviceSize>(driver_stride, limits.minUniformBufferOffsetAlignment);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo family{};
     family.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -451,56 +485,80 @@ void VulkanFrame::Impl::ReleaseBuffer(BufferAllocation& allocation) {
     allocation = {};
 }
 
-Status VulkanFrame::Impl::UploadVertices(std::span<const DrawTriangle> triangles) {
-    if (triangles.empty()) {
+Status VulkanFrame::Impl::UploadVertices(std::span<const std::byte> vertices) {
+    if (vertices.empty()) {
         return {};
     }
-    if (triangles.size() > UINT32_MAX / 3) {
-        return Fail(Errc::kInvalidArgument, "too many vertices in the frame");
-    }
-    if (vertex_buffer.size < triangles.size_bytes()) {
+    if (vertex_buffer.size < vertices.size()) {
         // The preceding frame completed its fence before returning to the guest.
         ReleaseBuffer(vertex_buffer);
         ReleaseBuffer(vertex_upload);
-        const auto size = std::max<VkDeviceSize>(triangles.size_bytes(), 64 * 1024);
+        const auto size = std::max<VkDeviceSize>(vertices.size(), 64 * 1024);
         BIWA_RETURN_IF_ERROR(CreateBuffer(vertex_upload, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
         BIWA_RETURN_IF_ERROR(CreateBuffer(vertex_buffer, size,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0));
     }
+    return WriteBuffer(vertex_upload, vertices);
+}
+
+Status VulkanFrame::Impl::WriteBuffer(const BufferAllocation& buffer, std::span<const std::byte> data) {
     void* mapped = nullptr;
-    BIWA_RETURN_IF_ERROR(VkCheck(vk.MapMemory(device, vertex_upload.memory, 0, VK_WHOLE_SIZE, 0, &mapped),
-                                 "map vertex upload"));
-    std::memcpy(mapped, triangles.data(), triangles.size_bytes());
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.MapMemory(device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "map buffer upload"));
+    std::memcpy(mapped, data.data(), data.size());
     Status flush;
-    if (!vertex_upload.coherent) {
+    if (!buffer.coherent) {
         VkMappedMemoryRange range{};
         range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-        range.memory = vertex_upload.memory;
+        range.memory = buffer.memory;
         range.size = VK_WHOLE_SIZE;
-        flush = VkCheck(vk.FlushMappedMemoryRanges(device, 1, &range), "flush vertex upload");
+        flush = VkCheck(vk.FlushMappedMemoryRanges(device, 1, &range), "flush buffer upload");
     }
-    vk.UnmapMemory(device, vertex_upload.memory);
+    vk.UnmapMemory(device, buffer.memory);
     return flush;
 }
 
-Status VulkanFrame::Impl::CreateOffscreen() {
+Result<FrameAttachment> VulkanFrame::Impl::ColorImage(std::uint64_t key, FrameExtent extent) {
+    const auto [it, inserted] = images.try_emplace(key);
+    auto& image = it->second;
+    if (inserted) {
+        const auto created = CreateColorImage(image, extent);
+        if (!created) {
+            ReleaseImage(image);
+            images.erase(it);
+            return std::unexpected(created.error());
+        }
+    }
+    if (image.attachment.extent.width != extent.width || image.attachment.extent.height != extent.height) {
+        return Fail(Errc::kInvalidArgument, "Vulkan texture extent changed without releasing its image");
+    }
+    return image.attachment;
+}
+
+Status VulkanFrame::Impl::CreateColorImage(ImageAllocation& image, FrameExtent extent) {
+    if (extent.width == 0 || extent.height == 0 || extent.width > limits.maxImageDimension2D ||
+        extent.height > limits.maxImageDimension2D) {
+        return Fail(Errc::kInvalidArgument, "color image extent exceeds the Vulkan device limits");
+    }
     VkImageCreateInfo target{};
     target.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     target.imageType = VK_IMAGE_TYPE_2D;
-    target.format = VK_FORMAT_R8G8B8A8_UNORM;
-    target.extent = {offscreen_extent.width, offscreen_extent.height, 1};
+    target.format = kColorFormat;
+    target.extent = {extent.width, extent.height, 1};
     target.mipLevels = 1;
     target.arrayLayers = 1;
     target.samples = VK_SAMPLE_COUNT_1_BIT;
     target.tiling = VK_IMAGE_TILING_OPTIMAL;
-    target.usage = ColorUsage() | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                   (draw_enabled ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
     target.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     target.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateImage(device, &target, nullptr, &image), "vkCreateImage"));
+    auto& attachment = image.attachment;
+    attachment.extent = {extent.width, extent.height};
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateImage(device, &target, nullptr, &attachment.image), "vkCreateImage"));
 
     VkMemoryRequirements requirements{};
-    vk.GetImageMemoryRequirements(device, image, &requirements);
+    vk.GetImageMemoryRequirements(device, attachment.image, &requirements);
     const auto image_type = MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     if (!image_type) {
         return std::unexpected(image_type.error());
@@ -509,24 +567,37 @@ Status VulkanFrame::Impl::CreateOffscreen() {
     allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocate.allocationSize = requirements.size;
     allocate.memoryTypeIndex = *image_type;
-    BIWA_RETURN_IF_ERROR(VkCheck(vk.AllocateMemory(device, &allocate, nullptr, &image_memory), "allocate image memory"));
-    BIWA_RETURN_IF_ERROR(VkCheck(vk.BindImageMemory(device, image, image_memory, 0), "vkBindImageMemory"));
-
-    BIWA_RETURN_IF_ERROR(CreateBuffer(readback, 2 * sizeof(Rgba8), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.AllocateMemory(device, &allocate, nullptr, &image.memory), "allocate image memory"));
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.BindImageMemory(device, attachment.image, image.memory, 0), "vkBindImageMemory"));
     if (draw_enabled) {
-        const auto view = View(image, target.format);
+        const auto view = View(attachment.image, target.format);
         if (!view) {
             return std::unexpected(view.error());
         }
-        image_view = *view;
-        return CreateDrawPipeline(target.format);
+        attachment.view = *view;
     }
     return {};
 }
 
-VkImageUsageFlags VulkanFrame::Impl::ColorUsage() const {
-    return VK_IMAGE_USAGE_TRANSFER_DST_BIT | (draw_enabled ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+void VulkanFrame::Impl::ReleaseImage(ImageAllocation& image) {
+    if (image.attachment.view) {
+        vk.DestroyImageView(device, image.attachment.view, nullptr);
+    }
+    if (image.attachment.image) {
+        vk.DestroyImage(device, image.attachment.image, nullptr);
+    }
+    if (image.memory) {
+        vk.FreeMemory(device, image.memory, nullptr);
+    }
+}
+
+void VulkanFrame::Impl::ReleaseTexture(std::uint64_t key) {
+    const auto it = images.find(key);
+    if (it != images.end()) {
+        // All rendering using the image has completed its fence.
+        ReleaseImage(it->second);
+        images.erase(it);
+    }
 }
 
 Result<VkImageView> VulkanFrame::Impl::View(VkImage target, VkFormat format) {
@@ -551,17 +622,129 @@ Result<VkShaderModule> VulkanFrame::Impl::Shader(std::span<const std::uint32_t> 
     return shader;
 }
 
-Status VulkanFrame::Impl::CreateDrawPipeline(VkFormat format) {
+Status VulkanFrame::Impl::CreateDrawLayout() {
+    std::array<VkDescriptorSetLayoutBinding, kShaderStages.size()> bindings{};
+    for (std::uint32_t i = 0; i < bindings.size(); ++i) {
+        bindings[i] = {i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, kShaderStages[i], nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo set_layout{};
+    set_layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    set_layout.bindingCount = bindings.size();
+    set_layout.pBindings = bindings.data();
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateDescriptorSetLayout(device, &set_layout, nullptr, &driver_layout),
+                                 "create driver constant layout"));
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    BIWA_RETURN_IF_ERROR(
-        VkCheck(vk.CreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout"));
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &driver_layout;
+    return VkCheck(vk.CreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout");
+}
 
-    const auto vert = Shader(kPositionColorVertex);
+Status VulkanFrame::Impl::UploadDriverConstants(std::span<const FrameDraw> draws) {
+    if (!std::ranges::any_of(draws, ReadsDriverConstants)) {
+        return {};
+    }
+    const auto per_draw = driver_stride * kShaderStages.size();
+    if (draws.size() > UINT32_MAX / per_draw) {
+        return Fail(Errc::kInvalidArgument, "driver constant offsets exceed the Vulkan dynamic offset range");
+    }
+    if (!driver_set) {
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kShaderStages.size()};
+        VkDescriptorPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool_info.maxSets = 1;
+        pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &size;
+        BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateDescriptorPool(device, &pool_info, nullptr, &driver_pool),
+                                     "create driver constant descriptor pool"));
+        VkDescriptorSetAllocateInfo allocate{};
+        allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocate.descriptorPool = driver_pool;
+        allocate.descriptorSetCount = 1;
+        allocate.pSetLayouts = &driver_layout;
+        BIWA_RETURN_IF_ERROR(VkCheck(vk.AllocateDescriptorSets(device, &allocate, &driver_set),
+                                     "allocate driver constant descriptor set"));
+    }
+    const auto bytes = draws.size() * per_draw;
+    if (driver_buffer.size < bytes) {
+        ReleaseBuffer(driver_buffer);
+        BIWA_RETURN_IF_ERROR(CreateBuffer(driver_buffer, std::max<VkDeviceSize>(bytes, 4096),
+                                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        const VkDescriptorBufferInfo buffer{driver_buffer.buffer, 0, sizeof(std::uint32_t)};
+        std::array<VkWriteDescriptorSet, kShaderStages.size()> writes{};
+        for (std::uint32_t i = 0; i < writes.size(); ++i) {
+            auto& write = writes[i];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = driver_set;
+            write.dstBinding = i;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            write.pBufferInfo = &buffer;
+        }
+        vk.UpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
+    }
+    std::vector<std::byte> values(bytes);
+    for (std::size_t i = 0; i < draws.size(); ++i) {
+        const auto& draw = draws[i];
+        for (std::size_t stage = 0; stage < draw.shaders.size(); ++stage) {
+            if (draw.shaders[stage] && draw.shaders[stage]->reads_base_instance) {
+                std::memcpy(values.data() + i * per_draw + stage * driver_stride,
+                            &draw.base_instance, sizeof(draw.base_instance));
+            }
+        }
+    }
+    return WriteBuffer(driver_buffer, values);
+}
+
+Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const FrameDraw> draws) {
+    std::vector<VkPipeline> prepared;
+    if (draws.empty()) {
+        return prepared;
+    }
+    if (!pipeline_layout) {
+        BIWA_RETURN_IF_ERROR(CreateDrawLayout());
+    }
+    prepared.reserve(draws.size());
+    std::erase_if(pipelines, [&](const DrawPipeline& pipeline) {
+        if (pipeline.programmable &&
+            std::ranges::any_of(pipeline.shaders, [](const auto& shader) { return shader.expired(); })) {
+            vk.DestroyPipeline(device, pipeline.handle, nullptr);
+            return true;
+        }
+        return false;
+    });
+    for (const auto& draw : draws) {
+        const bool programmable = draw.shaders[0] != nullptr;
+        const auto it = std::ranges::find_if(pipelines, [&](const DrawPipeline& pipeline) {
+            return pipeline.layout == draw.layout && pipeline.programmable == programmable &&
+                   (!programmable ||
+                    (pipeline.shaders[0].lock() == draw.shaders[0] && pipeline.shaders[1].lock() == draw.shaders[1]));
+        });
+        if (it != pipelines.end()) {
+            prepared.push_back(it->handle);
+            continue;
+        }
+        // Reserve the slot before creating the Vulkan object so allocation failure cannot leak it.
+        pipelines.emplace_back();
+        const auto pipeline = CreateDrawPipeline(draw);
+        if (!pipeline) {
+            pipelines.pop_back();
+            return std::unexpected(pipeline.error());
+        }
+        pipelines.back() = {*pipeline, draw.layout, programmable, {draw.shaders[0], draw.shaders[1]}};
+        prepared.push_back(*pipeline);
+    }
+    return prepared;
+}
+
+Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw) {
+    const bool programmable = draw.shaders[0] != nullptr;
+    const auto vert = Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[0]->spirv) : kPositionColorVertex);
     if (!vert) {
         return std::unexpected(vert.error());
     }
-    const auto frag = Shader(kPositionColorFragment);
+    const auto frag = Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[1]->spirv) : kPositionColorFragment);
     if (!frag) {
         vk.DestroyShaderModule(device, *vert, nullptr);
         return std::unexpected(frag.error());
@@ -577,14 +760,14 @@ Status VulkanFrame::Impl::CreateDrawPipeline(VkFormat format) {
 
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    constexpr VkVertexInputBindingDescription binding{0, sizeof(DrawVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    constexpr VkVertexInputAttributeDescription attributes[]{
-        {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(DrawVertex, x)},
+    const VkVertexInputBindingDescription binding{0, draw.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attributes[]{
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, draw.layout.position_offset},
         {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(DrawVertex, color)},
     };
     vertex_input.vertexBindingDescriptionCount = 1;
     vertex_input.pVertexBindingDescriptions = &binding;
-    vertex_input.vertexAttributeDescriptionCount = std::size(attributes);
+    vertex_input.vertexAttributeDescriptionCount = programmable ? 1 : std::size(attributes);
     vertex_input.pVertexAttributeDescriptions = attributes;
     VkPipelineInputAssemblyStateCreateInfo assembly{};
     assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -616,7 +799,7 @@ Status VulkanFrame::Impl::CreateDrawPipeline(VkFormat format) {
     VkPipelineRenderingCreateInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &format;
+    rendering.pColorAttachmentFormats = &kColorFormat;
 
     VkGraphicsPipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -631,14 +814,16 @@ Status VulkanFrame::Impl::CreateDrawPipeline(VkFormat format) {
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic;
     info.layout = pipeline_layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
     const auto result = vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
     vk.DestroyShaderModule(device, *frag, nullptr);
     vk.DestroyShaderModule(device, *vert, nullptr);
-    return VkCheck(result, "vkCreateGraphicsPipelines");
+    BIWA_RETURN_IF_ERROR(VkCheck(result, "vkCreateGraphicsPipelines"));
+    return pipeline;
 }
 
-void VulkanFrame::Impl::RecordDraw(const FrameAttachment& target, VkClearColorValue clear,
-                                   std::uint32_t vertex_count) const {
+void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, VkClearColorValue clear,
+                                    std::span<const FrameDraw> draws, std::span<const VkPipeline> draw_pipelines) const {
     VkRenderingAttachmentInfo attachment{};
     attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     attachment.imageView = target.view;
@@ -653,7 +838,6 @@ void VulkanFrame::Impl::RecordDraw(const FrameAttachment& target, VkClearColorVa
     render.colorAttachmentCount = 1;
     render.pColorAttachments = &attachment;
     vk.CmdBeginRendering(commands, &render);
-    vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
     const auto width = static_cast<float>(target.extent.width);
     const auto height = static_cast<float>(target.extent.height);
@@ -661,9 +845,20 @@ void VulkanFrame::Impl::RecordDraw(const FrameAttachment& target, VkClearColorVa
     const VkRect2D scissor{{0, 0}, target.extent};
     vk.CmdSetViewport(commands, 0, 1, &viewport);
     vk.CmdSetScissor(commands, 0, 1, &scissor);
-    constexpr VkDeviceSize buffer_offset = 0;
-    vk.CmdBindVertexBuffers(commands, 0, 1, &vertex_buffer.buffer, &buffer_offset);
-    vk.CmdDraw(commands, vertex_count, 1, 0, 0);
+    for (std::size_t i = 0; i < draws.size(); ++i) {
+        const auto& draw = draws[i];
+        vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i]);
+        if (ReadsDriverConstants(draw)) {
+            const auto offset = (i * kShaderStages.size()) * driver_stride;
+            const std::uint32_t offsets[]{static_cast<std::uint32_t>(offset),
+                                          static_cast<std::uint32_t>(offset + driver_stride)};
+            vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                     0, 1, &driver_set, std::size(offsets), offsets);
+        }
+        const VkDeviceSize buffer_offset = draw.vertex_offset;
+        vk.CmdBindVertexBuffers(commands, 0, 1, &vertex_buffer.buffer, &buffer_offset);
+        vk.CmdDraw(commands, draw.vertex_count, draw.instance_count, 0, draw.base_instance);
+    }
     vk.CmdEndRendering(commands);
 }
 
@@ -684,14 +879,15 @@ void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImage
 }
 
 Status VulkanFrame::Impl::Record(const FrameAttachment& target, const Rgba8& color,
-                                  std::span<const DrawTriangle> triangles) {
+                                  std::size_t vertex_bytes, std::span<const FrameDraw> draws,
+                                  std::span<const VkPipeline> draw_pipelines, VkImage present_image) {
     BIWA_RETURN_IF_ERROR(VkCheck(vk.ResetCommandPool(device, pool, 0), "vkResetCommandPool"));
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.BeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer"));
 
-    const bool draw = !triangles.empty();
+    const bool draw = !draws.empty();
     const auto layout = draw ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const auto stage = draw ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
     const auto access = draw ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -701,7 +897,7 @@ Status VulkanFrame::Impl::Record(const FrameAttachment& target, const Rgba8& col
         value.float32[i] = color[i] / 255.0f;
     }
     if (draw) {
-        const VkBufferCopy copy{0, 0, triangles.size_bytes()};
+        const VkBufferCopy copy{0, 0, vertex_bytes};
         vk.CmdCopyBuffer(commands, vertex_upload.buffer, vertex_buffer.buffer, 1, &copy);
         VkBufferMemoryBarrier ready{};
         ready.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -713,16 +909,32 @@ Status VulkanFrame::Impl::Record(const FrameAttachment& target, const Rgba8& col
         ready.size = copy.size;
         vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                               0, 0, nullptr, 1, &ready, 0, nullptr);
-        RecordDraw(target, value, static_cast<std::uint32_t>(triangles.size() * 3));
+        RecordDraws(target, value, draws, draw_pipelines);
     } else {
         vk.CmdClearColorImage(commands, target.image, layout, &value, 1, &kColorRange);
     }
-    if (mode == FrameMode::kWindow) {
-        Transition(target.image, layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                   stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, access, 0);
-    } else {
-        Transition(target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   stage, VK_PIPELINE_STAGE_TRANSFER_BIT, access, VK_ACCESS_TRANSFER_READ_BIT);
+    Transition(target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               stage, VK_PIPELINE_STAGE_TRANSFER_BIT, access, VK_ACCESS_TRANSFER_READ_BIT);
+#ifdef _WIN32
+    if (present_image) {
+        Transition(present_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {static_cast<std::int32_t>(target.extent.width),
+                              static_cast<std::int32_t>(target.extent.height), 1};
+        blit.dstOffsets[1] = {static_cast<std::int32_t>(swapchain_extent.width),
+                              static_cast<std::int32_t>(swapchain_extent.height), 1};
+        vk.CmdBlitImage(commands, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, present_image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        Transition(present_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    } else
+#else
+    (void)present_image;
+#endif
+    {
         VkBufferImageCopy copies[2]{};
         copies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copies[0].imageOffset = {static_cast<std::int32_t>(target.extent.width / 2),
@@ -805,8 +1017,13 @@ Status VulkanFrame::Impl::CreateSwapchain() {
                                    VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB};
     std::optional<VkSurfaceFormatKHR> selected;
     for (const auto format : preferred) {
-        const auto it = std::ranges::find_if(*formats, [format](const VkSurfaceFormatKHR& candidate) {
-            return candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && candidate.format == format;
+        const auto it = std::ranges::find_if(*formats, [&](const VkSurfaceFormatKHR& candidate) {
+            if (candidate.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || candidate.format != format) {
+                return false;
+            }
+            VkFormatProperties properties{};
+            vk.GetPhysicalDeviceFormatProperties(choice.device, format, &properties);
+            return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
         });
         if (it != formats->end()) {
             selected = *it;
@@ -820,8 +1037,8 @@ Status VulkanFrame::Impl::CreateSwapchain() {
     VkSurfaceCapabilitiesKHR caps{};
     BIWA_RETURN_IF_ERROR(VkCheck(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(choice.device, surface, &caps),
                                  "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-    if ((caps.supportedUsageFlags & ColorUsage()) != ColorUsage()) {
-        return Fail(Errc::kUnsupported, "the Win32 surface does not support the requested color usage");
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        return Fail(Errc::kUnsupported, "the Win32 surface does not support copying to the swapchain");
     }
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {
@@ -856,7 +1073,7 @@ Status VulkanFrame::Impl::CreateSwapchain() {
     info.imageColorSpace = selected->colorSpace;
     info.imageExtent = extent;
     info.imageArrayLayers = 1;
-    info.imageUsage = ColorUsage();
+    info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = *alpha;
@@ -874,17 +1091,6 @@ Status VulkanFrame::Impl::CreateSwapchain() {
     }
     swapchain_images = std::move(*images);
     swapchain_extent = extent;
-    if (draw_enabled) {
-        swapchain_views.reserve(swapchain_images.size());
-        for (const auto image : swapchain_images) {
-            const auto view = View(image, selected->format);
-            if (!view) {
-                return std::unexpected(view.error());
-            }
-            swapchain_views.push_back(*view);
-        }
-        return CreateDrawPipeline(selected->format);
-    }
     return {};
 }
 
@@ -930,28 +1136,54 @@ Result<VulkanFrame> VulkanFrame::Create(FrameMode mode, FrameExtent extent, Fram
     return VulkanFrame(std::move(impl));
 }
 
-Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(const Rgba8& color,
-                                                            std::span<const DrawTriangle> triangles) {
-    if (!triangles.empty() && !draw_enabled) {
+Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(std::uint64_t key, FrameExtent extent, const Rgba8& color,
+                                                            std::span<const std::byte> vertices,
+                                                            std::span<const FrameDraw> draws) {
+    if (!draws.empty() && !draw_enabled) {
         return Fail(Errc::kUnsupported, "the Vulkan frame target has no draw pipeline");
     }
-    BIWA_RETURN_IF_ERROR(UploadVertices(triangles));
+    for (const auto& draw : draws) {
+        const bool programmable = draw.shaders[0] != nullptr;
+        const auto position_end = std::uint64_t{draw.layout.position_offset} + 2 * sizeof(float);
+        const auto last_bytes = programmable ? position_end : sizeof(DrawVertex);
+        if (programmable != (draw.shaders[1] != nullptr) ||
+            (!programmable && draw.layout != VertexLayout{}) ||
+            (programmable && (draw.shaders[0]->stage != ShaderStage::kVertex ||
+                              draw.shaders[1]->stage != ShaderStage::kFragment)) ||
+            draw.layout.stride < last_bytes || draw.layout.stride > limits.maxVertexInputBindingStride ||
+            draw.layout.position_offset > limits.maxVertexInputAttributeOffset ||
+            draw.layout.stride % 4 || draw.layout.position_offset % 4 ||
+            draw.vertex_count == 0 || draw.vertex_offset % 4 || vertices.size() % 4 ||
+            draw.vertex_offset > vertices.size() ||
+            std::uint64_t{draw.vertex_count - 1} * draw.layout.stride + last_bytes >
+                vertices.size() - draw.vertex_offset) {
+            return Fail(Errc::kInvalidArgument, "invalid Vulkan draw layout, shaders, or vertex range");
+        }
+    }
+    const auto pipelines_for_draws = PrepareDraws(draws);
+    if (!pipelines_for_draws) {
+        return std::unexpected(pipelines_for_draws.error());
+    }
+    BIWA_RETURN_IF_ERROR(UploadVertices(vertices));
+    BIWA_RETURN_IF_ERROR(UploadDriverConstants(draws));
+    const auto attachment = ColorImage(key, extent);
+    if (!attachment) {
+        return std::unexpected(attachment.error());
+    }
 #ifdef _WIN32
     if (mode == FrameMode::kWindow) {
         const auto index = Acquire();
         if (!index) {
             return std::unexpected(index.error());
         }
-        const FrameAttachment attachment{swapchain_images[*index],
-                                          draw_enabled ? swapchain_views[*index] : VK_NULL_HANDLE, swapchain_extent};
-        BIWA_RETURN_IF_ERROR(Record(attachment, color, triangles));
+        BIWA_RETURN_IF_ERROR(Record(*attachment, color, vertices.size(), draws, *pipelines_for_draws,
+                                    swapchain_images[*index]));
         BIWA_RETURN_IF_ERROR(Submit());
         BIWA_RETURN_IF_ERROR(Present(*index));
         return std::nullopt;
     }
 #endif
-    const FrameAttachment attachment{image, image_view, {offscreen_extent.width, offscreen_extent.height}};
-    BIWA_RETURN_IF_ERROR(Record(attachment, color, triangles));
+    BIWA_RETURN_IF_ERROR(Record(*attachment, color, vertices.size(), draws, *pipelines_for_draws, VK_NULL_HANDLE));
     BIWA_RETURN_IF_ERROR(Submit());
     return ReadPixels().transform([](FramePixels pixels) { return std::optional(pixels); });
 }
@@ -964,15 +1196,33 @@ Result<std::optional<Rgba8>> VulkanFrame::Clear(const Rgba8& color) {
 
 Result<std::optional<FramePixels>> VulkanFrame::Render(const Rgba8& background,
                                                        std::span<const DrawTriangle> triangles) {
+    if (triangles.size() > UINT32_MAX / 3) {
+        return Fail(Errc::kInvalidArgument, "too many vertices in the frame");
+    }
+    const FrameDraw draw{.vertex_count = static_cast<std::uint32_t>(triangles.size() * 3)};
+    const auto draws = triangles.empty() ? std::span<const FrameDraw>{} : std::span(&draw, 1);
+    return RenderTexture(0, impl_ ? impl_->default_extent : FrameExtent{}, background, std::as_bytes(triangles), draws);
+}
+
+Result<std::optional<FramePixels>> VulkanFrame::RenderTexture(std::uint64_t texture, FrameExtent extent,
+                                                             const Rgba8& background,
+                                                             std::span<const std::byte> vertices,
+                                                             std::span<const FrameDraw> draws) {
     if (!impl_) {
         return Fail(Errc::kInvalidArgument, "the Vulkan frame target is closed");
     }
-    auto result = impl_->Render(background, triangles);
+    auto result = impl_->Render(texture, extent, background, vertices, draws);
     if (!result) {
         // A failed acquisition or submit may leave an image owned by the device.
         impl_.reset();
     }
     return result;
+}
+
+void VulkanFrame::ReleaseTexture(std::uint64_t texture) {
+    if (impl_) {
+        impl_->ReleaseTexture(texture);
+    }
 }
 
 void VulkanFrame::WaitForClose() {

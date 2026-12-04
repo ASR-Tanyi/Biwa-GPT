@@ -373,7 +373,7 @@ def build_peer_nso():
     return pack_nso(text, rodata, data, rodata_base, base, 0, bytes(reversed(range(32))))
 
 
-def build_frame_nso():
+def build_frame_nso(shaders=None):
     rodata_base, data_base = 0x1000, 0x2000
     device_builder, queue_builder, pool_builder = 0x2100, 0x2140, 0x2180
     texture_builder, window_builder = 0x21C0, 0x2240
@@ -384,9 +384,14 @@ def build_frame_nso():
     pool_storage, pool_bytes = 0x9000, 0x4000
     vertex_offset = 0x3000
     positions = [(-0.75, -0.75), (0.75, -0.75), (0, 0.75)]
+    if shaders:
+        positions.extend([(-1, 1), (-0.5, 1), (-1, 0.5)])
     stride = struct.calcsize('<ff4B')
     vertex_bytes = len(positions) * stride
     bootstrap, fail = 0xF00, 0xEF0
+    shader_pool, program, shader_storage = 0x8440, 0x8540, 0xD000
+    shader_data, control_base = 0x2340, 0xE000
+    attrib, attrib_copy, stream, stream_copy = 0x2360, 0x2364, 0x2368, 0x2370
 
     code = {0: 0x14000010, bootstrap: 0xD65F03C0, fail: 0xD41FFFE1, fail + 4: 0xD65F03C0}
     rodata = bytearray()
@@ -477,6 +482,41 @@ def build_frame_nso():
     cbz(0, fail)
     emit(0xF900001F)  # str xzr, [x0]
 
+    if shaders:
+        call("nvnMemoryPoolBuilderSetStorage", ((0, pool_builder), (1, shader_storage)), ((2, 0x1000),))
+        call("nvnMemoryPoolBuilderSetFlags", ((0, pool_builder),), ((1, 0x64),))
+        initialize("MemoryPool", shader_pool, pool_builder)
+        call("nvnMemoryPoolGetBufferAddress", ((0, shader_pool),))
+        cbz(0, fail)
+        for i in range(len(shaders)):
+            if i:
+                emit(0x91040000)  # add x0, x0, #0x100
+            adr(2, shader_data + 16 * i)
+            adr(3, control_base + 0x880 * i)
+            emit(0xA9000C40)  # stp x0, x3, [x2]
+        initialize("Program", program, device)
+        call("nvnProgramSetShaders", ((0, program), (2, shader_data)), ((1, len(shaders)),))
+        cbz(0, fail)
+
+        # The translator must own the code and control data when SetShaders returns.
+        for address in (shader_storage, shader_storage + 0x100, control_base, control_base + 0x880, shader_data):
+            adr(2, address)
+            emit(0xF900005F)  # str xzr, [x2]
+        call("nvnMemoryPoolFinalize", ((0, shader_pool),))
+
+        call("nvnVertexAttribStateSetDefaults", ((0, attrib),))
+        call("nvnVertexAttribStateSetFormat", ((0, attrib),), ((1, 0x16), (2, 0)))
+        call("nvnVertexAttribStateSetStreamIndex", ((0, attrib),), ((1, 0),))
+        call("nvnVertexStreamStateSetDefaults", ((0, stream),))
+        call("nvnVertexStreamStateSetStride", ((0, stream),), ((1, stride),))
+        for source, copy, load, store, zero in ((attrib, attrib_copy, 0xB9400043, 0xB9000083, 0xB900005F),
+                                                (stream, stream_copy, 0xF9400043, 0xF9000083, 0xF900005F)):
+            adr(2, source)
+            adr(4, copy)
+            emit(load)
+            emit(store)
+            emit(zero)
+
     configure("Buffer", buffer_builder)
     call("nvnBufferBuilderSetStorage", ((0, buffer_builder), (1, pool)), ((2, vertex_offset), (3, vertex_bytes)))
     initialize("Buffer", buffer, buffer_builder)
@@ -533,13 +573,25 @@ def build_frame_nso():
             move(2, 24)
             immediate(3, vertex_bytes)
             blr(17)
-            call("nvnCommandBufferDrawArrays", ((0, command),), ((1, 4), (2, 0), (3, len(positions))))
+            if shaders:
+                call("nvnCommandBufferBindVertexAttribState", ((0, command), (2, attrib_copy)), ((1, 1),))
+                call("nvnCommandBufferBindVertexStreamState", ((0, command), (2, stream_copy)), ((1, 1),))
+                call("nvnCommandBufferBindProgram", ((0, command), (1, program)), ((2, 0x1F),))
+                # Instances 0 and 1 shade disjoint pixels. Instance 2 must clip before overwriting the center.
+                for first, base_instance in ((0, 0), (3, 1), (0, 2)):
+                    call("nvnCommandBufferDrawArraysInstanced", ((0, command),),
+                         ((1, 4), (2, first), (3, 3), (4, base_instance), (5, 1)))
+            else:
+                call("nvnCommandBufferDrawArrays", ((0, command),), ((1, 4), (2, 0), (3, len(positions))))
 
         lookup("nvnCommandBufferEndRecording")
         adr(0, command)
         blr(17)
         adr(2, handle)
         emit(0xF9000040)  # str x0, [x2]
+
+    if shaders:
+        call("nvnProgramFinalize", ((0, program),))
 
     # Supply the final vertex values after recording. DrawArrays should read them at submission.
     for i, (x, _) in enumerate(positions):
@@ -579,14 +631,25 @@ def build_frame_nso():
     if cursor > fail or rodata_base + len(rodata) > data_base:
         raise ValueError("NVN fixture sections overlap")
     extra_base = data_base + 0x90
-    extra_data = bytearray(pool_storage + pool_bytes - extra_base)
+    data_end = control_base + 0x880 * len(shaders) if shaders else pool_storage + pool_bytes
+    extra_data = bytearray(data_end - extra_base)
     struct.pack_into("<i", extra_data, index - extra_base, -1)
     struct.pack_into("<4f", extra_data, first_color - extra_base, 32 / 255, 0, 192 / 255, 1)
     struct.pack_into("<4f", extra_data, second_color - extra_base, 0, 128 / 255, 0, 0)
     for i, (_, y) in enumerate(positions):
         struct.pack_into("<ff4B", extra_data, pool_storage + vertex_offset - extra_base + i * stride,
                          0, y, 224, 48, 16, 255)
-    return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base, bytes([6]) + bytes(range(1, 32)))
+    if shaders:
+        for i, shader in enumerate(shaders):
+            code_start = shader_storage - extra_base + 0x100 * i
+            assert len(shader) <= 0x100
+            extra_data[code_start:code_start + len(shader)] = shader
+            control = control_base - extra_base + 0x880 * i
+            struct.pack_into("<I", extra_data, control, 0x98761234)
+            struct.pack_into("<I", extra_data, control + 0x20, 0x880)
+            struct.pack_into("<I", extra_data, control + 0x704, len(shader))
+    build_id = bytes([7 if shaders else 6]) + bytes(range(1, 32))
+    return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base, build_id)
 
 
 if __name__ == "__main__":

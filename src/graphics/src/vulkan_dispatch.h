@@ -50,6 +50,7 @@ struct VulkanLibrary {
     F(EnumeratePhysicalDevices)            \
     F(GetPhysicalDeviceFeatures2)          \
     F(GetPhysicalDeviceProperties)         \
+    F(GetPhysicalDeviceFormatProperties)   \
     F(GetPhysicalDeviceMemoryProperties)   \
     F(GetPhysicalDeviceQueueFamilyProperties) \
     F(EnumerateDeviceExtensionProperties)  \
@@ -88,6 +89,7 @@ struct VulkanLibrary {
     F(CmdPipelineBarrier)        \
     F(CmdClearColorImage)        \
     F(CmdCopyImageToBuffer)       \
+    F(CmdBlitImage)               \
     F(CmdCopyBuffer)              \
     F(CreateImageView)            \
     F(DestroyImageView)           \
@@ -95,11 +97,18 @@ struct VulkanLibrary {
     F(DestroyShaderModule)       \
     F(CreatePipelineLayout)      \
     F(DestroyPipelineLayout)     \
+    F(CreateDescriptorSetLayout) \
+    F(DestroyDescriptorSetLayout) \
+    F(CreateDescriptorPool)      \
+    F(DestroyDescriptorPool)     \
+    F(AllocateDescriptorSets)    \
+    F(UpdateDescriptorSets)      \
     F(CreateGraphicsPipelines)   \
     F(DestroyPipeline)           \
     F(CmdBeginRendering)         \
     F(CmdEndRendering)           \
     F(CmdBindPipeline)           \
+    F(CmdBindDescriptorSets)     \
     F(CmdSetViewport)            \
     F(CmdSetScissor)             \
     F(CmdBindVertexBuffers)      \
