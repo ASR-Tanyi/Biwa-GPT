@@ -7,7 +7,10 @@
 #include <filesystem>
 #include <iostream>
 #include <span>
+#include <sstream>
 #include <string_view>
+
+#include <nlohmann/json.hpp>
 
 #include "biwa/core/file.h"
 #include "biwa/runtime/boot.h"
@@ -37,6 +40,7 @@ constexpr std::array<std::uint32_t, 5> kTipcDetach{0x14, 0x80000000, 1, 0, 0};
 constexpr std::array<std::uint32_t, 2> kTipcClose{0xf, 0};
 constexpr std::array<std::uint32_t, 10> kConvertToDomain{5, 8, 0, 0, kSfci, 0, 0, 0, 0, 0};
 constexpr std::array<std::uint32_t, 11> kCopyFromDomain{5, 9, 0, 0, kSfci, 0, 1, 0, 1, 0, 0};
+constexpr std::array<std::uint32_t, 10> kCloneCurrentObject{7, 8, 0, 0, kSfci, 1, 2, 0, 0, 0};
 constexpr std::array<std::uint32_t, 14> kDomainGetLanguage{4, 12, 0, 0, 0x00100001, 0, 0, 0, kSfci, 0, 0, 0, 0, 0};
 constexpr std::array<std::uint32_t, 17> kDomainGetLanguages{
     0x01000004, 12, 0, 0, 0, 0, 0, 0, 0x00100001, 0, 0, 0, kSfci, 0, 5, 0, 0,
@@ -77,6 +81,14 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto with_handle = [&](std::uint16_t number, std::uint64_t handle, std::uint32_t result) {
         cpu->x[0] = handle;
         return invoke(number, result);
+    };
+    constexpr std::uint64_t mapped_address = 0x120000;
+    const auto map_shared = [&](std::uint16_t svc, std::uint32_t handle, std::uint64_t size,
+                                std::uint32_t permission, std::uint32_t expected) {
+        cpu->x[1] = mapped_address;
+        cpu->x[2] = size;
+        cpu->x[3] = permission;
+        return with_handle(svc, handle, expected);
     };
     const auto send = [&](std::uint64_t handle, std::span<const std::uint32_t> words, std::uint32_t transport = 0) {
         return context->write(context->state, buffer, words.data(), words.size_bytes()) &&
@@ -162,10 +174,36 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     }
     const auto settings = reply[3];
 
+    auto get_logger = kGetSet;
+    get_logger[8] = 0x6d6c;  // "lm"
+    const auto moved = [&] { return response(0, 0x80000004) && reply[2] == 0x20 && reply[3] != 0; };
+    if (!send(manager, get_logger) || !moved()) {
+        return Failure("SM must open an lm session");
+    }
+    const auto lm = reply[3];
+    auto query_with_context = kQueryBuffer;
+    query_with_context[0] = 7;
+    query_with_context[5] = 1;
+    query_with_context[7] = marker;
+    if (!send(lm, query_with_context) || !response(0, 7) || reply[8] != 0 ||
+        !send(lm, kConvertToDomain) || !response(0, 7) || reply[8] == 0) {
+        return Failure("LM must accept a contextual CMIF control request and convert to a domain");
+    }
+    const auto logger_root = reply[8];
+    constexpr std::array<std::uint32_t, 20> open_logger_template{
+        6, 0x8000000e, 1, 0, 0, 0, 0, 0,
+        0x00180001, 0, 0, marker, kSfci, 1, 0, 0, 0, 0,
+    };
+    auto open_logger = open_logger_template;
+    open_logger[9] = logger_root;
+    if (!send(lm, open_logger) || reply[4] != 1 || reply[8] != kSfco || reply[10] != 0 ||
+        reply[12] == 0 || reply[12] == logger_root || !with_handle(kCloseHandle, lm, 0)) {
+        return Failure("LM must open a logger from a contextual request with a PID descriptor");
+    }
+
     auto get_time = kGetSet;
     get_time[8] = 0x656d6974;
     get_time[9] = 0x753a;  // "time:u"
-    const auto moved = [&] { return response(0, 0x80000004) && reply[2] == 0x20 && reply[3] != 0; };
     if (!send(manager, get_time) || !moved()) {
         return Failure("SM must return a time:u session");
     }
@@ -188,9 +226,32 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto after = floor<seconds>(system_clock::now()).time_since_epoch().count();
     if (time < static_cast<std::uint64_t>(std::min(before, after)) ||
         time > static_cast<std::uint64_t>(std::max(before, after)) ||
-        !with_handle(kCloseHandle, time_service, 0) ||
         !std::ranges::all_of(clocks, [&](auto handle) { return with_handle(kCloseHandle, handle, 0); })) {
         return Failure("time:u must report the host clock and release its sessions");
+    }
+    if (!send(time_service, kConvertToDomain) || !response(0, 7) || reply[8] == 0) {
+        return Failure("time:u must expose a domain root for SDK clients");
+    }
+    auto clock_request = kDomainGetLanguage;
+    clock_request[5] = reply[8];
+    if (!send(time_service, clock_request) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("A time clock service must be returned as a domain child");
+    }
+    clock_request[10] = 20;  // GetSharedMemoryNativeHandle.
+    if (!send(time_service, clock_request) || reply[1] != 0x80000008 || reply[2] != 2 ||
+        reply[3] == 0 || reply[4] != 0 || reply[8] != kSfco || reply[10] != 0) {
+        return Failure("The time service must return a copied shared-memory handle in a domain reply");
+    }
+    const auto clock_memory = reply[3];
+    std::array<std::uint64_t, 12> clock_page{};
+    if (!map_shared(0x13, clock_memory, 0x1000, 1, 0) ||
+        !context->read(context->state, mapped_address, clock_page.data(), sizeof(clock_page)) ||
+        clock_page[8] == 0 || clock_page[8] > time || time - clock_page[8] > 60 ||
+        (clock_page[2] == 0 && clock_page[3] == 0) || clock_page[2] != clock_page[10] || clock_page[3] != clock_page[11] ||
+        context->write(context->state, mapped_address, clock_page.data(), sizeof(clock_page)) ||
+        !map_shared(0x14, clock_memory, 0x1000, 0, 0) || !with_handle(kCloseHandle, clock_memory, 0) ||
+        !with_handle(kCloseHandle, time_service, 0)) {
+        return Failure("The shared time page must expose consistent source IDs and a read-only wall clock");
     }
 
     auto get_applet = kGetSet;
@@ -205,8 +266,8 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     }
     const auto applet_root = reply[8];
     const std::array<std::uint32_t, 20> open_proxy{
-        4, 0x8000000e, 3, 0, 0, biwa::runtime::kCurrentProcessHandle, 0, 0,
-        0x00180001, applet_root, 0, 0, kSfci, 0, 0, 0, 0, 0,
+        6, 0x8000000e, 3, 0, 0, biwa::runtime::kCurrentProcessHandle, 0, 0,
+        0x00180001, applet_root, 0, marker, kSfci, 1, 0, 0, 0, 0,
     };
     auto wrong_process = open_proxy;
     wrong_process[5] = biwa::runtime::kCurrentThreadHandle;
@@ -220,28 +281,56 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
         return Failure("The application proxy must open its self controller");
     }
+    const auto applet_self = reply[12];
     const std::array<std::uint32_t, 15> notify{
-        4, 13, 0, 0, 0x00110001, reply[12], 0, 0, kSfci, 0, 11, 0, 1, 0, 0,
+        4, 13, 0, 0, 0x00110001, applet_self, 0, 0, kSfci, 0, 11, 0, 1, 0, 0,
     };
     if (!send(applet, notify) || !domain_response(0)) {
         return Failure("Domain input can carry one byte of Boolean data and word alignment padding");
+    }
+    auto applet_event = kDomainGetLanguage;
+    const auto read_event = [&](std::uint32_t object, std::uint32_t command) {
+        applet_event[5] = object;
+        applet_event[10] = command;
+        return send(applet, applet_event) && reply[1] == 0x80000008 && reply[2] == 2 &&
+               reply[3] != 0 && reply[4] == 0 && reply[8] == kSfco && reply[10] == 0;
+    };
+    if (!read_event(applet_self, 91) || !with_handle(kCloseHandle, reply[3], 0)) {
+        return Failure("GetAccumulatedSuspendedTickChangedEvent must return a copied handle");
+    }
+    open_controller[10] = 20;  // GetApplicationFunctions.
+    if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0 ||
+        !read_event(reply[12], 130) || !with_handle(kCloseHandle, reply[3], 0)) {
+        return Failure("GetGpuErrorDetectedSystemEvent must return a copied handle");
     }
     open_controller[10] = 0;  // GetCommonStateGetter.
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
         return Failure("The application proxy must open its common state getter");
     }
-    auto applet_event = kDomainGetLanguage;
-    applet_event[5] = reply[12];
-    if (!send(applet, applet_event) || reply[2] != 2 || reply[3] == 0 || reply[10] != 0) {
+    if (!read_event(reply[12], 0)) {
         return Failure("GetEventHandle must return a copied handle");
     }
     const auto event = reply[3];
-    cpu->x[1] = cpu->sp - 16;
-    cpu->x[2] = 1;
-    cpu->x[3] = 0;
-    if (!context->write(context->state, cpu->x[1], &event, sizeof(event)) || !invoke(0x18, 0xea01) ||
+    applet_event[10] = 900;
+    if (!send(applet, applet_event) || !domain_response(0)) {
+        return Failure("The common state getter must accept the next-program notification setting");
+    }
+    applet_event[10] = 0x123;
+    if (!send(applet, applet_event) || !domain_response(0x1ba0a)) {
+        return Failure("An unknown controller command must return a CMIF domain error");
+    }
+    const auto poll_event = [&](std::uint32_t result) {
+        cpu->x[1] = cpu->sp - 16;
+        cpu->x[2] = 1;
+        cpu->x[3] = 0;
+        return invoke(0x18, result) && cpu->x[1] == 0;
+    };
+    applet_event[10] = 1;  // ReceiveMessage.
+    if (!context->write(context->state, cpu->sp - 16, &event, sizeof(event)) || !poll_event(0) ||
+        !send(applet, applet_event) || !domain_response(0, 11) || reply[12] != 15 || !poll_event(0xea01) ||
+        !send(applet, applet_event) || !domain_response(0x680) ||
         !with_handle(kCloseHandle, event, 0) || !with_handle(kCloseHandle, applet, 0)) {
-        return Failure("An idle applet event must time out when polled and release its handle");
+        return Failure("The applet message event must start signaled and clear after the launch focus message");
     }
 
     auto get_hid = kGetSet;
@@ -260,18 +349,11 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("HID must return shared memory through a copied handle");
     }
     const auto shared = reply[3];
-    constexpr std::uint64_t mapped_address = 0x120000;
-    const auto map_hid = [&](std::uint16_t svc, std::uint32_t permission, std::uint32_t expected) {
-        cpu->x[1] = mapped_address;
-        cpu->x[2] = 0x40000;
-        cpu->x[3] = permission;
-        return with_handle(svc, shared, expected);
-    };
     std::uint8_t hid_byte = 1;
-    if (!map_hid(0x13, 3, 0xd801) || !map_hid(0x13, 1, 0) ||
+    if (!map_shared(0x13, shared, 0x40000, 3, 0xd801) || !map_shared(0x13, shared, 0x40000, 1, 0) ||
         !context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) || hid_byte != 0 ||
         context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
-        !map_hid(0x14, 0, 0) || context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
+        !map_shared(0x14, shared, 0x40000, 0, 0) || context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
         !with_handle(kCloseHandle, shared, 0) || !with_handle(kCloseHandle, resource, 0) || !with_handle(kCloseHandle, hid, 0)) {
         return Failure("HID shared memory must map read-only and explicitly unmap before closing");
     }
@@ -513,10 +595,24 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("A second filesystem session must open after the first one closes");
     }
     const auto domain = reply[3];
-    if (!send(domain, initialize) || reply[6] != 0 || !send(domain, kConvertToDomain) || reply[6] != 0 || reply[8] == 0) {
+    if (!send(domain, kConvertToDomain) || reply[6] != 0 || reply[8] == 0) {
         return Failure("A filesystem session must convert and return its root ID");
     }
     const auto root = reply[8];
+    if (!send(domain, kCloneCurrentObject) || !moved()) {
+        return Failure("A cloned domain transport must return a moved handle");
+    }
+    const auto clone = reply[3];
+    const std::array<std::uint32_t, 19> domain_initialize{
+        6, 0x8000000e, 1, 0, 0, 0, 0, 0, 0x00180001, root, 0, 0, kSfci, 1, 1, 0, 0, 0,
+    };
+    auto access_log = kDomainGetLanguage;
+    access_log[5] = root;
+    access_log[10] = 1005;
+    if (!send(clone, domain_initialize) || reply[10] != 0 || !send(domain, access_log) ||
+        reply[1] != 11 || reply[10] != 0 || reply[12] != 0) {
+        return Failure("The clone and original domain must share filesystem registration");
+    }
     const std::array<std::uint32_t, 14> open_child{4, 12, 0, 0, 0x00100001, root, 0, 0, kSfci, 0, 200, 0, 0, 0};
     const auto opened = [&] {
         return reply[1] == 11 && reply[4] == 1 && reply[8] == kSfco && reply[10] == 0 && reply[12] != 0;
@@ -525,7 +621,7 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("The domain open reply must contain a child ID after the CMIF output header");
     }
     const auto child = reply[12];
-    if (!send(domain, open_child) || !opened() || reply[12] == root || reply[12] == child) {
+    if (!close(domain) || !send(clone, open_child) || !opened() || reply[12] == root || reply[12] == child) {
         return Failure("Repeated opens must allocate independent storage objects");
     }
     auto close_object = kDomainCloseObject;
@@ -533,9 +629,9 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
     const std::array<std::uint32_t, 14> child_size{4, 12, 0, 0, 0x00100001, child, 0, 0, kSfci, 0, 4, 0, 0, 0};
     auto copy_child = kCopyFromDomain;
     copy_child[8] = child;
-    if (!send(domain, close_object) || reply[10] != 0 ||
-        !send(domain, child_size) || reply[10] != 0 || reply[12] != (*image_size & UINT32_MAX) ||
-        reply[13] != (*image_size >> 32) || !send(domain, copy_child) || !moved()) {
+    if (!send(clone, close_object) || reply[10] != 0 ||
+        !send(clone, child_size) || reply[10] != 0 || reply[12] != (*image_size & UINT32_MAX) ||
+        reply[13] != (*image_size >> 32) || !send(clone, copy_child) || !moved()) {
         return Failure("Closing the domain root must leave storage children usable and copyable");
     }
     const auto copied = reply[3];
@@ -543,7 +639,7 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
         return send(handle, get_size) && reply[1] == 8 && reply[6] == 0 &&
                reply[8] == (*image_size & UINT32_MAX) && reply[9] == (*image_size >> 32);
     };
-    if (!close(domain) || !plain_size(storage) || !plain_size(copied)) {
+    if (!close(clone) || !plain_size(storage) || !plain_size(copied)) {
         return Failure("Moved and copied storage sessions must survive their parent");
     }
 
@@ -590,6 +686,48 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
     return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
 }
 
+bool CheckIpcTrace(const std::string& lines) {
+    std::istringstream events(lines);
+    bool service = false;
+    bool command = false;
+    for (std::string line; std::getline(events, line);) {
+        const auto event = nlohmann::json::parse(line);
+        if (event.value("issue", "") == "unknown_service") {
+            service = event.at("service") == "sm:" && event.at("command") == 1 &&
+                      event.at("requested_service") == "fs:" && event.at("service_result") == "0xe15" &&
+                      event.at("backtrace").size() >= 1;
+        }
+        if (event.value("issue", "") == "unknown_command" && event.at("command") == 0x123) {
+            command = event.at("service") == "appletOE/ICommonStateGetter" && event.at("protocol") == "cmif" &&
+                      event.contains("domain_object") && event.at("backtrace").size() >= 1;
+        }
+    }
+    return service && command;
+}
+
+BiwaNsoResult RequestMissingService(BiwaCpu* cpu, BiwaNsoContext* context) {
+    constexpr char name[] = "sm:";
+    cpu->x[1] = cpu->sp - sizeof(name);
+    if (!context->write(context->state, cpu->x[1], name, sizeof(name)) ||
+        biwa_nso_svc(cpu, context, kConnectToNamedPort) != BIWA_NSO_OK || cpu->x[0] != 0) {
+        return BIWA_NSO_MEMORY_FAULT;
+    }
+    const auto handle = cpu->x[1];
+    const auto send = [&](std::span<const std::uint32_t> packet) {
+        if (!context->write(context->state, cpu->tpidrro_el0, packet.data(), packet.size_bytes())) {
+            return BIWA_NSO_MEMORY_FAULT;
+        }
+        cpu->x[0] = handle;
+        return biwa_nso_svc(cpu, context, kSendSyncRequest);
+    };
+    if (send(kRegister) != BIWA_NSO_OK || cpu->x[0] != 0) {
+        return BIWA_NSO_MEMORY_FAULT;
+    }
+    auto request = kGetSet;
+    request[8] = 0x3a7366;  // fs:
+    return send(request);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -604,13 +742,33 @@ int main(int argc, char** argv) {
         .run_main_initializers = false, .identity = {.thread_handle = 0x10000}, .settings_language_code = "de-DE",
     };
     // Run twice to cover independent process state even when the first run leaves open handles.
+    std::ostringstream trace;
     for (int run = 0; run < 2; ++run) {
+        options.trace_output = run == 0 ? &trace : nullptr;
         const auto boot = biwa::runtime::BootNso(argv[1], program, options);
         if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
             std::cerr << "The IPC sequence must reach ExitProcess\n";
             return 1;
         }
     }
+    if (!CheckIpcTrace(trace.str())) {
+        std::cerr << "The IPC trace must identify missing services and domain commands\n";
+        return 1;
+    }
+    const BiwaNsoBlock missing_entry{0, RequestMissingService};
+    program.blocks = &missing_entry;
+    std::ostringstream diagnostics;
+    auto strict = options;
+    strict.strict_ipc = true;
+    strict.diagnostic_output = &diagnostics;
+    const auto stopped = biwa::runtime::BootNso(argv[1], program, strict);
+    if (!stopped || stopped->result != BIWA_NSO_HOST_CALLBACK_FAILED || stopped->svc != kSendSyncRequest ||
+        !diagnostics.str().contains("sm: command 0x1 (1) for \"fs:\"") ||
+        !diagnostics.str().contains("Guest backtrace")) {
+        std::cerr << "Strict IPC must stop and report the missing service\n";
+        return 1;
+    }
+    program.blocks = &entry;
     const std::array<std::string_view, 3> invalid_codes{"", "abcdefgh", std::string_view("a\0b", 3)};
     for (const auto code : invalid_codes) {
         options.settings_language_code = code;
@@ -632,14 +790,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::uint64_t image_size = romfs->size();
+    std::ostringstream missing_image_trace;
     for (const bool has_image : {false, true}) {
         options.romfs_image = has_image ? std::filesystem::path(argv[2]) : std::filesystem::path{};
         options.port_data = has_image ? &image_size : nullptr;
+        options.trace_output = has_image ? nullptr : &missing_image_trace;
         const auto boot = biwa::runtime::BootNso(argv[1], program, options);
         if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
             std::cerr << "The filesystem sequence must reach ExitProcess\n";
             return 1;
         }
+    }
+    if (!missing_image_trace.str().contains("\"issue\":\"missing_romfs\"")) {
+        std::cerr << "The IPC trace must identify the missing RomFS request\n";
+        return 1;
     }
     options.romfs_image /= "romfs.bin";  // The configured path already names a file.
     const auto missing = biwa::runtime::BootNso(argv[1], program, options);

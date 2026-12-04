@@ -74,11 +74,31 @@ BiwaNsoResult NvnFrame::Invoke(BiwaCpu* cpu, BiwaNsoContext* context) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     const std::lock_guard lock(self->mutex_);
+    BiwaNsoResult result = BIWA_NSO_HOST_CALLBACK_FAILED;
     try {
-        return (self->*handler)(*cpu, *context);
+        result = (self->*handler)(*cpu, *context);
     } catch (const std::bad_alloc&) {
         self->failure_.emplace(Errc::kIo, "NVN graphics allocation failed");
-        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    if (context->trace_nvn && (result != BIWA_NSO_OK ||
+                               (context->trace_nvn_calls && handler != &NvnFrame::GetProcAddress))) {
+        const auto procedures = Procedures();
+        const auto proc = std::ranges::find(procedures, &Invoke<handler>, &Procedure::invoke);
+        if (proc != procedures.end()) {
+            self->TraceCall(*cpu, *context, proc->name.data(), result);
+        }
+    }
+    return result;
+}
+
+void NvnFrame::TraceCall(const BiwaCpu& cpu, BiwaNsoContext& context, const char* name, BiwaNsoResult result) const {
+    if (result == BIWA_NSO_OK) {
+        context.trace_nvn(&cpu, &context, name, nullptr, false);
+    } else if (result == BIWA_NSO_MEMORY_FAULT) {
+        const auto issue = std::format("guest memory fault at {:#x}", context.fault_address);
+        context.trace_nvn(&cpu, &context, name, issue.c_str(), false);
+    } else {
+        context.trace_nvn(&cpu, &context, name, failure_ ? failure_->message().c_str() : "graphics callback failed", false);
     }
 }
 
@@ -184,7 +204,11 @@ BiwaNsoResult NvnFrame::Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     const std::lock_guard lock(self->mutex_);
-    return self->Lookup(*cpu, *context, cpu->x[0], true);
+    const auto result = self->Lookup(*cpu, *context, cpu->x[0], true);
+    if (context->trace_nvn && result != BIWA_NSO_OK) {
+        self->TraceCall(*cpu, *context, "nvnBootstrapLoader", result);
+    }
+    return result;
 }
 
 BiwaNsoResult NvnFrame::Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap) {
@@ -205,6 +229,9 @@ BiwaNsoResult NvnFrame::Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint6
             const auto procedures = bootstrap ? Procedures().first(1) : Procedures();
             const auto it = std::ranges::find(procedures, std::string_view(name.data(), i), &Procedure::name);
             cpu.x[0] = it == procedures.end() ? 0 : context.thunk_base + 4 * (it - procedures.begin());
+            if (context.trace_nvn && (cpu.x[0] == 0 || context.trace_nvn_calls)) {
+                context.trace_nvn(&cpu, &context, name.data(), cpu.x[0] == 0 ? "procedure is unavailable" : nullptr, true);
+            }
             return BIWA_NSO_OK;
         }
     }

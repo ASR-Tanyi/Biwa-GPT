@@ -50,7 +50,7 @@ target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
 add_library(biwa_boot STATIC src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
-    src/runtime/src/threads.cpp)
+    src/runtime/src/threads.cpp src/runtime/src/trace.cpp)
 set_source_files_properties(src/runtime/src/memory.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
 target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64 biwa_nx Threads::Threads)
 
@@ -201,6 +201,7 @@ if(TARGET biwa_nsp_fixture)
     add_custom_command(OUTPUT "${biwa_base_nsp}" "${biwa_update_nsp}" "${biwa_synthetic_keys}"
         BYPRODUCTS "${biwa_frame_nsp_dir}/damaged.nsp" "${biwa_frame_nsp_dir}/romfs.expected"
                    "${biwa_frame_nsp_dir}/code-only.nsp" "${biwa_frame_nsp_dir}/foreign.nsp"
+                   "${biwa_frame_nsp_dir}/main.npdm"
                    "${biwa_frame_nsp_dir}/update-romfs.expected" "${biwa_frame_nsp_dir}/update-main.expected"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${biwa_frame_nsp_dir}"
         COMMAND biwa_nsp_fixture "${biwa_frame_fixture}" "${biwa_frame_nsp_dir}"
@@ -220,6 +221,8 @@ install(FILES ports/homebrew/libnx-probe/main.c ports/homebrew/libnx-probe/port.
     ports/homebrew/libnx-probe/threads.c ports/homebrew/libnx-probe/window.c
     DESTINATION ports/homebrew/libnx-probe)
 install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
+install(FILES ports/retail/echoes-of-wisdom/port.json ports/retail/echoes-of-wisdom/port.cpp
+    DESTINATION ports/retail/echoes-of-wisdom)
 install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)
 install(FILES "${biwa_frame_fixture}" DESTINATION examples/first-frame/exefs RENAME main)
 

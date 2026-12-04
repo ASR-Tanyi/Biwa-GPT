@@ -3,7 +3,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -22,6 +21,7 @@ inline constexpr std::uint64_t kBootStackPageSize = 4096;
 inline constexpr std::uint64_t kMaxBootStackSize = 64 * UINT64_C(1024) * 1024;
 inline constexpr std::size_t kGuestTlrSize = 0x200;
 inline constexpr std::size_t kGuestTlrHandleOffset = 0x110;
+inline constexpr std::uint64_t kGuestApplicationCoreMask = 0x7;  // Horizon application cores 0 through 2.
 
 struct BootImport {
     std::string_view symbol;
@@ -68,6 +68,9 @@ struct BootOptions {
     std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
     bool fastmem = false;  // Reserve the guest window before loading any images.
     bool cooperative_threads = false;  // Deterministic single-host-thread execution for tests.
+    std::ostream* diagnostic_output = nullptr;  // Human-readable guest call sites and backtraces.
+    std::ostream* trace_output = nullptr;  // One JSON object per line, including successful calls.
+    bool strict_ipc = false;  // Stop on an unknown service, command, or unsupported HIPC layout.
 };
 
 struct BootReport {
@@ -87,6 +90,7 @@ inline constexpr std::uint32_t kMainThreadHandle = 0x40;
 inline constexpr std::uint32_t kCurrentThreadHandle = 0xffff8000;
 inline constexpr std::uint32_t kCurrentProcessHandle = 0xffff8001;
 inline constexpr std::uint16_t kSvcExitProcess = 0x07;
+inline constexpr std::uint16_t kSvcBreak = 0x26;
 
 Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaNsoProgram& program,
                                  std::uint64_t base);

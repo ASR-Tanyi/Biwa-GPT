@@ -67,6 +67,14 @@ __attribute__((noinline, cold)) uint32_t biwa_fp_compare_exact(uint32_t fpcr, ui
                                                              bool signal, SemVector a, SemVector b);
 __attribute__((noinline, cold)) SemVector biwa_fp_convert_exact(uint32_t fpcr, uint32_t* fpsr, unsigned from,
                                                               unsigned to, unsigned lanes, SemVector a);
+__attribute__((noinline, cold)) SemVector biwa_fp_fma_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl,
+                                                          bool negate_product, bool negate_addend,
+                                                          SemVector n, SemVector m, SemVector a);
+__attribute__((noinline, cold)) SemVector biwa_fp_from_integer_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl,
+                                                                   uint64_t value, unsigned bits, bool is_unsigned);
+__attribute__((noinline, cold)) uint64_t biwa_fp_to_integer_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl,
+                                                                SemVector value, unsigned rounding, unsigned bits,
+                                                                bool is_unsigned);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "title_id": "01008cf01baac000",
+  "revisions": [
+    {
+      "version": "eow-9f221e1a",
+      "modules": {
+        "main": {
+          "build_id": "9f221e1afa65ba5443e955158ab97da871e5e41f000000000000000000000000",
+          "sha256": "f180cb64ad2b801a8519462a49ce6dc79beeb17964347611f7acfc51c19cda2f",
+          "fallback_on_unsupported": true,
+          "lift": "selected",
+          "entry": "0x360b70"
+        },
+        "rtld": {
+          "build_id": "7ad52a1ced5e59626eb0e863b00169b0c0254611000000000000000000000000",
+          "sha256": "f4844ac21032c9c749014863a0da7ff7abee45b0c1929e8fe2ccdf002f2d851a",
+          "fallback_on_unsupported": true
+        },
+        "subsdk0": {
+          "build_id": "d6ad4f66925e3458f012915646501b4d46ed9508000000000000000000000000",
+          "sha256": "475a3c89ec86b1968ed3783281ae36f0ee4416351d59fdb29d75ca81f5099cf9",
+          "fallback_on_unsupported": true,
+          "lift": "selected",
+          "entry": "0x10"
+        },
+        "subsdk1": {
+          "build_id": "a4108e77b80cd0a9221b085a8e2c42d4efaad583000000000000000000000000",
+          "sha256": "25fb20a51d992525c6dfdf043e2c9e45b99a806686b2bcbbef2506c0b58b6158",
+          "fallback_on_unsupported": true,
+          "lift": "selected",
+          "entry": "0x20"
+        },
+        "sdk": {
+          "build_id": "aa65d75ae1f61b1a2276f52a59f07d42836000a9000000000000000000000000",
+          "sha256": "797019ba22ea8a18a96784817a59f6aa03ad274d8af3adb7fa822acffb2bd015",
+          "fallback_on_unsupported": true,
+          "lift": "selected",
+          "entry": "0x110dd0"
+        }
+      },
+      "takeovers": [
+        {
+          "module": "sdk",
+          "offset": "0x468550",
+          "callback": "biwa_port_initialize_graphics",
+          "with_context": true
+        }
+      ],
+      "runtime": {
+        "boot_rtld": true,
+        "max_blocks": 200000000
+      }
+    }
+  ]
+}

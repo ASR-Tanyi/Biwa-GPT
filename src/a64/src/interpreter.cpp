@@ -1903,17 +1903,10 @@ StepResult System(BiwaCpu& cpu, Op op, std::uint32_t word) {
             return StepResult::kBreakpoint;
         case Op::HINT:  // every hint Biwa does not name is a NOP on ARMv8.0 (PAC, BTI, ESB, ...)
         case Op::NOP:
-        case Op::YIELD:
         case Op::WFE:
         case Op::WFI:
         case Op::SEV:
         case Op::SEVL:
-            return StepResult::kOk;
-        case Op::DSB:
-        case Op::DMB:
-            sem_barrier((word >> 8) & 15);
-            return StepResult::kOk;
-        case Op::ISB:
             return StepResult::kOk;
         case Op::CLREX:
             sem_clrex(&cpu);

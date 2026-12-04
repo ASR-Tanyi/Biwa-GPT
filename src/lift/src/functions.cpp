@@ -745,7 +745,9 @@ Analysis Analyze(const Module& module, const std::vector<Entry>& seeds, const An
     std::vector<std::uint64_t> work;
     for (const Entry& seed : seeds) {
         if (code.Contains(seed.address) && entries.try_emplace(seed.address, seed).second) {
-            work.push_back(seed.address);
+            if (hints.discover_entries) {
+                work.push_back(seed.address);
+            }
         }
     }
     // Find every entry first, so that the final pass knows them all when it tells a branch from

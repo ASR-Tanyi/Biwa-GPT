@@ -32,7 +32,13 @@ constexpr auto kOutOfMemory = KernelResult(104);
 constexpr auto kOutOfHandles = KernelResult(105);
 constexpr auto kInvalidPriority = KernelResult(112);
 constexpr auto kInvalidCoreId = KernelResult(113);
+constexpr auto kInvalidCombination = KernelResult(116);
+constexpr std::int32_t kProcessCore = 0;
+constexpr std::int32_t kAnyCore = -1;
+constexpr std::int32_t kUseProcessCore = -2;
+constexpr std::int32_t kKeepIdealCore = -3;
 constexpr auto kTimedOut = KernelResult(117);
+constexpr auto kCancelled = KernelResult(118);
 constexpr auto kOutOfRange = KernelResult(119);
 constexpr auto kInvalidState = KernelResult(125);
 
@@ -151,7 +157,8 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     const auto argument = cpu.x[2];
     const auto sp = cpu.x[3];
     const auto priority = static_cast<std::uint32_t>(cpu.x[4]);
-    const auto core = static_cast<std::int32_t>(cpu.x[5]);
+    const auto requested_core = static_cast<std::int32_t>(cpu.x[5]);
+    const auto core = requested_core == kUseProcessCore ? kProcessCore : requested_core;
     cpu.x[1] = 0;
     if (entry % 4 != 0 || sp % 16 != 0 || sp < 16 ||
         !memory_.CanAccess(entry, 4, GuestAccess::kExecute) || !memory_.CanAccess(sp - 16, 16, GuestAccess::kWrite)) {
@@ -160,7 +167,7 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     if (priority > 63) {
         return Complete(cpu, kInvalidPriority);
     }
-    if (core < -2 || core > 3) {
+    if (core < kAnyCore || core > 2) {
         return Complete(cpu, kInvalidCoreId);
     }
     if (next_handle_ == threads_.front().handle) {
@@ -208,9 +215,12 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     thread.handle = next_handle_++;
     thread.handle_open = true;
     thread.priority = priority;
+    thread.ideal_core = core;
+    thread.affinity_mask = core == kAnyCore ? kGuestApplicationCoreMask : UINT64_C(1) << core;
     thread.state = State::kCreated;
     thread.deadline = Clock::time_point::max();
     thread.join_count = 0;
+    thread.cancel_pending = false;
     thread.owner = this;
     thread.cpu->pc = entry;
     thread.cpu->sp = sp;
@@ -218,6 +228,33 @@ BiwaNsoResult GuestThreads::Create(BiwaCpu& cpu) {
     thread.cpu->x[30] = cpu.thread->return_pc;
     thread.cpu->tpidrro_el0 = tlr;
     cpu.x[1] = thread.handle;
+    return Complete(cpu, 0);
+}
+
+BiwaNsoResult GuestThreads::SetCoreMask(Thread& thread) {
+    auto& cpu = *thread.cpu;
+    const auto handle = static_cast<std::uint32_t>(cpu.x[0]);
+    auto* target = handle == kCurrentThreadHandle ? &thread : Find(handle);
+    if (!target) {
+        return Complete(cpu, kResultInvalidHandle);
+    }
+    auto core = static_cast<std::int32_t>(cpu.x[1]);
+    auto mask = cpu.x[2];
+    if (core == kUseProcessCore) {
+        core = kProcessCore;
+        mask = UINT64_C(1) << core;
+    } else if (core == kKeepIdealCore) {
+        core = target->ideal_core;
+    }
+    if (core < kAnyCore || core > 2 || (mask & ~kGuestApplicationCoreMask) != 0) {
+        return Complete(cpu, kInvalidCoreId);
+    }
+    if (mask == 0 || (core >= 0 && (mask & (UINT64_C(1) << core)) == 0)) {
+        return Complete(cpu, kInvalidCombination);
+    }
+    // Horizon stores the virtual affinity independently of the host scheduler.
+    target->ideal_core = core;
+    target->affinity_mask = mask;
     return Complete(cpu, 0);
 }
 
@@ -275,14 +312,14 @@ BiwaNsoResult GuestThreads::Wait(Thread& thread, const Ipc& ipc, std::unique_loc
         return Complete(cpu, kResultInvalidPointer);
     }
     // IPC lookup uses its own lock. Keep it outside the synchronization critical section.
-    std::array<bool, kMaxWaitHandles> idle{};
+    std::array<std::optional<bool>, kMaxWaitHandles> events{};
     lock.unlock();
     for (std::size_t i = 0; i < count; ++i) {
-        idle[i] = ipc.IsIdleEvent(handles[i]);
+        events[i] = ipc.EventState(handles[i]);
     }
     lock.lock();
     for (std::size_t i = 0; i < count; ++i) {
-        if (idle[i]) {
+        if (events[i]) {
             thread.joins[i] = kIdleEvent;
             continue;
         }
@@ -294,7 +331,8 @@ BiwaNsoResult GuestThreads::Wait(Thread& thread, const Ipc& ipc, std::unique_loc
         thread.joins[i] = static_cast<std::uint8_t>(it - threads_.begin());
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (thread.joins[i] != kIdleEvent && threads_[thread.joins[i]].state == State::kExited) {
+        if (events[i].value_or(false) ||
+            (thread.joins[i] != kIdleEvent && threads_[thread.joins[i]].state == State::kExited)) {
             cpu.x[1] = i;
             return Complete(cpu, 0);
         }
@@ -302,6 +340,9 @@ BiwaNsoResult GuestThreads::Wait(Thread& thread, const Ipc& ipc, std::unique_loc
     cpu.x[1] = 0;
     if (delay == 0) {
         return Complete(cpu, kTimedOut);
+    }
+    if (std::exchange(thread.cancel_pending, false)) {
+        return Complete(cpu, kCancelled);
     }
     thread.join_count = count;
     thread.state = State::kJoin;
@@ -541,8 +582,27 @@ BiwaNsoResult GuestThreads::CallLocked(Thread& thread, std::uint16_t svc, const 
             cpu.x[1] = target ? target->priority : 0;
             return Complete(cpu, target ? 0 : kResultInvalidHandle);
         }
+        case 0x0f:  // SetThreadCoreMask
+            return SetCoreMask(thread);
+        case 0x10:  // GetCurrentProcessorNumber
+            return Complete(cpu, static_cast<std::uint32_t>(thread.ideal_core >= 0 ? thread.ideal_core
+                                                        : std::countr_zero(thread.affinity_mask)));
         case 0x18:  // WaitSynchronization
             return Wait(thread, ipc, lock);
+        case 0x19: {  // CancelSynchronization
+            const auto handle = static_cast<std::uint32_t>(cpu.x[0]);
+            auto* target = handle == kCurrentThreadHandle ? &thread : Find(handle);
+            if (!target) {
+                return Complete(cpu, kResultInvalidHandle);
+            }
+            WakeReady();
+            if (target->state == State::kJoin) {
+                Wake(*target, kCancelled);
+            } else {
+                target->cancel_pending = true;
+            }
+            return Complete(cpu, 0);
+        }
         case 0x1a:  // ArbitrateLock
             return Lock(thread);
         case 0x1b: {  // ArbitrateUnlock

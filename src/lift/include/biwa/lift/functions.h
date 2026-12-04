@@ -66,6 +66,7 @@ struct Analysis {
 struct AnalysisHints {
     std::vector<Range> data_ranges;  // Aligned, sorted ranges in .text that contain data.
     std::map<std::uint64_t, std::vector<std::uint64_t>> jump_tables;  // BR offset to its verified targets.
+    bool discover_entries = true;  // Discover callees and other entry points outside the supplied seeds.
 };
 
 // Recursive descent from `seeds` (docs/design/04-cpu-recompiler.md, "Analysis: finding

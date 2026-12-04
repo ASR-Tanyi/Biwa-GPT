@@ -133,7 +133,9 @@ bool Compare(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_
                      biwa::a64::Step(reference, kReturn) == StepResult::kOk;
     sem_fp_fold(&reference);
     biwa_fp_restore(&host_fp);
-    if (!ran || !SameCpu(compiled, reference) || arena.bytes != output) {
+    const bool scalar_integer_conversion = (word & UINT32_C(0x7f20fc00)) == UINT32_C(0x1e200000);
+    if (!ran || !SameCpu(compiled, reference) || arena.bytes != output ||
+        (scalar_integer_conversion && compiled.fpsr != reference.fpsr)) {
         return false;
     }
     if (memory) {

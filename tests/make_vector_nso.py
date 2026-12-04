@@ -120,6 +120,25 @@ def memory_words(rng):
 
 
 def fp_words(rng):
+    for dbl in range(2):
+        for sample in range(8):
+            d, n = code_registers(rng, sample)
+            yield 0x1E204000 | (dbl << 22) | (n << 5) | d  # FMOV (register)
+            yield 0x1E201000 | (dbl << 22) | (rng.randrange(256) << 13) | d  # FMOV (immediate)
+    for form in (0x1F000000, 0x1F008000, 0x1F200000, 0x1F208000):  # FMADD, FMSUB, FNMADD, FNMSUB
+        for dbl in range(2):
+            for sample in range(8):
+                d, n = code_registers(rng, sample)
+                m = d if sample % 2 == 0 else rng.randrange(32)
+                a = n if sample % 2 else rng.randrange(32)
+                yield form | (dbl << 22) | (m << 16) | (a << 10) | (n << 5) | d
+    # Scalar integer conversions, including XZR/WZR destinations on FP-to-integer forms.
+    for opc in (0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 24, 25):
+        for sf in range(2):
+            for dbl in range(2):
+                for sample in range(4):
+                    d, n = code_registers(rng, sample)
+                    yield 0x1E200000 | (opc << 16) | (sf << 31) | (dbl << 22) | (n << 5) | d
     # FADD, FSUB, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, then register compares.
     scalar = (0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800,
               0x1E204800, 0x1E205800, 0x1E206800, 0x1E207800,

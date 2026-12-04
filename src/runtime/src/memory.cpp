@@ -25,6 +25,7 @@ namespace biwa::runtime {
 namespace {
 
 constexpr std::uint64_t kPageSize = 4096;
+constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 // CTR_EL0.ERG on Cortex-A57 encodes 16 words per reservation granule.
 constexpr std::uint64_t kReservationGranule = 64;
 
@@ -147,6 +148,11 @@ bool GuestMemory::OverlapsMappings(std::uint64_t begin, std::uint64_t end) const
 Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess access,
                         std::span<const std::byte> initial, GuestMemoryType type) {
     const auto lock = Lock();
+    return MapLocked(address, size, access, initial, type);
+}
+
+Status GuestMemory::MapLocked(std::uint64_t address, std::uint64_t size, GuestAccess access,
+                             std::span<const std::byte> initial, GuestMemoryType type) {
     const auto prefix = BackingPrefix(address);
     if (size == 0 || !ContainsRange(address, size) || size > std::vector<std::byte>{}.max_size() - prefix ||
         initial.size() > size) {
@@ -184,13 +190,21 @@ Status GuestMemory::Map(std::uint64_t address, std::uint64_t size, GuestAccess a
 bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryType type) {
     const auto lock = Lock();
     const auto region = regions_.find(address);
-    if (region == regions_.end() || region->second.type != type || region->second.end - address != size) {
+    if (region == regions_.end() || region->second.type != type || region->second.end - address != size ||
+        region->second.stack_alias || Find(address, size, GuestAccess::kNone) == regions_.end()) {
         return false;
     }
+    UnmapLocked(region);
+    return true;
+}
+
+void GuestMemory::UnmapLocked(Regions::iterator region) {
+    const auto address = region->first;
+    const auto end = region->second.end;
+    const auto size = end - address;
     InvalidateReservations(address, size);
     ClearFastmemCache();
     if (window_ && region->second.backed) {
-        const auto end = address + size;
         const auto first_page = std::min(end, PageUp(address));
         const auto after_pages = std::max(first_page, PageDown(end));
         // Preserve neighboring regions sharing the ends of this span.
@@ -199,7 +213,6 @@ bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryTy
         std::memset(window_.get() + after_pages, 0, end - after_pages);
     }
     regions_.erase(region);
-    return true;
 }
 
 Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
@@ -225,6 +238,12 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
     const auto new_end = base + size;
     if (old_end == new_end) {
         return base;
+    }
+    if (new_end < old_end) {
+        const auto next_alias = stack_aliases_.lower_bound(old_end);
+        if (next_alias != stack_aliases_.begin() && std::prev(next_alias)->second.source_end > new_end) {
+            return std::nullopt;
+        }
     }
     const bool inserted = region == regions_.end();
     try {
@@ -325,13 +344,79 @@ GuestMapping GuestMemory::Query(std::uint64_t address) const {
         const auto region = std::prev(next);
         const auto& info = region->second;
         if (address < info.end) {
-            return {region->first, info.end - region->first, info.access, info.type, info.attributes};
+            return VisibleMapping(region, address);
         }
         start = info.end;
     }
     // An unmapped tail extends to the end of the guest address space.
     const auto end = next == regions_.end() ? address_limit_ : next->first;
     return {start, end - start, GuestAccess::kNone, GuestMemoryType::kUnmapped};
+}
+
+GuestProtectionResult GuestMemory::MapStack(std::uint64_t destination, std::uint64_t source, std::size_t size) {
+    const auto lock = Lock();
+    if (size == 0 || (source | destination | size) % kPageSize != 0 || !ContainsRange(destination, size)) {
+        return GuestProtectionResult::kInvalidRange;
+    }
+    const auto origin = Find(source, size, kReadWrite);
+    if (origin == regions_.end() || origin->second.attributes != 0 ||
+        (origin->second.type != GuestMemoryType::kHeap && origin->second.type != GuestMemoryType::kCodeData)) {
+        return GuestProtectionResult::kInvalidRange;
+    }
+    const auto bytes = std::span(Backing(origin) + (source - origin->first), size);
+    // A borrowed range is inaccessible at its source, so only its stack mapping can modify the bytes.
+    try {
+        stack_aliases_.emplace(source, StackAlias{source + size, destination});
+        if (const auto status = MapLocked(destination, size, kReadWrite, bytes, GuestMemoryType::kStack); !status) {
+            stack_aliases_.erase(source);
+            return status.error().code() == Errc::kIo ? GuestProtectionResult::kOutOfMemory
+                                                     : GuestProtectionResult::kInvalidRange;
+        }
+    } catch (const std::bad_alloc&) {
+        stack_aliases_.erase(source);
+        return GuestProtectionResult::kOutOfMemory;
+    }
+    regions_.find(destination)->second.stack_alias = true;
+    InvalidateReservations(source, size);
+    ClearFastmemCache();
+    return GuestProtectionResult::kOk;
+}
+
+bool GuestMemory::UnmapStack(std::uint64_t destination, std::uint64_t source, std::size_t size) {
+    const auto lock = Lock();
+    const auto alias = stack_aliases_.find(source);
+    if (alias == stack_aliases_.end() || alias->second.destination != destination ||
+        alias->second.source_end - source != size) {
+        return false;
+    }
+    const auto original = std::prev(regions_.upper_bound(source));
+    const auto stack = regions_.find(destination);
+    auto* const restore = const_cast<std::byte*>(Backing(original)) + (source - original->first);
+    std::memcpy(restore, Backing(stack), size);
+    UnmapLocked(stack);
+    stack_aliases_.erase(alias);
+    return true;
+}
+
+GuestMapping GuestMemory::VisibleMapping(Regions::const_iterator region, std::uint64_t address) const {
+    const auto& info = region->second;
+    auto begin = region->first;
+    auto end = info.end;
+    if (!stack_aliases_.empty()) {
+        const auto next = stack_aliases_.upper_bound(address);
+        if (next != stack_aliases_.begin()) {
+            const auto previous = std::prev(next);
+            const auto borrowed_end = previous->second.source_end;
+            if (address < borrowed_end) {
+                return {previous->first, borrowed_end - previous->first, GuestAccess::kNone, info.type, kIsBorrowed};
+            }
+            begin = std::max(begin, borrowed_end);
+        }
+        if (next != stack_aliases_.end()) {
+            end = std::min(end, next->first);
+        }
+    }
+    return {begin, end - begin, info.access, info.type, info.attributes};
 }
 
 std::uint64_t GuestMemory::AccessibleBytes() const {
@@ -341,6 +426,9 @@ std::uint64_t GuestMemory::AccessibleBytes() const {
         if (region.access != GuestAccess::kNone) {
             size += region.end - address;
         }
+    }
+    for (const auto& [source, alias] : stack_aliases_) {
+        size -= alias.source_end - source;
     }
     return size;
 }
@@ -356,6 +444,12 @@ GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, st
     if (address >= info.end || size > info.end - address ||
         (static_cast<unsigned>(info.access) & static_cast<unsigned>(access)) != static_cast<unsigned>(access)) {
         return regions_.end();
+    }
+    if (!stack_aliases_.empty()) {
+        const auto view = VisibleMapping(region, address);
+        if (view.attributes == kIsBorrowed || size > view.address + view.size - address) {
+            return regions_.end();
+        }
     }
     return region;
 }
@@ -378,7 +472,8 @@ bool GuestMemory::CacheFastmem(std::uint64_t address, std::size_t size, bool wri
     if (region == regions_.end()) {
         return false;
     }
-    (writable ? fastmem_.writable : fastmem_.readable) = {region->first, region->second.end};
+    const auto view = VisibleMapping(region, address);
+    (writable ? fastmem_.writable : fastmem_.readable) = {view.address, view.address + view.size};
     return true;
 }
 

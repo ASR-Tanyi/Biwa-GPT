@@ -25,6 +25,7 @@
 #include "biwa/nx/storage.h"
 #include "horizon_result.h"
 #include "ipc.h"
+#include "trace.h"
 #include "threads.h"
 
 namespace biwa::runtime {
@@ -34,6 +35,8 @@ using a64::Op;
 
 constexpr std::uint64_t kAddressSpaceSize = UINT64_C(1) << 39;
 constexpr std::uint64_t kStackTop = UINT64_C(0x7fff010000);
+constexpr std::uint64_t kStackRegionSize = UINT64_C(2) * 1024 * 1024 * 1024;
+constexpr std::uint64_t kStackRegionBase = kStackTop - kStackRegionSize;
 constexpr std::uint64_t kThreadLocalPage = UINT64_C(0x7fff020000);
 constexpr std::uint64_t kPageSize = 4096;
 constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
@@ -44,6 +47,8 @@ constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
 constexpr std::uint16_t kSvcSetHeapSize = 0x01;
 constexpr std::uint16_t kSvcSetMemoryPermission = 0x02;
 constexpr std::uint16_t kSvcSetMemoryAttribute = 0x03;
+constexpr std::uint16_t kSvcMapMemory = 0x04;
+constexpr std::uint16_t kSvcUnmapMemory = 0x05;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcMapSharedMemory = 0x13;
 constexpr std::uint16_t kSvcUnmapSharedMemory = 0x14;
@@ -59,6 +64,7 @@ constexpr std::uint32_t kResultInvalidAddress = KernelResult(102);
 constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
 constexpr std::uint32_t kResultInvalidCurrentMemory = KernelResult(106);
 constexpr std::uint32_t kResultInvalidNewMemoryPermission = KernelResult(108);
+constexpr std::uint32_t kResultInvalidMemoryRegion = KernelResult(110);
 constexpr std::uint32_t kResultInvalidCombination = KernelResult(116);
 constexpr std::uint32_t kResultInvalidEnumValue = KernelResult(120);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
@@ -68,18 +74,21 @@ struct Execution {
     const BootOptions& options;
     std::uint64_t total_memory;
     Ipc ipc;
+    GuestTrace trace;
     BiwaNsoControl control;
     std::mutex state_mutex;
-    std::mutex debug_mutex;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
     std::size_t interpreted = 0;
     std::chrono::steady_clock::time_point counter_start = std::chrono::steady_clock::now();
+    std::int64_t clock_epoch = std::chrono::floor<std::chrono::seconds>(
+        std::chrono::system_clock::now()).time_since_epoch().count();
     std::optional<std::array<std::uint64_t, 4>> entropy;
     struct Stop {
         BiwaCpu cpu;
         BiwaNsoResult result;
         std::uint64_t fault_address;
         std::uint16_t svc;
+        bool diagnosed;
     };
     std::optional<Stop> worker_stop;
     std::exception_ptr worker_error;
@@ -89,6 +98,7 @@ struct Execution {
 struct DispatchState {
     Execution& execution;
     const BiwaCpu* owner;
+    bool diagnosed = false;
 };
 
 DispatchState& Dispatch(void* state) { return *static_cast<DispatchState*>(state); }
@@ -173,6 +183,33 @@ BiwaNsoResult SetHeapSize(BiwaCpu& cpu, GuestMemory& memory) {
     return BIWA_NSO_OK;
 }
 
+std::uint32_t MapStack(const BiwaCpu& cpu, GuestMemory& memory, bool unmap) {
+    const auto destination = cpu.x[0];
+    const auto source = cpu.x[1];
+    const auto size = cpu.x[2];
+    if ((source | destination) % kPageSize != 0) {
+        return kResultInvalidAddress;
+    }
+    if (size == 0 || size % kPageSize != 0) {
+        return kResultInvalidSize;
+    }
+    if (!nx::RangeFits(source, size, kAddressSpaceSize) || size > UINT64_MAX - destination) {
+        return kResultInvalidCurrentMemory;
+    }
+    if (destination < kStackRegionBase || !nx::RangeFits(destination, size, kStackTop)) {
+        return kResultInvalidMemoryRegion;
+    }
+    if (unmap) {
+        return memory.UnmapStack(destination, source, size) ? 0 : kResultInvalidCurrentMemory;
+    }
+    switch (memory.MapStack(destination, source, size)) {
+        case GuestProtectionResult::kOk: return 0;
+        case GuestProtectionResult::kInvalidRange: return kResultInvalidCurrentMemory;
+        case GuestProtectionResult::kOutOfMemory: return kResultOutOfMemory;
+    }
+    return kResultInvalidCurrentMemory;
+}
+
 BiwaNsoResult QueryMemory(BiwaCpu& cpu, GuestMemory& memory) {
     const auto mapping = memory.Query(cpu.x[2]);
     const SvcMemoryInfo output{
@@ -253,6 +290,7 @@ std::uint32_t OutputDebugString(const GuestMemory& memory, std::ostream* output,
 }
 
 enum class InfoType : std::uint32_t {
+    kCoreMask = 0,
     kAliasRegionAddress = 2,
     kAliasRegionSize = 3,
     kHeapRegionAddress = 4,
@@ -264,6 +302,7 @@ enum class InfoType : std::uint32_t {
     kAslrRegionSize = 13,
     kStackRegionAddress = 14,
     kStackRegionSize = 15,
+    kSystemResourceSizeTotal = 16,
     kProgramId = 18,
     kTotalNonSystemMemorySize = 21,
     kUsedNonSystemMemorySize = 22,
@@ -272,10 +311,13 @@ enum class InfoType : std::uint32_t {
 
 std::optional<std::uint64_t> ProcessInfoValue(InfoType type, const Execution& execution) {
     switch (type) {
+        case InfoType::kCoreMask:
+            return kGuestApplicationCoreMask;
         case InfoType::kAliasRegionAddress:
         case InfoType::kAliasRegionSize:
         case InfoType::kAliasRegionExtraSize:
         case InfoType::kAslrRegionAddress:
+        case InfoType::kSystemResourceSizeTotal:  // There is no separate guest system resource pool.
             return 0;
         case InfoType::kHeapRegionAddress:
             return execution.options.heap_base;
@@ -290,9 +332,9 @@ std::optional<std::uint64_t> ProcessInfoValue(InfoType type, const Execution& ex
         case InfoType::kAslrRegionSize:
             return kAddressSpaceSize;
         case InfoType::kStackRegionAddress:
-            return kStackTop - execution.options.stack_size;
+            return kStackRegionBase;
         case InfoType::kStackRegionSize:
-            return execution.options.stack_size;
+            return kStackRegionSize;
         case InfoType::kProgramId:
             return execution.options.identity.program_id;
         case InfoType::kRandomEntropy:
@@ -341,8 +383,35 @@ BiwaNsoResult GetInfo(BiwaCpu& cpu, Execution& execution) {
     return BIWA_NSO_OK;
 }
 
-std::uint32_t MapHidMemory(const BiwaCpu& cpu, Execution& execution, bool unmap) {
-    if (!execution.ipc.IsHidSharedMemory(static_cast<std::uint32_t>(cpu.x[0]))) {
+// time:u publishes double-buffered clock contexts. The snapshot stays valid as guest CNT[P]CT advances.
+struct SteadyClockContext {
+    std::int64_t offset;
+    std::array<std::uint64_t, 2> source;
+};
+
+struct SystemClockContext {
+    std::int64_t epoch;
+    SteadyClockContext timestamp;
+};
+
+template <typename T>
+struct TimeRecord {
+    std::uint32_t index = 0;
+    std::uint32_t reserved = 0;
+    std::array<T, 2> value;
+};
+
+struct TimeSnapshot {
+    TimeRecord<SteadyClockContext> steady;
+    TimeRecord<SystemClockContext> local;
+    TimeRecord<SystemClockContext> network;
+};
+static_assert(sizeof(TimeSnapshot) == 0xc8 && offsetof(TimeSnapshot, local) == 0x38 &&
+              offsetof(TimeSnapshot, network) == 0x80);
+
+std::uint32_t MapSharedMemory(const BiwaCpu& cpu, Execution& execution, bool unmap) {
+    const auto service = execution.ipc.SharedMemory(static_cast<std::uint32_t>(cpu.x[0]));
+    if (!service) {
         return kResultInvalidHandle;
     }
     const auto address = cpu.x[1];
@@ -350,7 +419,8 @@ std::uint32_t MapHidMemory(const BiwaCpu& cpu, Execution& execution, bool unmap)
     if (address == 0 || address % kPageSize != 0) {
         return kResultInvalidAddress;
     }
-    if (size != kHidSharedMemorySize) {
+    const auto is_time = *service == IpcService::kTimeSharedMemory;
+    if (size != (is_time ? kTimeSharedMemorySize : kHidSharedMemorySize)) {
         return kResultInvalidSize;
     }
     if (unmap) {
@@ -359,13 +429,19 @@ std::uint32_t MapHidMemory(const BiwaCpu& cpu, Execution& execution, bool unmap)
     if (static_cast<std::uint32_t>(cpu.x[3]) != static_cast<std::uint32_t>(GuestAccess::kRead)) {
         return kResultInvalidNewMemoryPermission;
     }
+    const SteadyClockContext steady{0, {static_cast<std::uint64_t>(execution.clock_epoch),
+                                        static_cast<std::uint64_t>(execution.counter_start.time_since_epoch().count())}};
+    const SystemClockContext clock{execution.clock_epoch, steady};
+    const TimeSnapshot snapshot{.steady = {.value = {steady, steady}}, .local = {.value = {clock, clock}},
+                                .network = {.value = {clock, clock}}};
     // With no attached guest input devices, the HID rings expose an empty state.
-    const auto mapped = execution.memory.Map(address, size, GuestAccess::kRead, {}, GuestMemoryType::kShared);
+    const auto initial = is_time ? std::as_bytes(std::span(&snapshot, 1)) : std::span<const std::byte>{};
+    const auto mapped = execution.memory.Map(address, size, GuestAccess::kRead, initial, GuestMemoryType::kShared);
     return mapped ? 0 : kResultInvalidCurrentMemory;
 }
 
-BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
-    auto& execution = Process(context->state);
+BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number) {
+    auto& execution = state.execution;
     const auto& identity = execution.options.identity;
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
     switch (number) {
@@ -375,11 +451,15 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
         case kSvcSetMemoryAttribute:
             cpu->x[0] = SetMemoryProtection(*cpu, execution.memory, number == kSvcSetMemoryAttribute);
             return BIWA_NSO_OK;
+        case kSvcMapMemory:
+        case kSvcUnmapMemory:
+            cpu->x[0] = MapStack(*cpu, execution.memory, number == kSvcUnmapMemory);
+            return BIWA_NSO_OK;
         case kSvcQueryMemory:
             return QueryMemory(*cpu, execution.memory);
         case kSvcMapSharedMemory:
         case kSvcUnmapSharedMemory:
-            cpu->x[0] = MapHidMemory(*cpu, execution, number == kSvcUnmapSharedMemory);
+            cpu->x[0] = MapSharedMemory(*cpu, execution, number == kSvcUnmapSharedMemory);
             return BIWA_NSO_OK;
         case kSvcCloseHandle: {
             const auto closing = static_cast<std::uint32_t>(cpu->x[0]);
@@ -393,10 +473,23 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             cpu->x[1] = connection.handle;
             return BIWA_NSO_OK;
         }
-        case kSvcSendSyncRequest:
-            cpu->x[0] = execution.ipc.SendSyncRequest(execution.memory, static_cast<std::uint32_t>(cpu->x[0]),
-                                                      cpu->tpidrro_el0);
+        case kSvcSendSyncRequest: {
+            const auto session = static_cast<std::uint32_t>(cpu->x[0]);
+            const bool observe = execution.trace.enabled() || execution.options.strict_ipc;
+            IpcCall call{};
+            const auto result = execution.ipc.SendSyncRequest(execution.memory, session, cpu->tpidrro_el0,
+                                                               observe ? &call : nullptr);
+            cpu->x[0] = result;
+            if (observe) {
+                const auto issue = call.Issue(result);
+                execution.trace.Ipc(*cpu, number, session, call, result, issue);
+                if (execution.options.strict_ipc && !issue.empty() && issue != "invalid_request") {
+                    state.diagnosed = true;
+                    return BIWA_NSO_HOST_CALLBACK_FAILED;
+                }
+            }
             return BIWA_NSO_OK;
+        }
         case kSvcGetProcessId: {
             const bool valid = handle == kCurrentProcessHandle || execution.threads.Id(*cpu, handle).has_value();
             cpu->x[0] = valid ? 0 : kResultInvalidHandle;
@@ -409,8 +502,11 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             cpu->x[1] = id.value_or(0);
             return BIWA_NSO_OK;
         }
+        case kSvcBreak:
+            // Notification-only breaks resume when there is no guest debugger attached.
+            return (cpu->x[0] & UINT32_C(0x80000000)) != 0 ? BIWA_NSO_OK : BIWA_NSO_SUPERVISOR_CALL;
         case kSvcOutputDebugString: {
-            const std::lock_guard lock(execution.debug_mutex);
+            const std::lock_guard lock(execution.trace.DebugMutex());
             cpu->x[0] = OutputDebugString(execution.memory, execution.options.debug_output, cpu->x[0], cpu->x[1]);
             return BIWA_NSO_OK;
         }
@@ -418,6 +514,36 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
             return GetInfo(*cpu, execution);
         default:
             return execution.threads.Call(*cpu, number, execution.ipc);
+    }
+}
+
+BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_t number) {
+    auto& state = Dispatch(context->state);
+    auto& trace = state.execution.trace;
+    std::array<std::uint64_t, 6> arguments{};
+    if (trace.recording() || ((number == kSvcGetInfo || number == kSvcBreak) && trace.enabled())) {
+        std::copy_n(cpu->x, arguments.size(), arguments.begin());
+    }
+    if (trace.recording() && number == 0x18) {  // WaitSynchronization can block indefinitely.
+        trace.Svc(*cpu, number, arguments, std::nullopt);
+    }
+    const auto result = HandleSvc(cpu, state, number);
+    trace.Svc(*cpu, number, arguments, result);
+    if (result == BIWA_NSO_SUPERVISOR_CALL) {
+        state.diagnosed = true;
+    }
+    return result;
+}
+
+void TraceModuleEntry(const BiwaCpu* cpu, BiwaNsoContext* context) {
+    Process(context->state).trace.EnterModule(*cpu);
+}
+
+void TraceNvn(const BiwaCpu* cpu, BiwaNsoContext* context, const char* procedure, const char* issue, bool lookup) {
+    auto& state = Dispatch(context->state);
+    state.execution.trace.Nvn(*cpu, *context, procedure, issue, lookup);
+    if (issue && !lookup) {
+        state.diagnosed = true;
     }
 }
 
@@ -511,6 +637,9 @@ BiwaNsoContext MakeContext(DispatchState& state, std::uint64_t base) {
         .leave_fastmem = options.cooperative_threads ? nullptr : LeaveFastmem,
         .read_ordered = ReadOrdered, .write_ordered = WriteOrdered, .clear_exclusive = ClearExclusive,
         .control = options.cooperative_threads ? nullptr : &execution.control,
+        .trace_module_entry = execution.trace.recording() ? TraceModuleEntry : nullptr,
+        .trace_nvn = execution.trace.enabled() ? TraceNvn : nullptr,
+        .trace_nvn_calls = execution.trace.recording(),
     };
 }
 
@@ -527,6 +656,7 @@ struct LoadedProcess {
     std::vector<BiwaNsoLoadedModule> modules;
     std::vector<std::uint64_t> initializers;
     std::size_t entry_module = 0;
+    std::vector<TraceModule> trace_modules;
 };
 
 struct Export {
@@ -856,14 +986,19 @@ Result<LoadedProcess> LoadImages(const std::filesystem::path& path, const BiwaNs
     if (!imports) {
         return std::unexpected(imports.error());
     }
-    if (options.boot_rtld) {
-        return process;
+    if (!options.boot_rtld) {
+        for (const auto& image : std::span(images).subspan(options.apply_main_relocations ? 0 : 1)) {
+            BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, image, *imports, exports));
+        }
+        for (auto image = images.rbegin(); image != images.rend(); ++image) {
+            BIWA_RETURN_IF_ERROR(AppendInitializers(process, *image));
+        }
     }
-    for (const auto& image : std::span(images).subspan(options.apply_main_relocations ? 0 : 1)) {
-        BIWA_RETURN_IF_ERROR(ApplyRelocations(memory, image, *imports, exports));
-    }
-    for (auto image = images.rbegin(); image != images.rend(); ++image) {
-        BIWA_RETURN_IF_ERROR(AppendInitializers(process, *image));
+    if (options.diagnostic_output || options.trace_output) {
+        process.trace_modules.reserve(images.size());
+        for (auto& image : images) {
+            process.trace_modules.push_back(MakeTraceModule(image.name, image.base, image.module));
+        }
     }
     return process;
 }
@@ -927,6 +1062,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
         .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs), options.identity.process_id),
+        .trace = GuestTrace(options, process->memory, process->trace_modules),
         .control = {.remaining = options.max_blocks, .limited = options.max_blocks != 0},
         .coverage = {},
         .threads = GuestThreads(process->memory, report.cpu, options, execution.control),
@@ -940,7 +1076,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
             if (result != BIWA_NSO_OK && result != BIWA_NSO_THREAD_EXIT) {
                 const std::lock_guard lock(execution.state_mutex);
                 if (!biwa_nso_stopped(&execution.control)) {
-                    execution.worker_stop.emplace(cpu, result, context.fault_address, context.svc);
+                    execution.worker_stop.emplace(cpu, result, context.fault_address, context.svc, state.diagnosed);
                     execution.threads.Stop();
                 }
             }
@@ -973,11 +1109,16 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     report.initializers_completed = startup.completed;
     report.fault_address = context.fault_address;
     report.svc = context.svc;
+    bool diagnosed = state.diagnosed;
     if (const auto& stopped = execution.worker_stop) {
         report.cpu = stopped->cpu;
         report.result = stopped->result;
         report.fault_address = stopped->fault_address;
         report.svc = stopped->svc;
+        diagnosed = stopped->diagnosed;
+    }
+    if (!diagnosed && report.result != BIWA_NSO_OK && report.result != BIWA_NSO_THREAD_EXIT) {
+        execution.trace.Stop(report.cpu, report.result, report.fault_address);
     }
     report.interpreted_instructions = execution.interpreted;
     if (const auto main = execution.coverage.find(process->modules.front().base); main != execution.coverage.end()) {

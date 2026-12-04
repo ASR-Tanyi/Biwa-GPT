@@ -77,6 +77,8 @@ string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x200\""
 check_rejection("${changed}" fixture-1 "${NSO}" "outside .text")
 string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x4\"")
 check_rejection("${changed}" fixture-1 "${NSO}" "does not decode")
+string(JSON changed SET "${original}" revisions 0 modules main lift "\"none\"")
+check_rejection("${changed}" fixture-1 "${NSO}" "module lift must be")
 string(JSON changed SET "${original}" revisions 0 modules main entry "\"0x90\"")
 file(WRITE "${profile}" "${changed}")
 execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${profile}" fixture-1 "${NSO}" "${output}"
@@ -84,4 +86,16 @@ execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${profile}" fixture-1 
 file(READ "${output}" overridden)
 if(NOT status STREQUAL "0" OR NOT overridden MATCHES [[\.entry = UINT64_C\(0x90\)]])
     message(FATAL_ERROR "Expected main entry override to reach the program descriptor (exit ${status}): ${err}")
+endif()
+
+string(JSON selected SET "${original}" revisions 0 modules main lift "\"selected\"")
+string(JSON selected REMOVE "${selected}" revisions 0 hooks)
+string(JSON selected REMOVE "${selected}" revisions 0 entries 1)
+file(WRITE "${profile}" "${selected}")
+execute_process(COMMAND ${EMULATOR} "${LIFTER}" lift-nso "${profile}" fixture-1 "${NSO}" "${output}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE info ERROR_VARIABLE err)
+file(READ "${output}" selected_source)
+if(NOT status STREQUAL "0" OR NOT info MATCHES "main: 3 functions" OR selected_source MATCHES "block_80:"
+   OR NOT selected_source MATCHES "block_90:" OR NOT selected_source MATCHES "block_a0:")
+    message(FATAL_ERROR "Expected the module entry, explicit entry, and takeover only (exit ${status}): ${info} ${err}")
 endif()

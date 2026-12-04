@@ -104,6 +104,9 @@ struct BiwaNsoContext {
     bool (*write_ordered)(void* state, uint64_t address, const void* data, size_t size);
     void (*clear_exclusive)(void* state);
     BiwaNsoControl* control;
+    void (*trace_module_entry)(const BiwaCpu* cpu, BiwaNsoContext* context);
+    void (*trace_nvn)(const BiwaCpu* cpu, BiwaNsoContext* context, const char* procedure, const char* issue, bool lookup);
+    bool trace_nvn_calls;  /* Include successful graphics calls in the structured trace. */
 };
 
 static inline void biwa_nso_clear_exclusive(BiwaCpu* cpu, const BiwaNsoContext* context) {

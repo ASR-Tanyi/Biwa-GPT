@@ -66,8 +66,9 @@ biwa::Status WriteFixtures(const std::filesystem::path& nso, const std::filesyst
     }
     auto updated_main = *main;
     updated_main[0x40] ^= std::byte{0x80};  // Distinct build ID with the same rendering code.
-    const auto exefs = Partition({{"main", std::move(*main)}, {"main.npdm", BuildNpdm({}, kTitle)}});
-    const auto updated_exefs = Partition({{"main", updated_main}, {"main.npdm", BuildNpdm({}, kTitle)}});
+    const auto npdm = BuildNpdm({}, kTitle);
+    const auto exefs = Partition({{"main", std::move(*main)}, {"main.npdm", npdm}});
+    const auto updated_exefs = Partition({{"main", updated_main}, {"main.npdm", npdm}});
     const auto image = BuildRomfs({{"fixture.txt", Bytes("Biwa synthetic RomFS\n")}});
     auto hashed = BuildIvfcSection(image);
     NcaBuildSection romfs{
@@ -88,6 +89,7 @@ biwa::Status WriteFixtures(const std::filesystem::path& nso, const std::filesyst
     };
     const auto keys = TestKeysText(TestKey(1), 0) + "titlekek_00 = " + biwa::ToHex(TestKey(2)) + '\n';
     BIWA_RETURN_IF_ERROR(biwa::WriteFileAtomic(directory / "synthetic.keys", std::as_bytes(std::span(keys))));
+    BIWA_RETURN_IF_ERROR(biwa::WriteFileAtomic(directory / "main.npdm", npdm));
     BIWA_RETURN_IF_ERROR(biwa::WriteFileAtomic(directory / "romfs.expected", image));
     BIWA_RETURN_IF_ERROR(biwa::WriteFileAtomic(directory / "update-romfs.expected", updated_image));
     BIWA_RETURN_IF_ERROR(biwa::WriteFileAtomic(directory / "update-main.expected", updated_main));

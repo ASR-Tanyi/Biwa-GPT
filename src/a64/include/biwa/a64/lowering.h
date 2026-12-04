@@ -36,6 +36,8 @@
 //     Value ReadFlags();            // NZCV in bits 31..28
 //     Value ReadThreadPointer(bool read_only);
 //     template <class R, class... P, class... A> auto Call(Semantic<R (*)(P...)>, A... args);
+//     void Barrier(unsigned option); // data memory barrier scope and access type
+//     void Discard(Value value);     // preserve side effects when the destination is XZR
 //     void WriteX(unsigned d, Value value);    // discarded for 31
 //     void WriteXsp(unsigned d, Value value);  // SP for 31
 //     void WriteV(unsigned d, Vector value);  // full overwrite; a lane update reads Vd first
@@ -110,6 +112,8 @@ struct RegisterBackend {
         }
     }
     void WriteThreadPointer(Value value) const { cpu->tpidr_el0 = value.bits; }
+    void Barrier(unsigned option) const { sem_barrier(option); }
+    void Discard(Value) const {}  // The expression has already been evaluated.
     void Commit() const {}
 
    private:
@@ -225,6 +229,8 @@ struct CallWriter {
               std::move(value), ");\n");
     }
     void WriteThreadPointer(Value value) { Write("c->tpidr_el0 = ", kTpidr, std::move(value)); }
+    void Barrier(unsigned option) { text += std::format("sem_barrier({});\n", option); }
+    void Discard(const Value& value) { text += std::format("(void){};\n", value.text); }
 
     void Commit() {
         bool overlap = false;
@@ -975,6 +981,51 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
     const unsigned type = (word >> 22) & 3;
     const bool dbl = (type & 1) != 0;
     const bool q = ((word >> 30) & 1) != 0;
+    if (op == Op::FMOV_float || op == Op::FMOV_float_imm) {
+        if (type > 1) {
+            return Lowered::kUndefined;
+        }
+        const auto value = op == Op::FMOV_float
+            ? b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(n), dbl ? 3u : 2u, 0u)
+            : b.Call(BIWA_SEM(sem_fp_expand_imm), dbl, (word >> 13) & 0xff);
+        b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), value, 0u));
+        return Lowered::kDone;
+    }
+    if (op == Op::SCVTF_float_int || op == Op::UCVTF_float_int) {
+        if (type > 1) {
+            return Lowered::kUndefined;
+        }
+        b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_from_integer_exact), biwa_fp_from_integer_exact, dbl, b.ReadX(n),
+                            (word >> 31) ? 64u : 32u, op == Op::UCVTF_float_int));
+        return Lowered::kDone;
+    }
+    switch (op) {
+        case Op::FCVTNS_float:
+        case Op::FCVTNU_float:
+        case Op::FCVTAS_float:
+        case Op::FCVTAU_float:
+        case Op::FCVTPS_float:
+        case Op::FCVTPU_float:
+        case Op::FCVTMS_float:
+        case Op::FCVTMU_float:
+        case Op::FCVTZS_float_int:
+        case Op::FCVTZU_float_int: {
+            if (type > 1) {
+                return Lowered::kUndefined;
+            }
+            const unsigned rounding = (word & (1u << 18)) ? SEM_ROUND_AWAY : (word >> 19) & 3;
+            const auto value = b.FpCall(BIWA_SEM(biwa_fp_to_integer_exact), biwa_fp_to_integer_exact, dbl, b.ReadV(n),
+                                        rounding, (word >> 31) ? 64u : 32u, ((word >> 16) & 1) != 0);
+            if (d == 31) {
+                b.Discard(value);
+            } else {
+                b.WriteX(d, value);
+            }
+            return Lowered::kDone;
+        }
+        default:
+            break;
+    }
     if (op == Op::FCVT_float) {
         const unsigned to = (word >> 15) & 3;
         if (type == to || type == 2 || to == 2) {
@@ -997,6 +1048,16 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
     }
     const auto zero = [&] { return b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u); };
     const unsigned m = (word >> 16) & 31;
+    if (op == Op::FMADD_float || op == Op::FMSUB_float || op == Op::FNMADD_float || op == Op::FNMSUB_float) {
+        if (type > 1) {
+            return Lowered::kUndefined;
+        }
+        const bool negate_product = op == Op::FMSUB_float || op == Op::FNMADD_float;
+        const bool negate_addend = op == Op::FNMADD_float || op == Op::FNMSUB_float;
+        b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_fma_exact), biwa_fp_fma_exact, dbl, negate_product, negate_addend,
+                            b.ReadV(n), b.ReadV(m), b.ReadV((word >> 10) & 31)));
+        return Lowered::kDone;
+    }
     if (op == Op::FCMP_float || op == Op::FCMPE_float) {
         if (type > 1) {
             return Lowered::kUndefined;
@@ -1217,6 +1278,13 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
 template <class B>
 Lowered LowerGeneralRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (op) {
+        case Op::DMB:
+        case Op::DSB:
+            b.Barrier((word >> 8) & 15);
+            return Lowered::kDone;
+        case Op::ISB:
+        case Op::YIELD:  // Host threads are preemptive, so the processor hint has no guest-visible effect.
+            return Lowered::kDone;
         case Op::HINT:
             // Unguarded BTI, XPACLRI without pointer authentication, and CHKFEAT without GCS.
             return (word & UINT32_C(0xffffff3f)) == UINT32_C(0xd503241f) ||

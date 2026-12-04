@@ -186,7 +186,7 @@ std::string biwa::tools::LiftModule(lift::PortRevision port, const std::filesyst
     auto nso = Checked(biwa::nx::ReadPinnedNso(input, port.build_id, port.sha256, port.module));
     auto module = Checked(biwa::lift::LoadModule(std::move(nso)));
     Checked(lift::ApplyCodePatches(module, port.patches));
-    auto seeds = biwa::lift::SeedEntries(module);
+    auto seeds = port.analysis.discover_entries ? biwa::lift::SeedEntries(module) : std::vector<lift::Entry>{};
     const auto add_seed = [&](std::uint64_t offset, biwa::lift::EntrySource source) {
         const auto kind = biwa::lift::EntrySourceName(source);
         if (!module.text.Contains(offset) || module.text.end - offset < 4) {
@@ -209,11 +209,16 @@ std::string biwa::tools::LiftModule(lift::PortRevision port, const std::filesyst
             add_seed(offset, biwa::lift::EntrySource::kCoverage);
         }
     }
-    if (port.entry) {
-        add_seed(*port.entry, biwa::lift::EntrySource::kProfile);
+    if (port.entry || !port.analysis.discover_entries) {
+        add_seed(port.entry.value_or(module.text.begin), biwa::lift::EntrySource::kProfile);
     }
     for (const auto offset : port.entries) {
         add_seed(offset, biwa::lift::EntrySource::kProfile);
+    }
+    if (!port.analysis.discover_entries) {
+        for (const auto& [offset, binding] : port.takeovers) {
+            add_seed(offset, lift::EntrySource::kProfile);
+        }
     }
     for (const auto& [name, binding] : port.symbol_takeovers) {
         std::optional<std::uint64_t> offset;
@@ -295,6 +300,7 @@ int main(int argc, char** argv) {
     std::cerr << "Usage: biwa build --port <directory> --out <directory> "
                  "(--workspace <directory> | --nsp <base.nsp> [--update <update.nsp>] [--keys <file>])\n"
                  "       biwa prepare --nsp <base.nsp> [--update <update.nsp>] [--keys <file>] --out <directory>\n"
+                 "       biwa prepare --exefs <directory> [--romfs <file>] --out <directory>\n"
                  "       biwa lift-words <input.hex> <output.c>\n"
                  "       biwa inspect-nso <main.nso> [--analyze]\n"
                  "       biwa lift-nso <port.json> <revision> <module.nso> <output.c> [--module <name>] [--coverage <coverage.json>]\n";

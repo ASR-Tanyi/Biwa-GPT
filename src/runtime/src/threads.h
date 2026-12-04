@@ -44,10 +44,13 @@ class GuestThreads {
         std::uint32_t handle = 0;
         bool handle_open = false;
         unsigned priority = 0;
+        std::int32_t ideal_core = 0;
+        std::uint64_t affinity_mask = 1;
         State state = State::kCreated;
         Clock::time_point deadline = Clock::time_point::max();
         std::array<std::uint8_t, kMaxWaitHandles> joins{};
         std::size_t join_count = 0;
+        bool cancel_pending = false;
         std::uint64_t mutex = 0;
         std::uint64_t condition = 0;
         std::uint64_t order = 0;
@@ -64,6 +67,7 @@ class GuestThreads {
     Thread* Current(const BiwaCpu& cpu);
     BiwaNsoResult Create(BiwaCpu& cpu);
     BiwaNsoResult Start(BiwaCpu& cpu);
+    BiwaNsoResult SetCoreMask(Thread& thread);
     static void Join(Thread& thread);
     void Run(Thread& thread);
     BiwaNsoResult Wait(Thread& thread, const Ipc& ipc, std::unique_lock<std::mutex>& lock);

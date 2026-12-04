@@ -11,9 +11,12 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "biwa/core/file.h"
 #include "biwa/core/sha256.h"
 #include "biwa/runtime/boot.h"
+#include "biwa/runtime/mem_access.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
 extern "C" const BiwaNsoProgram biwa_nso_program_peer;
@@ -762,9 +765,11 @@ bool TestRtld(const std::filesystem::path& main, const std::filesystem::path& pe
         BootModule{"rtld", peer, 0, &rtld},
         BootModule{"subsdk1", peer, 0, &biwa_nso_program_peer},
     };
+    std::ostringstream trace;
     biwa::runtime::BootOptions options{
         .base = kBase, .companions = companions, .boot_rtld = true,
         .identity = {.thread_id = 123, .thread_handle = biwa::runtime::kMainThreadHandle},
+        .trace_output = &trace,
     };
     const auto report = biwa::runtime::BootNso(main, biwa_nso_program, options);
     options.identity.thread_handle = 0;
@@ -773,7 +778,51 @@ bool TestRtld(const std::filesystem::path& main, const std::filesystem::path& pe
         std::cerr << "rtld must enter with a real thread handle and a gap-free, unrelocated image group\n";
         return false;
     }
+    const auto first = nlohmann::json::parse(trace.str().substr(0, trace.str().find('\n')));
+    if (first.at("event") != "module_entry" || first.at("site").at("module") != "rtld") {
+        std::cerr << "The startup trace must begin at the guest loader\n";
+        return false;
+    }
     return true;
+}
+
+bool TestStopTrace(const std::filesystem::path& main, const std::filesystem::path& peer,
+                   const std::filesystem::path& temporary) {
+    auto image = biwa::ReadFileBytes(peer);
+    auto sdk = biwa_nso_program_peer;
+    sdk.blocks = nullptr;
+    sdk.block_count = 0;
+    // The main fixture calls the SDK export. The export saves a frame and calls a leaf containing the SVC.
+    constexpr std::array code{0xa9bf7bfdu, 0x910003fdu, 0x94000002u, 0xd65f03c0u, 0xd4000681u};
+    if (!image || image->size() < 0x140 + sizeof(code)) {
+        return false;
+    }
+    std::memcpy(image->data() + 0x140, code.data(), sizeof(code));
+    if (!WriteVariant(temporary, *image, sdk)) {
+        return false;
+    }
+    std::ostringstream trace, diagnostics;
+    const std::array companions{biwa::runtime::BootModule{"sdk", temporary, 0x380000, &sdk, false}};
+    const auto report = biwa::runtime::BootNso(main, biwa_nso_program, {
+        .base = kBase, .companions = companions,
+        .diagnostic_output = &diagnostics, .trace_output = &trace,
+    });
+    if (!report || report->result != BIWA_NSO_SUPERVISOR_CALL || report->svc != 0x34 ||
+        report->cpu.pc != 0x380054 || !diagnostics.str().contains("sdk+0x50 (biwa_fixture_tick+0x10)") ||
+        !diagnostics.str().contains("#2 main+0x80")) {
+        std::cerr << "The stop must identify the SVC instruction and its cross-module callers\n" << diagnostics.str();
+        return false;
+    }
+    std::istringstream events(trace.str());
+    for (std::string line; std::getline(events, line);) {
+        const auto event = nlohmann::json::parse(line);
+        if (event.value("issue", "") == "unimplemented_svc") {
+            return event.at("svc") == 0x34 && event.at("name") == "WaitForAddress" &&
+                   event.at("site").at("offset") == "0x50" && event.at("backtrace").size() == 3 &&
+                   event.at("backtrace")[2].at("module") == "main";
+        }
+    }
+    return false;
 }
 
 BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
@@ -811,9 +860,11 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     }
     const auto initial_used = cpu->x[1];
     const auto total = initial_used + 2 * kHeapChunk;
-    if (!check_info(2, 0) || !check_info(3, 0) || !check_info(4, kTestHeap) || !check_info(5, 2 * kHeapChunk) ||
+    if (!check_info(0, 0x7) || !check_info(2, 0) || !check_info(3, 0) ||
+        !check_info(4, kTestHeap) || !check_info(5, 2 * kHeapChunk) ||
         !check_info(6, total) || !check_info(12, 0) || !check_info(13, kAddressLimit) ||
-        !check_info(14, cpu->sp - kTestStackSize) || !check_info(15, kTestStackSize) || !check_info(18, kTestProgramId) ||
+        !check_info(14, cpu->sp - UINT64_C(0x80000000)) || !check_info(15, UINT64_C(0x80000000)) || !check_info(16, 0) ||
+        !check_info(18, kTestProgramId) ||
         !check_info(21, total) || !check_info(22, initial_used) || !check_info(28, 0) ||
         !get_info(UINT64_C(0xffffffff00000005), UINT64_C(0x12345678ffff8001), 0, 0) ||
         cpu->x[1] != 2 * kHeapChunk ||
@@ -872,6 +923,38 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
 
+    constexpr std::uint64_t page = 4096;
+    const auto stack = cpu->sp - UINT64_C(0x80000000) + page;
+    const auto source = kTestHeap + kHeapChunk + page;
+    const auto alias = [&](std::uint16_t svc, std::uint64_t dest, std::uint64_t from, std::uint64_t size,
+                           std::uint32_t result) {
+        cpu->x[0] = dest;
+        cpu->x[1] = from;
+        cpu->x[2] = size;
+        return biwa_nso_svc(cpu, context, svc) == BIWA_NSO_OK && cpu->x[0] == result;
+    };
+    const auto load = [&](std::uint64_t address, std::uint64_t expected) {
+        return BIWA_MEM_LOAD(context, address, &observed, sizeof(observed)) && observed == expected;
+    };
+    constexpr std::uint64_t updated = 2;
+    if (!resize(2 * kHeapChunk, 0) || !BIWA_MEM_STORE(context, source, &value, sizeof(value)) || !load(source, value) ||
+        !alias(4, stack + 1, source, page, 0xcc01) || !alias(4, stack, source, 0, 0xca01) ||
+        !alias(4, 0x800000, source, page, 0xdc01) || !alias(4, stack, context->base, page, 0xd401) ||
+        !alias(4, stack, source, page, 0) || !inspect(source) || info.address != source || info.size != page ||
+        info.fields != std::array<std::uint32_t, 6>{5, 1, 0, 0, 0, 0} || !load(source - 8, 0) ||
+        BIWA_MEM_LOAD(context, source, &observed, sizeof(observed)) ||
+        BIWA_MEM_STORE(context, source, &updated, sizeof(updated)) ||
+        BIWA_MEM_LOAD(context, source - 4, &observed, sizeof(observed)) ||
+        !inspect(stack) || info.fields != std::array<std::uint32_t, 6>{0xb, 0, 3, 0, 0, 0} ||
+        !load(stack, value) || !check_info(7, total) || !resize(kHeapChunk, 0xd001) ||
+        !alias(4, stack + page, source, page, 0xd401) || !alias(5, stack, source + page, page, 0xd401) ||
+        !BIWA_MEM_STORE(context, stack, &updated, sizeof(updated)) || !alias(5, stack, source, page, 0) ||
+        !load(source, updated) || !inspect(stack) || info.fields[0] != 0 ||
+        BIWA_MEM_LOAD(context, stack, &observed, sizeof(observed)) || !resize(0, 0)) {
+        std::cerr << "Stack aliasing must borrow, guard, and restore the original pages\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+
     const auto tail = output + 0xe00 - sizeof(value);
     if (!inspect(output) || info.address != output - 0x200 || info.size != 4096 ||
         info.fields != std::array<std::uint32_t, 6>{0xc, 0, 3, 0, 0, 0} ||
@@ -897,14 +980,16 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
     auto program = biwa_nso_program;
     program.blocks = blocks;
     program.block_count = 1;
-    const auto boot = biwa::runtime::BootNso(path, program, {
-        .base = kBase, .stack_size = kTestStackSize, .run_main_initializers = false,
-        .identity = {.program_id = kTestProgramId},
-        .heap_base = kTestHeap, .heap_capacity = 2 * kHeapChunk,
-    });
-    if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
-        std::cerr << "The memory SVC sequence must reach ExitProcess\n";
-        return false;
+    for (const bool fastmem : {false, true}) {
+        const auto boot = biwa::runtime::BootNso(path, program, {
+            .base = kBase, .stack_size = kTestStackSize, .run_main_initializers = false,
+            .identity = {.program_id = kTestProgramId},
+            .heap_base = kTestHeap, .heap_capacity = 2 * kHeapChunk, .fastmem = fastmem,
+        });
+        if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
+            std::cerr << "The memory SVC sequence must reach ExitProcess with Fastmem " << fastmem << '\n';
+            return false;
+        }
     }
 
     const auto overlapping = biwa::runtime::BootNso(path, program, {
@@ -1009,6 +1094,7 @@ int main(int argc, char** argv) {
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
            TestInterposition(argv[1], argv[2], argv[3]) &&
            TestLinkedModules(argv[1], argv[2], argv[3]) && TestRtld(argv[1], argv[2]) &&
+           TestStopTrace(argv[1], argv[2], argv[3]) &&
            TestInvalidInitializers(argv[1], argv[2], argv[3]) &&
            TestFailedFallback(argv[1], argv[3]) ? 0 : 1;
 }

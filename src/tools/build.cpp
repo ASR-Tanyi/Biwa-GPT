@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <initializer_list>
@@ -59,6 +60,11 @@ struct BuildPaths : ImportPaths {
     fs::path workspace;
 };
 
+struct PreparePaths : ImportPaths {
+    fs::path exefs;
+    fs::path romfs;
+};
+
 void ParsePaths(std::span<char* const> arguments,
                 std::initializer_list<std::pair<std::string_view, fs::path*>> options) {
     for (std::size_t i = 0; i < arguments.size(); i += 2) {
@@ -85,13 +91,17 @@ BuildPaths ParseBuildPaths(std::span<char* const> arguments) {
     return paths;
 }
 
-ImportPaths ParsePreparePaths(std::span<char* const> arguments) {
-    ImportPaths paths;
+PreparePaths ParsePreparePaths(std::span<char* const> arguments) {
+    PreparePaths paths;
     ParsePaths(arguments, {{"--nsp", &paths.nsp}, {"--update", &paths.update},
-                           {"--keys", &paths.keys}, {"--out", &paths.output}});
-    if (paths.nsp.empty() || paths.output.empty()) {
-        throw std::runtime_error("usage: biwa prepare --nsp <base.nsp> [--update <update.nsp>] "
-                                 "[--keys <file>] --out <directory>");
+                           {"--keys", &paths.keys}, {"--exefs", &paths.exefs}, {"--romfs", &paths.romfs},
+                           {"--out", &paths.output}});
+    if (paths.output.empty() || paths.nsp.empty() == paths.exefs.empty() ||
+        (!paths.exefs.empty() && (!paths.update.empty() || !paths.keys.empty())) ||
+        (!paths.nsp.empty() && !paths.romfs.empty())) {
+        throw std::runtime_error("usage: biwa prepare --out <directory> "
+                                 "(--nsp <base.nsp> [--update <update.nsp>] [--keys <file>] | "
+                                 "--exefs <directory> [--romfs <file>])");
     }
     return paths;
 }
@@ -312,7 +322,7 @@ Workspace PrepareGameData(const fs::path& source, const Workspace& workspace, co
     return *std::move(previous);
 }
 
-Sha256Digest DigestNspFile(const nx::Storage& storage, const fs::path& destination) {
+Sha256Digest DigestStorage(const nx::Storage& storage, const fs::path& destination) {
     std::optional<OutputFile> output;
     if (!destination.empty()) {
         output = Checked(OutputFile::Create(destination));
@@ -372,7 +382,7 @@ Workspace ExtractNspWorkspace(const nx::NspProgram& program, const fs::path& des
     const auto prepare = [&](const nx::Storage& file, const std::string& relative) {
         const auto target = destination.empty() ? fs::path{} : destination / relative;
         std::cout << (target.empty() ? "Checking NSP " : "Extracting NSP ") << relative << '\n' << std::flush;
-        const auto digest = DigestNspFile(file, target);
+        const auto digest = DigestStorage(file, target);
         if (!target.empty()) {
             receipts["data/" + relative] = ToHex(digest) + " " + FileStamp(target);
         }
@@ -470,7 +480,7 @@ std::string LiftKey(const lift::PortRevision& port, const std::string& lifter_di
     const auto key = Json::array({lifter_digest, port.module, ToHex(port.build_id), ToHex(port.sha256), entry,
                                   port.entries, bindings(port.hooks), bindings(port.takeovers),
                                   bindings(port.symbol_takeovers), patches, ranges, tables,
-                                  port.fallback_on_unsupported}).dump();
+                                  port.fallback_on_unsupported, port.analysis.discover_entries}).dump();
     return ToHex(Sha256Of(std::as_bytes(std::span(key))));
 }
 
@@ -730,16 +740,153 @@ void PublishExecutable(const fs::path& native, const fs::path& output, const fs:
     std::cout << "Built " << destination << '\n';
 }
 
+constexpr auto kImportReceipt = ".biwa-import.json";
+
+template <typename Prepare>
+void PublishWorkspace(const fs::path& output, Prepare prepare) {
+    fs::create_directories(output.parent_path());
+    auto staging = output;
+    staging += std::format(".biwa-tmp-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    if (!fs::create_directory(staging)) {
+        throw std::runtime_error("cannot create a temporary workspace at " + staging.string());
+    }
+    try {
+        fs::create_directory(staging / "exefs");
+        prepare(staging);
+        if (fs::exists(fs::symlink_status(output))) {
+            throw std::runtime_error("output appeared during preparation at " + output.string());
+        }
+        fs::rename(staging, output);
+    } catch (...) {
+        std::error_code cleanup_error;
+        fs::remove_all(staging, cleanup_error);
+        throw;
+    }
+}
+
+std::uint64_t ExefsProgramId(const fs::path& directory) {
+    const auto npdm = Checked(nx::OpenFileStorage(directory / "main.npdm"));
+    if (npdm->Size() < 0x80) {
+        throw std::runtime_error("main.npdm has a truncated META header");
+    }
+    const auto header = Checked(nx::ReadStruct<std::array<std::byte, 0x80>>(*npdm, 0));
+    std::uint32_t offset, size;
+    std::memcpy(&offset, header.data() + 0x70, sizeof(offset));
+    std::memcpy(&size, header.data() + 0x74, sizeof(size));
+    if (std::memcmp(header.data(), "META", 4) != 0 || offset < header.size() || size < 0x40 ||
+        !nx::RangeFits(offset, size, npdm->Size()) ||
+        Checked(nx::ReadStruct<std::array<char, 4>>(*npdm, offset)) != std::array{'A', 'C', 'I', '0'}) {
+        throw std::runtime_error("main.npdm has an invalid META or ACI0 header");
+    }
+    return Checked(nx::ReadStruct<std::uint64_t>(*npdm, std::uint64_t{offset} + 0x10));
+}
+
+void PrepareExefs(const PreparePaths& paths, const fs::path& output) {
+    struct Source {
+        std::string relative;
+        std::string module;
+        std::shared_ptr<const nx::FileStorage> file;
+        Sha256Digest build_id;
+    };
+    const auto title = ExefsProgramId(paths.exefs);
+    std::vector<Source> sources;
+    for (const auto& entry : fs::directory_iterator(paths.exefs)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        auto name = entry.path().filename().string();
+        auto file = std::make_shared<nx::FileStorage>(Checked(InputFile::Open(entry.path())));
+        auto pin = nx::ReadNsoBuildId(*file);
+        if (!pin && pin.error().code() == Errc::kInvalidArgument && name != "main") {
+            continue;
+        }
+        if (!IsWorkspaceName(name) || !lift::IsPortModuleName(name) || sources.size() == kMaxWorkspaceModules ||
+            file->Size() > 2 * nx::kMaxNsoImageSize) {
+            throw std::runtime_error("unsupported ExeFS module " + name);
+        }
+        sources.push_back({"exefs/" + name, std::move(name), std::move(file), Checked(std::move(pin))});
+    }
+    std::ranges::sort(sources, {}, &Source::module);
+    const auto main = std::ranges::find(sources, "main", &Source::module);
+    if (main == sources.end()) {
+        throw std::runtime_error("the ExeFS has no main NSO");
+    }
+    std::rotate(sources.begin(), main, main + 1);
+    if (!paths.romfs.empty()) {
+        sources.push_back({"romfs.bin", {}, std::make_shared<nx::FileStorage>(Checked(InputFile::Open(paths.romfs))), {}});
+    }
+    const auto source_receipt = [&] {
+        auto stamps = Json::object();
+        for (const auto& source : sources) {
+            stamps[source.relative] = Checked(source.file->Stamp());
+        }
+        return Json::array({title, std::move(stamps)});
+    };
+    const auto stamp = source_receipt();
+    const auto check_unchanged = [&] {
+        if (source_receipt() != stamp || ExefsProgramId(paths.exefs) != title) {
+            throw std::runtime_error("the ExeFS inputs changed during preparation");
+        }
+    };
+    const auto prepare = [&](const fs::path& staging, Json& receipts) {
+        Workspace workspace{.title_id = title};
+        for (const auto& source : sources) {
+            const auto target = staging.empty() ? fs::path{} : staging / source.relative;
+            std::cout << (target.empty() ? "Checking " : "Copying ") << source.relative << '\n';
+            const auto sha = DigestStorage(*source.file, target);
+            if (!target.empty()) {
+                receipts["data/" + source.relative] = ToHex(sha) + " " + FileStamp(target);
+            }
+            if (source.module.empty()) {
+                workspace.romfs = WorkspaceRomfs{source.file->Size(), sha};
+            } else {
+                workspace.modules.push_back({source.module, source.build_id, sha});
+            }
+        }
+        return workspace;
+    };
+    if (fs::exists(fs::symlink_status(output))) {
+        const auto previous = Checked(ReadWorkspace(output));
+        const auto saved = ReadJson(output / kImportReceipt);
+        auto receipts = saved && saved->is_object() ? *saved : Json::object();
+        if (previous.title_id != title || (receipts["exefs"] != stamp && !SameGameData(prepare({}, receipts), previous))) {
+            throw std::runtime_error("the output folder has different prepared data. Choose a new --out directory.");
+        }
+        ForEachWorkspaceFile(previous, [&](const std::string& relative, const Sha256Digest& sha,
+                                           std::optional<std::uint64_t> size, std::string_view name) {
+            VerifyPreparedFile(output / relative, sha, size, name, receipts["data/" + relative]);
+        });
+        check_unchanged();
+        receipts["exefs"] = stamp;
+        if (!saved || receipts != *saved) {
+            Checked(WriteJson(output / kImportReceipt, receipts));
+        }
+        std::cout << "Reusing prepared ExeFS in " << output << '\n';
+        return;
+    }
+    PublishWorkspace(output, [&](const fs::path& staging) {
+        auto receipts = Json::object();
+        const auto workspace = prepare(staging, receipts);
+        check_unchanged();
+        Checked(WriteWorkspace(staging, workspace));
+        receipts["exefs"] = stamp;
+        Checked(WriteJson(staging / kImportReceipt, receipts));
+    });
+    std::cout << std::format("Prepared title {:016x} in ", title) << output << '\n';
+}
+
 }  // namespace
 
 void PrepareWorkspace(std::span<char* const> arguments) {
     const auto paths = ParsePreparePaths(arguments);
     const auto output = ResolveOutput(paths.output);
+    if (!paths.exefs.empty()) {
+        return PrepareExefs(paths, output);
+    }
     const NspInputs input(paths);
-    constexpr auto kReceiptName = ".biwa-import.json";
     if (fs::exists(fs::symlink_status(output))) {
         const auto workspace = Checked(ReadWorkspace(output));
-        const auto saved = ReadJson(output / kReceiptName);
+        const auto saved = ReadJson(output / kImportReceipt);
         auto receipts = saved && saved->is_object() ? *saved : Json::object();
         const auto receipt = input.Receipt(workspace);
         if (receipts["nsp"] != receipt) {
@@ -753,36 +900,21 @@ void PrepareWorkspace(std::span<char* const> arguments) {
         input.CheckUnchanged();
         receipts["nsp"] = receipt;
         if (!saved || receipts != *saved) {
-            Checked(WriteJson(output / kReceiptName, receipts));
+            Checked(WriteJson(output / kImportReceipt, receipts));
         }
         std::cout << "Reusing NSP extraction in " << output << '\n';
         return;
     }
 
     const auto program = input.OpenProgram(paths.keys);
-    fs::create_directories(output.parent_path());
-    auto staging = output;
-    staging += std::format(".biwa-tmp-{}", std::chrono::steady_clock::now().time_since_epoch().count());
-    if (!fs::create_directory(staging)) {
-        throw std::runtime_error("cannot create a temporary workspace at " + staging.string());
-    }
-    try {
-        fs::create_directory(staging / "exefs");
+    PublishWorkspace(output, [&](const fs::path& staging) {
         auto receipts = Json::object();
         const auto workspace = ExtractNspWorkspace(program, staging, receipts);
         input.CheckUnchanged();
         Checked(WriteWorkspace(staging, workspace));
         receipts["nsp"] = input.Receipt(Checked(ReadWorkspace(staging)));
-        Checked(WriteJson(staging / kReceiptName, receipts));
-        if (fs::exists(fs::symlink_status(output))) {
-            throw std::runtime_error("output appeared during extraction at " + output.string());
-        }
-        fs::rename(staging, output);
-    } catch (...) {
-        std::error_code cleanup_error;
-        fs::remove_all(staging, cleanup_error);
-        throw;
-    }
+        Checked(WriteJson(staging / kImportReceipt, receipts));
+    });
     std::cout << std::format("Prepared title {:016x} in ", program.title_id) << output << '\n';
 }
 

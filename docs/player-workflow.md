@@ -42,6 +42,8 @@ Run `biwa prepare --nsp <base.nsp> [--update <update.nsp>] [--keys <file>] --out
 
 Biwa publishes the workspace after extraction succeeds. Repeating the same command with unchanged archives and workspace data skips extraction and the key file. Use a different workspace output when the effective modules or RomFS change.
 
+For an already extracted directory, run `biwa prepare --exefs <directory> [--romfs <file>] --out <workspace>`. Biwa reads the title ID from `main.npdm` and records the NSO build IDs and SHA-256 digests. Supply a raw RomFS image of the matching revision when testing game data access. Repeating the same command reuses the verified prepared files.
+
 The implemented `biwa build --port <port> --workspace <workspace> --out <play-folder>` uses the installed kit and the same launcher on Windows and Linux. The workspace directory holds `manifest.json`, `exefs/main`, any named companions under `exefs/`, and `romfs.bin` when declared. The manifest contains the following fields.
 
 | Field | Value |
@@ -79,7 +81,21 @@ The extraction record tracks the base and optional update archives. An unchanged
 2. The loader applies relocations, runs the module initializers, and transfers to the guest entry. Generated code handles lifted blocks. The interpreter handles supported instructions at valid guest targets the build did not cover. Horizon services provide the process environment.
 3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. First-frame acceptance means that a frame drawn by the guest appears on screen. Input, audio, and saves are gameplay milestones.
 
-The launcher reports startup failures with the port revision and the missing file, incompatible module, or Vulkan error. Runtime failures include the guest module and offset and, when relevant, the service or graphics call that stopped execution.
+The launcher prints the guest module and offset, available symbol, and guest frame-pointer backtrace for unhandled SVCs, IPC issues, and NVN failures. `--trace <file>` records JSON Lines with first execution in each module, SVC and IPC requests and results, NVN calls, and terminal faults. `--strict-ipc` stops at the first unknown service, unknown command, unsupported HIPC layout, or missing RomFS request. The default lets the guest handle IPC errors.
+
+### Echoes of Wisdom bring-up
+
+The kit includes a bring-up port for the five ExeFS modules at EOWAnalysis revision `77a53f5`. The profile pins their contents and starts the title's own `rtld`. It lifts the loader and a few selected entries, with checked interpretation for the rest of startup. [EOWAnalysis ExeFS](https://github.com/ASR-Tanyi/EOWAnalysis/tree/77a53f5357421108be7fad7112355db1a5f936f5/ExeFS)
+
+Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-play/echoes-of-wisdom.exe`.
+
+```bash
+./biwa prepare --exefs /path/to/EOWAnalysis/ExeFS --out eow-input
+./biwa build --port ports/retail/echoes-of-wisdom --workspace eow-input --out eow-play
+./eow-play/echoes-of-wisdom --offscreen --strict-ipc --trace eow-boot.jsonl
+```
+
+With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port takes over the driver's bootstrap after `nv::InitializeGraphics` records its guest workspace. To continue to game data access, prepare a new workspace with `--romfs /path/to/romfs.bin` and build to a new play folder.
 
 ## Which executables ship
 

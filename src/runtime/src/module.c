@@ -116,6 +116,11 @@ static BiwaNsoResult run_thunk(BiwaCpu* cpu, BiwaNsoContext* context) {
     return result;
 }
 
+static void trace_module_entry(BiwaCpu* cpu, BiwaNsoContext* context) {
+    HostCall call __attribute__((cleanup(resume_guest_fp))) = pause_guest_fp(cpu);
+    context->trace_module_entry(cpu, context);
+}
+
 BiwaNsoResult rt_jump(BiwaCpu* restrict cpu, uint64_t ret) {
     struct BiwaThread* const thread = cpu->thread;
     BiwaNsoContext* const context = thread->context;
@@ -145,6 +150,9 @@ BiwaNsoResult rt_jump(BiwaCpu* restrict cpu, uint64_t ret) {
     }
     if (!biwa_nso_next_block(context)) {
         return BIWA_NSO_BLOCK_LIMIT;
+    }
+    if (context->trace_module_entry && context->base != active->base) {
+        trace_module_entry(cpu, context);
     }
     context->base = active->base;
     [[clang::musttail]] return block->native(cpu, ret);
@@ -198,6 +206,9 @@ static BiwaNsoResult run_slice(const BiwaNsoLoadedModule* modules, size_t count,
             active = find_module(modules, count, cpu->pc);
             if (!active) {
                 return BIWA_NSO_MISSING_BLOCK;
+            }
+            if (context->trace_module_entry) {
+                trace_module_entry(cpu, context);
             }
             interpreted = false;
         }

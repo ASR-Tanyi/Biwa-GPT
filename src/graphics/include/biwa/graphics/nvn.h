@@ -217,6 +217,7 @@ class NvnFrame {
     BiwaNsoResult SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult Stop(std::string_view operation, std::string_view reason);
+    void TraceCall(const BiwaCpu& cpu, BiwaNsoContext& context, const char* name, BiwaNsoResult result) const;
 
     std::mutex mutex_;
     const FrameMode mode_;

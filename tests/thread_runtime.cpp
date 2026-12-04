@@ -59,6 +59,14 @@ class BlockingOutput : public std::streambuf {
 
 BiwaNsoResult Worker(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto marker = cpu->x[0];
+    cpu->x[2] = 0;
+    cpu->x[3] = UINT64_MAX;
+    if (biwa_nso_svc(cpu, context, 0x18) != BIWA_NSO_OK || cpu->x[0] != 0xec01) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    if (biwa_nso_svc(cpu, context, 0x10) != BIWA_NSO_OK || cpu->x[0] != 2) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
     const char message = 'B';
     cpu->x[0] = cpu->tpidrro_el0;
     cpu->x[1] = 1;
@@ -132,7 +140,19 @@ BiwaNsoResult Main(BiwaCpu* cpu, BiwaNsoContext* context) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     const auto handle = static_cast<std::uint32_t>(cpu->x[1]);
-    if (!Join(cpu, context, handle, 0, kTimedOut)) {
+    const auto set_affinity = [&](std::uint64_t target, std::int32_t core, std::uint64_t mask, std::uint32_t result) {
+        cpu->x[0] = target;
+        cpu->x[1] = static_cast<std::uint32_t>(core);
+        cpu->x[2] = mask;
+        return biwa_nso_svc(cpu, context, 0x0f) == BIWA_NSO_OK && cpu->x[0] == result;
+    };
+    if (!set_affinity(0, 2, 4, 0xe401) || !set_affinity(handle, 2, 8, 0xe201) ||
+        !set_affinity(handle, 2, 1, 0xe801) || !set_affinity(handle, 2, 4, 0) ||
+        !set_affinity(handle, -3, 1, 0xe801) || !Join(cpu, context, handle, 0, kTimedOut)) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    cpu->x[0] = handle;
+    if (biwa_nso_svc(cpu, context, 0x19) != BIWA_NSO_OK || cpu->x[0] != 0) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     cpu->x[0] = handle;

@@ -48,6 +48,7 @@ struct GuestMapping {
     std::uint32_t attributes = 0;
 };
 
+inline constexpr std::uint32_t kIsBorrowed = 1;
 inline constexpr std::uint32_t kPermissionLocked = 0x10;
 enum class GuestProtectionResult { kOk, kInvalidRange, kOutOfMemory };
 
@@ -71,6 +72,8 @@ class GuestMemory {
     [[nodiscard]] std::optional<std::uint64_t> ResizeHeap(std::uint64_t size);
     [[nodiscard]] GuestProtectionResult UpdateCodeDataProtection(
         std::uint64_t address, std::size_t size, std::optional<GuestAccess> access, bool lock);
+    [[nodiscard]] GuestProtectionResult MapStack(std::uint64_t destination, std::uint64_t source, std::size_t size);
+    [[nodiscard]] bool UnmapStack(std::uint64_t destination, std::uint64_t source, std::size_t size);
     [[nodiscard]] GuestMapping Query(std::uint64_t address) const;
     [[nodiscard]] std::uint64_t AccessibleBytes() const;
     [[nodiscard]] bool Read(std::uint64_t address, std::span<std::byte> out) const;
@@ -96,9 +99,14 @@ class GuestMemory {
         std::vector<std::byte> bytes;
         std::uint32_t attributes = 0;
         bool backed = true;
+        bool stack_alias = false;
     };
     using Regions = std::map<std::uint64_t, Region>;
+    Status MapLocked(std::uint64_t address, std::uint64_t size, GuestAccess access,
+                     std::span<const std::byte> initial, GuestMemoryType type);
+    void UnmapLocked(Regions::iterator region);
     [[nodiscard]] Regions::const_iterator Find(std::uint64_t address, std::size_t size, GuestAccess access) const;
+    [[nodiscard]] GuestMapping VisibleMapping(Regions::const_iterator region, std::uint64_t address) const;
     [[nodiscard]] bool ContainsRange(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool OverlapsMappings(std::uint64_t begin, std::uint64_t end) const;
     [[nodiscard]] const std::byte* Backing(Regions::const_iterator region) const;
@@ -120,6 +128,11 @@ class GuestMemory {
     };
 
     Regions regions_;
+    struct StackAlias {
+        std::uint64_t source_end;
+        std::uint64_t destination;
+    };
+    std::map<std::uint64_t, StackAlias> stack_aliases_;  // keyed by the borrowed source address
     std::optional<Heap> heap_;
     std::uint64_t address_limit_ = 0;  // Exclusive upper bound. Zero represents the full 64-bit range.
     std::unique_ptr<std::uint8_t[], WindowDeleter> window_{nullptr, {}};

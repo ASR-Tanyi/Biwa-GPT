@@ -4,7 +4,9 @@
 
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -29,7 +31,14 @@ constexpr auto kDefaultMode = FrameMode::kOffscreen;
 // The NSO group starts between the default heap and the stack, TLS and thunk mappings.
 constexpr std::uint64_t kImageBase = UINT64_C(0x5000000000);
 
-int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
+struct LaunchOptions {
+    FrameMode mode = kDefaultMode;
+    bool fastmem = false;
+    bool strict_ipc = false;
+    std::optional<std::filesystem::path> trace;
+};
+
+int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     const auto workspace = ReadWorkspace(data);
     if (!workspace) {
         std::cerr << workspace.error() << '\n';
@@ -43,10 +52,21 @@ int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
     options.contiguous_modules = true;
     options.identity.thread_handle = runtime::kMainThreadHandle;
     ConfigurePortBoot(options);
-    options.fastmem = fastmem || options.fastmem;
+    options.fastmem = launch.fastmem || options.fastmem;
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
     options.debug_output = &std::cerr;
+    options.diagnostic_output = &std::cerr;
+    options.strict_ipc = launch.strict_ipc || options.strict_ipc;
+    std::ofstream trace;
+    if (launch.trace) {
+        trace.open(*launch.trace, std::ios::binary);
+        if (!trace) {
+            std::cerr << std::format("Could not open trace file {}\n", launch.trace->string());
+            return 1;
+        }
+        options.trace_output = &trace;
+    }
     if (workspace->romfs) {
         options.romfs_image = data / "romfs.bin";
         const auto file = InputFile::Open(options.romfs_image);
@@ -66,7 +86,7 @@ int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
         companions.push_back({name, exefs / name, 0, kGamePrograms[i]});
     }
     options.companions = companions;
-    NvnFrame nvn(mode, kPortPipeline);
+    NvnFrame nvn(launch.mode, kPortPipeline);
     options.port_data = &nvn;
     options.thunk_base = UINT64_C(0x7fff100000);
     options.thunks = NvnFrame::Thunks();
@@ -76,14 +96,13 @@ int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
         return 1;
     }
     if (const auto& failure = nvn.failure()) {
-        std::cerr << std::format("{}: NVN stopped at guest PC {:#x}: ", workspace->revision, report->cpu.pc)
-                  << *failure << '\n';
         return failure->code() == Errc::kNotFound ? 77 : 1;
     }
     if (report->result != BIWA_NSO_SUPERVISOR_CALL || report->svc != runtime::kSvcExitProcess) {
-        std::cerr << std::format("{}: Biwa stopped with result {} and SVC {:#x} at guest PC {:#x} (fault {:#x})\n",
-                                 workspace->revision, static_cast<int>(report->result), report->svc,
-                                 report->cpu.pc, report->fault_address);
+        if (report->result == BIWA_NSO_OK || report->result == BIWA_NSO_THREAD_EXIT) {
+            std::cerr << std::format("{}: guest execution ended before ExitProcess at PC {:#x}\n",
+                                     workspace->revision, report->cpu.pc);
+        }
         return 1;
     }
     std::cout << std::format("ExitProcess frames={}", nvn.frames());
@@ -95,7 +114,7 @@ int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
         std::cout << " presented=" << nvn.frames();
     }
     std::cout << std::endl;
-    if (mode == FrameMode::kWindow) {
+    if (launch.mode == FrameMode::kWindow) {
         nvn.WaitForClose();
     }
     return 0;
@@ -105,28 +124,31 @@ int Launch(const std::filesystem::path& data, FrameMode mode, bool fastmem) {
 }  // namespace biwa::game
 
 int main(int argc, char** argv) {
-    bool offscreen = false;
-    bool fastmem = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view option = argv[i];
-        if (option == "--offscreen" && !offscreen) {
-            offscreen = true;
-        } else if (option == "--fastmem" && !fastmem) {
-            fastmem = true;
-        } else {
-            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem]\n";
-            return 2;
-        }
-    }
     try {
+        biwa::game::LaunchOptions options;
+        bool offscreen = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view option = argv[i];
+            if (option == "--offscreen" && !offscreen) {
+                offscreen = true;
+                options.mode = biwa::graphics::FrameMode::kOffscreen;
+            } else if (option == "--fastmem" && !options.fastmem) {
+                options.fastmem = true;
+            } else if (option == "--strict-ipc" && !options.strict_ipc) {
+                options.strict_ipc = true;
+            } else if (option == "--trace" && !options.trace && i + 1 < argc) {
+                options.trace = std::filesystem::path(argv[++i]);
+            } else {
+                std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n";
+                return 2;
+            }
+        }
         const auto exe = biwa::ExecutablePath();
         if (!exe) {
             std::cerr << exe.error() << '\n';
             return 1;
         }
-        return biwa::game::Launch(exe->parent_path() / "data",
-                                  offscreen ? biwa::graphics::FrameMode::kOffscreen : biwa::game::kDefaultMode,
-                                  fastmem);
+        return biwa::game::Launch(exe->parent_path() / "data", options);
     } catch (const std::exception& error) {
         std::cerr << "Biwa: " << error.what() << '\n';
         return 1;

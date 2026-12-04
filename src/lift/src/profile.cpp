@@ -268,10 +268,14 @@ PortModules ParseRevision(const Json& revision) {
         if (!IsPortModuleName(name)) {
             Invalid(std::format("invalid module name '{}'", name));
         }
-        CheckFields(metadata, {"build_id", "sha256", "entry", "fallback_on_unsupported"}, "module");
+        CheckFields(metadata, {"build_id", "sha256", "entry", "fallback_on_unsupported", "lift"}, "module");
         const auto fallback = metadata.find("fallback_on_unsupported");
         if (fallback != metadata.end() && !fallback->is_boolean()) {
             Invalid("module fallback_on_unsupported must be a boolean");
+        }
+        const auto mode = metadata.contains("lift") ? ReadString(metadata, "lift") : "all";
+        if (mode != "all" && mode != "selected") {
+            Invalid("module lift must be 'all' or 'selected'");
         }
         parsed.try_emplace(name, PortRevision{
             .build_id = ReadHex<32>(metadata, "build_id"),
@@ -282,6 +286,7 @@ PortModules ParseRevision(const Json& revision) {
             .entry = metadata.contains("entry") ? std::optional{ReadAddress(metadata, "entry")} : std::nullopt,
             .module = name,
             .fallback_on_unsupported = fallback != metadata.end() && fallback->get<bool>(),
+            .analysis = {.discover_entries = mode == "all"},
         });
     }
     ReadBindings(revision, "hooks", parsed, &PortRevision::hooks);
