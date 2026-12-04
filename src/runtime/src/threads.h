@@ -51,7 +51,6 @@ class GuestThreads {
         std::uint64_t mutex = 0;
         std::uint64_t condition = 0;
         std::uint64_t order = 0;
-        std::uint32_t pending_result = 0;
         std::condition_variable ready;
         GuestThreads* owner = nullptr;
 #ifdef _WIN32
@@ -73,7 +72,7 @@ class GuestThreads {
     BiwaNsoResult CallLocked(Thread& thread, std::uint16_t svc, const Ipc& ipc, std::unique_lock<std::mutex>& lock);
     void SignalCondition(std::uint64_t address, std::int32_t count);
     bool ReleaseMutex(std::uint64_t address);
-    void Reacquire(Thread& thread, std::uint32_t result);
+    void Reacquire(Thread& thread);
     bool HasConditionWaiter(std::uint64_t address) const;
     Thread* FirstWaiter(State state, std::uint64_t address);
     void Wake(Thread& thread, std::uint32_t result);

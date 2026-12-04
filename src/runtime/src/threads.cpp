@@ -328,7 +328,6 @@ BiwaNsoResult GuestThreads::Lock(Thread& thread) {
     thread.state = State::kMutex;
     thread.mutex = address;
     thread.order = next_order_++;
-    thread.pending_result = 0;
     return BIWA_NSO_YIELD;
 }
 
@@ -362,7 +361,7 @@ bool GuestThreads::ReleaseMutex(std::uint64_t address) {
         return false;
     }
     if (next) {
-        Wake(*next, next->pending_result);
+        Wake(*next, 0);
     }
     return true;
 }
@@ -386,7 +385,8 @@ BiwaNsoResult GuestThreads::WaitCondition(Thread& thread) {
         (*tag & ~kWaiters) != thread.handle) {
         return Complete(cpu, kResultInvalidHandle);
     }
-    if (!memory_.WriteSyncWord(condition, 1)) {
+    // Publish the waiter hint before handing the mutex to another thread.
+    if (!memory_.WriteSyncWord(condition, delay != 0 || HasConditionWaiter(condition))) {
         return Complete(cpu, kResultInvalidPointer);
     }
     if (!ReleaseMutex(mutex)) {
@@ -394,6 +394,9 @@ BiwaNsoResult GuestThreads::WaitCondition(Thread& thread) {
             (void)memory_.WriteSyncWord(condition, 0);
         }
         return Complete(cpu, kResultInvalidPointer);
+    }
+    if (delay == 0) {
+        return Complete(cpu, kTimedOut);
     }
     thread.state = State::kCondition;
     thread.mutex = mutex;
@@ -403,7 +406,7 @@ BiwaNsoResult GuestThreads::WaitCondition(Thread& thread) {
     return BIWA_NSO_YIELD;
 }
 
-void GuestThreads::Reacquire(Thread& thread, std::uint32_t result) {
+void GuestThreads::Reacquire(Thread& thread) {
     const auto word = memory_.ReadSyncWord(thread.mutex);
     if (!word) {
         Wake(thread, kResultInvalidPointer);
@@ -422,12 +425,11 @@ void GuestThreads::Reacquire(Thread& thread, std::uint32_t result) {
             continue;
         }
         if (available) {
-            Wake(thread, result);
+            Wake(thread, 0);
         } else {
             thread.state = State::kMutex;
             thread.deadline = Clock::time_point::max();
             thread.order = next_order_++;
-            thread.pending_result = result;
         }
         return;
     }
@@ -444,7 +446,7 @@ void GuestThreads::SignalCondition(std::uint64_t address, std::int32_t count) {
         if (!next) {
             break;
         }
-        Reacquire(*next, 0);
+        Reacquire(*next);
     }
     if (!HasConditionWaiter(address)) {
         (void)memory_.WriteSyncWord(address, 0);
@@ -469,11 +471,7 @@ GuestThreads::Clock::time_point GuestThreads::WakeReady() {
                 Wake(thread, 0);
             } else if (thread.state == State::kCondition) {
                 const auto condition = thread.condition;
-                if (options_.condvar_timeout_reacquires) {
-                    Reacquire(thread, kTimedOut);
-                } else {
-                    Wake(thread, kTimedOut);
-                }
+                Wake(thread, kTimedOut);
                 if (!HasConditionWaiter(condition)) {
                     (void)memory_.WriteSyncWord(condition, 0);
                 }

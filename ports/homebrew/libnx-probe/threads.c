@@ -15,7 +15,7 @@ static _Alignas(64) volatile u32 exclusive_total;
 static _Alignas(64) volatile u32 stress_mutex;
 static _Alignas(64) volatile u32 cross_thread_word;
 static _Alignas(64) volatile u32 exclusive_phase;
-static volatile u32 gate, condition, prepared, awakened, failed;
+static volatile u32 gate, condition, prepared, awakened, failed, release_owner;
 static u32 locked_total;
 static unsigned order[kWorkers];
 
@@ -190,7 +190,7 @@ static bool Stress(Handle tag, s32 broadcast) {
         return false;
     }
     svcSignalProcessWideKey((u32*)&condition, 1);
-    if (Load(&gate) != (tag | kWaiters) || Load(&awakened) != 0 ||
+    if (Load(&gate) != (tag | kWaiters) || Load(&awakened) != 0 || Load(&condition) != 1 ||
         !Unlock(&gate, tag) || !Await(&awakened, 1) || !Lock(&gate, tag) ||
         Load(&awakened) != 1 || order[0] != expected_order[0]) {
         return false;
@@ -221,7 +221,12 @@ static bool Stress(Handle tag, s32 broadcast) {
 static void TimeoutOwner(void* arg) {
     (void)arg;
     const Handle tag = TlrHandle();
-    if (!Lock(&gate, tag) || !Await(&gate, tag | kWaiters) || !Unlock(&gate, tag)) {
+    if (!Lock(&gate, tag)) {
+        Store(&failed, 1);
+        svcExitThread();
+    }
+    const bool released = Await(&release_owner, 1);
+    if (!Unlock(&gate, tag) || !released) {
         Store(&failed, 1);
     }
     svcExitThread();
@@ -234,7 +239,7 @@ static bool CheckTimeout(Handle tag) {
         return false;
     }
     if (svcWaitProcessWideKeyAtomic((u32*)&gate, (u32*)&condition, tag, 0) != kTimeout ||
-        Load(&gate) != tag || Load(&condition) != 0) {
+        Load(&gate) != 0 || Load(&condition) != 0 || !Lock(&gate, tag)) {
         return false;
     }
 
@@ -243,9 +248,21 @@ static bool CheckTimeout(Handle tag) {
         R_FAILED(svcStartThread(owner)) || !Await(&gate, tag | kWaiters)) {
         return false;
     }
-    return svcWaitProcessWideKeyAtomic((u32*)&gate, (u32*)&condition, tag, 1000000) == kTimeout &&
-           Load(&gate) == tag && Load(&condition) == 0 && Unlock(&gate, tag) &&
-           Join(owner) && Load(&failed) == 0;
+    const Result result = svcWaitProcessWideKeyAtomic((u32*)&gate, (u32*)&condition, tag, 1000000);
+    const bool timed_out = result == kTimeout && Load(&gate) == owner && Load(&condition) == 0;
+    Store(&release_owner, 1);
+    if (!Join(owner) || !timed_out || Load(&failed) != 0) {
+        return false;
+    }
+
+    CondVar cv;
+    Mutex mutex;
+    condvarInit(&cv);
+    mutexInit(&mutex);
+    mutexLock(&mutex);
+    const bool libnx_relocked = condvarWaitTimeout(&cv, &mutex, 0) == kTimeout && mutex == tag && cv == 0;
+    mutexUnlock(&mutex);
+    return libnx_relocked && mutex == 0;
 }
 
 int main(void) {

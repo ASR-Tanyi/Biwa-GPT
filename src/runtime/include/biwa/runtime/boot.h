@@ -68,7 +68,6 @@ struct BootOptions {
     std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
     bool fastmem = false;  // Reserve the guest window before loading any images.
     bool cooperative_threads = false;  // Deterministic single-host-thread execution for tests.
-    bool condvar_timeout_reacquires = true;
 };
 
 struct BootReport {

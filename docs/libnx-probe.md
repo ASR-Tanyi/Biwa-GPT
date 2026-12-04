@@ -47,9 +47,9 @@ python3 ports/homebrew/libnx-probe/prepare.py probe-threads --threads
 ./probe-threads/play/libnx-threads --offscreen --fastmem
 ```
 
-The probe checks that an ordinary same-value store by a worker invalidates the main thread's `LDXR` reservation. Four workers then contend on a mutex using `LDAXR` and `STLXR`, exercise kernel handoff and simultaneous exclusive increments, and check guest priority and FIFO order. Condition waits cover one signal, broadcasts with counts of `-1` and `0`, and timeouts that return holding the mutex after contending for reacquisition. Worker IDs, TLRs, and joins are checked before the guest sends the `fsp-srv` HIPC X descriptor request.
+The probe checks that an ordinary same-value store by a worker invalidates the main thread's `LDXR` reservation. Four workers then contend on a mutex using `LDAXR` and `STLXR`, exercise kernel handoff and simultaneous exclusive increments, and check guest priority and FIFO order. Condition waits cover one signal, broadcasts with counts of `-1` and `0`, the guest waiter hint, raw timeouts with the mutex released, and relocking through stock libnx. Worker IDs, TLRs, and joins are checked before the guest sends the `fsp-srv` HIPC X descriptor request.
 
-Both runs should print `Biwa libnx threads probe passed` and `ExitProcess frames=0`. CI runs them on Windows and Linux, including a Linux ThreadSanitizer build. The separate `threads_checked` and `threads_fastmem` tests cover guest progress during blocked host output and both timeout options. [Guest thread runtime](architecture.md#guest-threads)
+Both runs should print `Biwa libnx threads probe passed` and `ExitProcess frames=0`. CI runs them on Windows and Linux, including a Linux ThreadSanitizer build. The separate `threads_checked` and `threads_fastmem` tests cover guest progress during blocked host output and zero and positive raw timeouts. [Guest thread runtime](architecture.md#guest-threads)
 
 ## Startup scope
 
