@@ -82,6 +82,7 @@ class GuestMemory {
     [[nodiscard]] std::uint64_t AccessibleBytes() const;
     [[nodiscard]] bool Read(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] bool Write(std::uint64_t address, std::span<const std::byte> data);
+    [[nodiscard]] bool PublishShared(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool ReadOrdered(std::uint64_t address, std::span<std::byte> out) const;
     [[nodiscard]] bool WriteOrdered(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool ReadExclusive(std::uint64_t address, std::span<std::byte> out, const BiwaCpu* owner = nullptr);

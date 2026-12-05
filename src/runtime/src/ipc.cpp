@@ -8,10 +8,12 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "biwa/runtime/boot.h"
 #include "biwa/runtime/memory.h"
@@ -68,6 +70,7 @@ struct IpcReply {
 namespace {
 
 constexpr auto kInvalidArgument = KernelResult(14);
+constexpr auto kOutOfMemory = KernelResult(104);
 constexpr auto kOutOfHandles = KernelResult(105);
 constexpr auto kInvalidCurrentMemory = KernelResult(106);
 constexpr auto kOutOfRange = KernelResult(119);
@@ -126,6 +129,15 @@ constexpr std::uint32_t kConvertCurrentObjectToDomain = 0;
 constexpr std::uint32_t kCopyFromCurrentDomain = 1;
 constexpr std::uint32_t kCloneCurrentObject = 2;
 constexpr std::uint32_t kQueryPointerBufferSize = 3;
+constexpr std::uint32_t kHidPointerBufferSize = 0x100;
+constexpr std::uint32_t kSetSupportedNpadIds = 102;
+constexpr std::size_t kNpadHoldOffset = 0x3e208;  // Hold orientation within HID's NpadCondition.
+struct NpadHoldState {
+    std::uint32_t orientation;
+    std::uint8_t valid = 1;
+    std::array<std::byte, 3> reserved{};
+};
+static_assert(sizeof(NpadHoldState) == 8 && offsetof(NpadHoldState, valid) == 4);
 constexpr std::uint32_t kGetLanguageCode = 0;
 constexpr std::uint32_t kMakeLanguageCode = 2;
 constexpr std::uint32_t kGetAvailableLanguageCodes2 = 5;
@@ -189,6 +201,8 @@ std::string_view ServiceName(IpcService service) {
 bool IsSharedMemory(IpcService service) {
     return service == IpcService::kHidSharedMemory || service == IpcService::kTimeSharedMemory;
 }
+
+bool IsNpadId(std::uint32_t id) { return id <= 7 || id == 0x10 || id == 0x20; }
 
 MapAliasBuffer DecodeMapAlias(std::span<const std::uint32_t, kMapAliasWords> words) {
     const auto upper = words[2];
@@ -651,7 +665,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(SessionObject& sessi
         if (request.sends_pid || !request.payload.empty()) {
             return std::unexpected(kInvalidArgument);
         }
-        return IpcReply{.payload_words = 1};
+        const auto size = session.service == IpcService::kHid ? kHidPointerBufferSize : 0;
+        return IpcReply{.payload = {size}, .payload_words = 1};
     }
     if (session.service == IpcService::kManager) {
         return IpcReply{.result = kUnknownCommand};
@@ -1132,6 +1147,130 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
     return IpcReply{.output = output};
 }
 
+std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap) {
+    const std::lock_guard lock(mutex_);
+    if (unmap) {
+        if (!hid_mappings_.contains(address) || !memory.Unmap(address, kHidSharedMemorySize, GuestMemoryType::kShared)) {
+            return kInvalidCurrentMemory;
+        }
+        hid_mappings_.erase(address);
+        return 0;
+    }
+    try {
+        const NpadHoldState hold{.orientation = npad_hold_type_};
+        std::vector<std::byte> snapshot(kNpadHoldOffset + sizeof(hold));
+        std::memcpy(snapshot.data() + kNpadHoldOffset, &hold, sizeof(hold));
+        const auto [entry, inserted] = hid_mappings_.insert(address);
+        if (!inserted) {
+            return kInvalidCurrentMemory;
+        }
+        if (!memory.Map(address, kHidSharedMemorySize, GuestAccess::kRead, snapshot, GuestMemoryType::kShared)) {
+            hid_mappings_.erase(entry);
+            return kInvalidCurrentMemory;
+        }
+    } catch (const std::bad_alloc&) {
+        return kOutOfMemory;
+    }
+    return 0;
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& request, GuestMemory& memory) {
+    switch (request.command) {
+        case 0:  // CreateAppletResource
+        case 101:  // GetSupportedNpadStyleSet
+        case kSetSupportedNpadIds:
+        case 120:  // SetNpadJoyHoldType
+        case 121:  // GetNpadJoyHoldType
+            if (!request.sends_pid || request.payload_bytes != (request.command == 120 ? 16 : 8)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (ReadU64(request.payload, 0) != process_id_) {
+                return IpcReply{.result = kInvalidClient};
+            }
+            break;
+        case 100:  // SetSupportedNpadStyleSet
+        case 106:  // AcquireNpadStyleSetUpdateEventHandle
+        case 109:  // ActivateNpadWithRevision
+        case 124:  // SetNpadJoyAssignmentModeDual
+            if (!request.sends_pid || request.payload_bytes != (request.command == 106 ? 24 : 16)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (ReadU64(request.payload, 2) != process_id_) {
+                return IpcReply{.result = kInvalidClient};
+            }
+            break;
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+    switch (request.command) {
+        case 0: {
+            if (request.domain_object) {
+                return StageDomainObject(IpcService::kHidResource);
+            }
+            const auto resource = Open(IpcService::kHidResource);
+            return IpcReply{.result = resource.result, .move_handle = resource.handle};
+        }
+        case 100:
+            npad_styles_ = request.payload[0];
+            return IpcReply{};
+        case 101:
+            return IpcReply{.payload = {npad_styles_}, .payload_words = 1};
+        case kSetSupportedNpadIds: {
+            if (!request.send_alias_words.empty() || request.send_pointer_words.size() != kPointerWords) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto input = DecodePointer(request.send_pointer_words.first<kPointerWords>());
+            std::array<std::uint32_t, 10> ids{};
+            if (input.index != 0 || input.size % sizeof(ids[0]) != 0 || input.size > sizeof(ids)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto provided = std::span(ids).first(input.size / sizeof(ids[0]));
+            if (!provided.empty() && !memory.Read(input.address, std::as_writable_bytes(provided))) {
+                return std::unexpected(kInvalidCurrentMemory);
+            }
+            if (!std::ranges::all_of(provided, IsNpadId)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{};
+        }
+        case 106: {
+            if (!IsNpadId(request.payload[0])) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto event = Open(IpcService::kIdleEvent);
+            return IpcReply{.result = event.result, .copy_handle = event.handle};
+        }
+        case 109:
+            // An attached applet can activate empty Npad rings before a controller is connected.
+            return IpcReply{};
+        case 120: {
+            const auto orientation = ReadU64(request.payload, 2);
+            if (orientation > 1) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const NpadHoldState hold{.orientation = static_cast<std::uint32_t>(orientation)};
+            const auto bytes = std::as_bytes(std::span(&hold, 1));
+            for (const auto base : hid_mappings_) {
+                if (!memory.PublishShared(base + kNpadHoldOffset, bytes)) {
+                    return std::unexpected(kInvalidCurrentMemory);
+                }
+            }
+            npad_hold_type_ = hold.orientation;
+            return IpcReply{};
+        }
+        case 121:
+            return IpcReply{.payload = {npad_hold_type_}, .payload_words = 2};
+        case 124:
+            // The empty Npad rings already advertise dual assignment mode.
+            if (!IsNpadId(request.payload[0])) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{};
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, const IpcRequest& request,
                                                     GuestMemory& memory, std::uint64_t address,
                                                     std::unique_lock<std::mutex>& lock, IpcCall* call) {
@@ -1160,6 +1299,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
     }
     if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
+        !(service == IpcService::kHid && request.command == kSetSupportedNpadIds) &&
         !(service == IpcService::kBinder && request.command == 0)) {
         return std::unexpected(kUnsupported);
     }
@@ -1247,23 +1387,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kAppletStorage:
         case IpcService::kAppletStorageAccessor:
             return DispatchApplet(service, request);
-        case IpcService::kHid: {
-            if (request.command != 0) {  // CreateAppletResource
-                return IpcReply{.result = kUnknownCommand};
-            }
-            if (!request.sends_pid || request.payload.size() != 2) {
-                return std::unexpected(kInvalidArgument);
-            }
-            const auto aruid = request.payload[0] | (std::uint64_t{request.payload[1]} << 32);
-            if (aruid != process_id_) {
-                return IpcReply{.result = kInvalidClient};
-            }
-            if (request.domain_object) {
-                return StageDomainObject(IpcService::kHidResource);
-            }
-            const auto resource = Open(IpcService::kHidResource);
-            return IpcReply{.result = resource.result, .move_handle = resource.handle};
-        }
+        case IpcService::kHid:
+            return DispatchHid(request, memory);
         case IpcService::kHidResource: {
             if (request.command != 0) {  // GetSharedMemoryHandle
                 return IpcReply{.result = kUnknownCommand};

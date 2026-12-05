@@ -678,6 +678,20 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
     return true;
 }
 
+bool GuestMemory::PublishShared(std::uint64_t address, std::span<const std::byte> data) {
+    const auto lock = Lock();
+    const auto region = Find(address, data.size(), GuestAccess::kRead);
+    if (region == regions_.end() || region->second.type != GuestMemoryType::kShared) {
+        return false;
+    }
+    auto* const destination = const_cast<std::byte*>(Backing(region)) + (address - region->first);
+    if (!data.empty()) {
+        std::memcpy(destination, data.data(), data.size());
+        InvalidateReservations(address, data.size());
+    }
+    return true;
+}
+
 void GuestMemory::InvalidateReservations(std::uint64_t address, std::size_t size) {
     if (size == 0) {
         return;

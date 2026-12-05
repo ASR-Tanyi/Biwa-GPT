@@ -1221,12 +1221,23 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
                         b.Call(BIWA_SEM(sem_vector_add), b.ReadV(n), b.ReadV((word >> 16) & 31), size));
             return Lowered::kDone;
         }
+        case Op::CMEQ_reg_2:
         case Op::CMEQ_zero_2: {
             const auto size = (word >> 22) & 3;
             if (!q && size == 3) {
                 return Lowered::kUndefined;
             }
-            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_cmeq_zero), b.ReadV(n), size));
+            const auto right = op == Op::CMEQ_reg_2 ? b.ReadV((word >> 16) & 31)
+                                                    : b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u);
+            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_cmeq), b.ReadV(n), right, size));
+            return Lowered::kDone;
+        }
+        case Op::UMAXV: {
+            const auto size = (word >> 22) & 3;
+            if (size == 3 || (size == 2 && !q)) {
+                return Lowered::kUndefined;
+            }
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_umaxv), b.ReadV(n), size, q));
             return Lowered::kDone;
         }
         case Op::UMINP: {

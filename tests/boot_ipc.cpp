@@ -416,6 +416,41 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("SM must open the HID service");
     }
     const auto hid = reply[3];
+    const std::array<std::uint32_t, 17> activate_npad{
+        6, 0x8000000c, 1, 0, 0, 0, 0, 0, kSfci, 1, 109, 0, 5, 0, 1, 0, 0,
+    };
+    constexpr std::array<std::uint32_t, 2> npad_ids{0, 0x20};
+    const auto npad_ids_address = cpu->sp - 0x100;
+    const auto x_descriptor = static_cast<std::uint32_t>(sizeof(npad_ids) << 16 |
+        ((npad_ids_address >> 32) & 0xf) << 12 | ((npad_ids_address >> 36) & 0x3f) << 6);
+    const std::array<std::uint32_t, 17> set_npad_ids{
+        0x00010006, 0x8000000a, 1, 0, 0, x_descriptor, static_cast<std::uint32_t>(npad_ids_address), 0,
+        kSfci, 1, 102, 0, 1, 0, 0, 0, 0,
+    };
+    const std::array<std::uint32_t, 19> get_style_event{
+        6, 0x8000000e, 1, 0, 0, 0, 0, 0, kSfci, 1, 106, 0, 0x20, 0, 1, 0, 0, 0, 0,
+    };
+    auto wrong_applet = activate_npad;
+    wrong_applet[14] = 2;
+    auto set_npad_styles = activate_npad;
+    set_npad_styles[10] = 100;
+    set_npad_styles[12] = 0x1f;
+    auto get_npad_styles = kRegister;
+    get_npad_styles[10] = 101;
+    get_npad_styles[12] = 1;
+    auto unreadable_ids = set_npad_ids;
+    unreadable_ids[5] = sizeof(npad_ids) << 16;
+    unreadable_ids[6] = 0;
+    if (!send(hid, kQueryBuffer) || !response(0, 7) || reply[8] < sizeof(npad_ids) ||
+        !send(hid, wrong_applet) || !response(0x415) || !send(hid, activate_npad) || !response(0) ||
+        !context->write(context->state, npad_ids_address, npad_ids.data(), sizeof(npad_ids)) ||
+        !rejected(hid, unreadable_ids, 0xd401) || !send(hid, set_npad_ids) || !response(0) ||
+        !send(hid, set_npad_styles) || !response(0) || !send(hid, get_npad_styles) || !response(0, 7) ||
+        reply[8] != 0x1f ||
+        !send(hid, get_style_event) || !response(0, 0x80000004) || reply[2] != 2 ||
+        !with_handle(kCloseHandle, reply[3], 0)) {
+        return Failure("HID Npad initialization must validate the applet and controller list and return a copied event");
+    }
     auto create_resource = kRegister;
     create_resource[12] = 1;  // The boot process's default applet resource user ID.
     if (!send(hid, create_resource) || !moved()) {
@@ -427,8 +462,21 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     }
     const auto shared = reply[3];
     std::uint8_t hid_byte = 1;
+    std::array<std::uint32_t, 2> hold{};
+    auto set_hold = activate_npad;
+    set_hold[10] = 120;
+    set_hold[12] = 1;  // Applet resource user ID.
+    set_hold[14] = 1;  // Horizontal orientation.
+    auto get_hold = kRegister;
+    get_hold[10] = 121;
+    get_hold[12] = 1;
     if (!map_shared(0x13, shared, 0x40000, 3, 0xd801) || !map_shared(0x13, shared, 0x40000, 1, 0) ||
         !context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) || hid_byte != 0 ||
+        !context->read(context->state, mapped_address + 0x3e208, hold.data(), sizeof(hold)) ||
+        hold != decltype(hold){0, 1} || !send(hid, set_hold) || !response(0) ||
+        !send(hid, get_hold) || !response(0, 8) || reply[8] != 1 || reply[9] != 0 ||
+        !context->read(context->state, mapped_address + 0x3e208, hold.data(), sizeof(hold)) ||
+        hold != decltype(hold){1, 1} ||
         context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
         !map_shared(0x14, shared, 0x40000, 0, 0) || context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
         !with_handle(kCloseHandle, shared, 0) || !with_handle(kCloseHandle, resource, 0) || !with_handle(kCloseHandle, hid, 0)) {

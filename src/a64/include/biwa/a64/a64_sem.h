@@ -1583,17 +1583,27 @@ static inline SemVector sem_vector_add(SemVector left, SemVector right, unsigned
     }
 }
 
-static inline SemVector sem_vector_cmeq_zero(SemVector value, unsigned size) {
-    const SemVector zero = {0, 0};
+static inline SemVector sem_vector_cmeq(SemVector left, SemVector right, unsigned size) {
     switch (size) {
         case 0:
-            return (SemVector)((SemVectorBytes)value == (SemVectorBytes)zero);
+            return (SemVector)((SemVectorBytes)left == (SemVectorBytes)right);
         case 1:
-            return (SemVector)((SemVectorHalfwords)value == (SemVectorHalfwords)zero);
+            return (SemVector)((SemVectorHalfwords)left == (SemVectorHalfwords)right);
         case 2:
-            return (SemVector)((SemVectorWords)value == (SemVectorWords)zero);
+            return (SemVector)((SemVectorWords)left == (SemVectorWords)right);
         default:
-            return (SemVector)(value == zero);
+            return (SemVector)(left == right);
+    }
+}
+
+static inline SemVector sem_vector_umaxv(SemVector value, unsigned size, bool q) {
+    if (!q) {
+        value = sem_vector_low64(value);
+    }
+    switch (size) {
+        case 0: return sem_vector_halves(__builtin_reduce_max((SemVectorBytes)value), 0);
+        case 1: return sem_vector_halves(__builtin_reduce_max((SemVectorHalfwords)value), 0);
+        default: return sem_vector_halves(__builtin_reduce_max((SemVectorWords)value), 0);
     }
 }
 

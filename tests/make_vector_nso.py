@@ -50,6 +50,10 @@ def vector_words(rng):
                 m = d if sample in (0, 2) else rng.randrange(32)
                 yield 0x0E208400 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
                 yield 0x0E209800 | (q << 30) | (size << 22) | (n << 5) | d
+                compare = n if sample in (1, 3) else m
+                yield 0x2E208C00 | (q << 30) | (size << 22) | (compare << 16) | (n << 5) | d
+                if size < 2 or (size == 2 and q):
+                    yield 0x2E30A800 | (q << 30) | (size << 22) | (n << 5) | d
                 if size < 3:
                     yield 0x2E20AC00 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
                     bits = 8 << size

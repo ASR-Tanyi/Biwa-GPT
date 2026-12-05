@@ -443,6 +443,7 @@ struct TimeSnapshot {
     TimeRecord<SystemClockContext> local;
     TimeRecord<SystemClockContext> network;
 };
+
 static_assert(sizeof(TimeSnapshot) == 0xc8 && offsetof(TimeSnapshot, local) == 0x38 &&
               offsetof(TimeSnapshot, network) == 0x80);
 
@@ -460,19 +461,21 @@ std::uint32_t MapSharedMemory(const BiwaCpu& cpu, Execution& execution, bool unm
     if (size != (is_time ? kTimeSharedMemorySize : kHidSharedMemorySize)) {
         return kResultInvalidSize;
     }
+    if (!unmap && static_cast<std::uint32_t>(cpu.x[3]) != static_cast<std::uint32_t>(GuestAccess::kRead)) {
+        return kResultInvalidNewMemoryPermission;
+    }
+    if (!is_time) {
+        return execution.ipc.MapHidMemory(execution.memory, address, unmap);
+    }
     if (unmap) {
         return execution.memory.Unmap(address, size, GuestMemoryType::kShared) ? 0 : kResultInvalidCurrentMemory;
-    }
-    if (static_cast<std::uint32_t>(cpu.x[3]) != static_cast<std::uint32_t>(GuestAccess::kRead)) {
-        return kResultInvalidNewMemoryPermission;
     }
     const SteadyClockContext steady{0, {static_cast<std::uint64_t>(execution.clock_epoch),
                                         static_cast<std::uint64_t>(execution.counter_start.time_since_epoch().count())}};
     const SystemClockContext clock{execution.clock_epoch, steady};
     const TimeSnapshot snapshot{.steady = {.value = {steady, steady}}, .local = {.value = {clock, clock}},
                                 .network = {.value = {clock, clock}}};
-    // With no attached guest input devices, the HID rings expose an empty state.
-    const auto initial = is_time ? std::as_bytes(std::span(&snapshot, 1)) : std::span<const std::byte>{};
+    const auto initial = std::as_bytes(std::span(&snapshot, 1));
     const auto mapped = execution.memory.Map(address, size, GuestAccess::kRead, initial, GuestMemoryType::kShared);
     return mapped ? 0 : kResultInvalidCurrentMemory;
 }
