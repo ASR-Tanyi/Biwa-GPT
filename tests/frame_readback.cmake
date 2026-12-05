@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-set(arguments --offscreen)
+set(arguments --offscreen ${FRAME_ARGUMENTS})
 if(DEFINED TRACE_FILE)
     list(APPEND arguments --trace "${TRACE_FILE}")
 endif()

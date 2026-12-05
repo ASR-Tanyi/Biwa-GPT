@@ -1012,6 +1012,9 @@ Result<GuestMemory> LoadBootImage(const std::filesystem::path& path, const BiwaN
 }
 
 Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgram& program, BootOptions options) {
+    if (options.romfs_storage && !options.romfs_image.empty()) {
+        return Fail(Errc::kInvalidArgument, "configure one RomFS source for the guest process");
+    }
     if (options.identity.thread_handle >= kCurrentThreadHandle) {
         return Fail(Errc::kInvalidArgument, "a bootstrap thread handle cannot use the pseudo-handle range");
     }
@@ -1043,7 +1046,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, tlr.size(), kReadWrite, tlr,
                                              GuestMemoryType::kThreadLocal));
     BIWA_RETURN_IF_ERROR(process->memory.ReserveHeap(options.heap_base, options.heap_capacity));
-    nx::StoragePtr romfs;
+    auto romfs = std::move(options.romfs_storage);
     if (!options.romfs_image.empty()) {
         auto input = nx::OpenFileStorage(options.romfs_image);
         if (!input) {

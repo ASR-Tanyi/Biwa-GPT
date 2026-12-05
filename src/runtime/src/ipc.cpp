@@ -475,6 +475,9 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
 }  // namespace
 
 std::string_view IpcCall::Issue(std::uint32_t transport) const {
+    if (!romfs_error.empty()) {
+        return "romfs_read_failed";
+    }
     if (transport == kUnsupported) {
         return "unsupported_request";
     }
@@ -759,7 +762,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const SessionObje
     }
 }
 
-std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& request, GuestMemory& memory) const {
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& request, GuestMemory& memory,
+                                                           IpcCall* call) const {
     switch (request.command) {
         case kStorageGetSize: {
             if (request.sends_pid || !request.payload.empty()) {
@@ -777,6 +781,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
             }
             const auto offset = request.payload[0] | (std::uint64_t{request.payload[1]} << 32);
             const auto size = request.payload[2] | (std::uint64_t{request.payload[3]} << 32);
+            if (call) {
+                call->romfs_read = std::array{offset, size};
+            }
             if (offset > INT64_MAX) {
                 return IpcReply{.result = kFsInvalidOffset};
             }
@@ -786,13 +793,22 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
             if (!nx::RangeFits(offset, size, romfs_->Size())) {
                 return IpcReply{.result = kFsOutOfRange};
             }
+            const auto failed = [&](const Error& error) {
+                if (call) {
+                    call->romfs_error = error.message();
+                }
+                return IpcReply{.result = kFsReadFailure};
+            };
+            if (const auto status = romfs_->CheckRead(offset, size); !status) {
+                return failed(status.error());
+            }
             // Dispatch checked the complete destination. Stream from the pinned local file with
             // bounded scratch space, committing each chunk after its read completes.
             std::array<std::byte, 64 * 1024> data;
             for (std::uint64_t copied = 0; copied < size;) {
                 const auto bytes = std::span(data).first(std::min<std::uint64_t>(data.size(), size - copied));
-                if (!romfs_->Read(offset + copied, bytes)) {
-                    return IpcReply{.result = kFsReadFailure};
+                if (const auto status = romfs_->Read(offset + copied, bytes); !status) {
+                    return failed(status.error());
                 }
                 if (!memory.Write(request.receive_buffer->address + copied, bytes)) {
                     return std::unexpected(kInvalidCurrentMemory);
@@ -1061,7 +1077,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
 
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, const IpcRequest& request,
                                                     GuestMemory& memory, std::uint64_t address,
-                                                    std::unique_lock<std::mutex>& lock) {
+                                                    std::unique_lock<std::mutex>& lock, IpcCall* call) {
     if (request.type == IpcRequestType::kControl) {
         if (!request.copied_handles.empty()) {
             return std::unexpected(kUnsupported);
@@ -1116,7 +1132,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kStorage:
             // The pinned storage and parsed request outlive the session lookup. Host I/O can block here.
             lock.unlock();
-            return DispatchStorage(request, memory);
+            return DispatchStorage(request, memory, call);
         case IpcService::kTime:
         case IpcService::kSystemClock:
         case IpcService::kSteadyClock:
@@ -1384,7 +1400,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         Detach(*transport);
         return kSessionClosed;
     }
-    const auto reply = Dispatch(*session, *request, memory, address, lock);
+    const auto reply = Dispatch(*session, *request, memory, address, lock, call);
     if (!reply) {
         return reply.error();
     }

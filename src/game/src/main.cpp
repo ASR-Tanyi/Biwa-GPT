@@ -2,18 +2,21 @@
 
 #include "biwa/game/launch.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
-#include <optional>
+#include <iterator>
+#include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "biwa/core/executable.h"
-#include "biwa/core/file.h"
 #include "biwa/core/workspace.h"
 #include "biwa/graphics/nvn.h"
+#include "biwa/nx/romfs_capture.h"
 #include "biwa/runtime/boot.h"
 
 namespace biwa::game {
@@ -35,8 +38,60 @@ struct LaunchOptions {
     FrameMode mode = kDefaultMode;
     bool fastmem = false;
     bool strict_ipc = false;
-    std::optional<std::filesystem::path> trace;
+    std::filesystem::path trace;
+    std::filesystem::path romfs;
+    std::filesystem::path capture_romfs;
+    std::filesystem::path replay_romfs;
 };
+
+Sha256Digest CaptureIdentity(const Workspace& workspace) {
+    Sha256 hash;
+    hash.Update(std::as_bytes(std::span(&workspace.title_id, 1)));
+    hash.Update(std::as_bytes(std::span(workspace.revision.c_str(), workspace.revision.size() + 1)));
+    for (const auto& module : workspace.modules) {
+        hash.Update(std::as_bytes(std::span(module.name.c_str(), module.name.size() + 1)));
+        hash.Update(std::as_bytes(std::span(module.build_id)));
+        hash.Update(std::as_bytes(std::span(module.sha256)));
+    }
+    return hash.Finish();
+}
+
+bool SameFile(const std::filesystem::path& first, const std::filesystem::path& second) {
+    if (first.empty() || second.empty()) {
+        return false;
+    }
+    std::error_code error;
+    return std::filesystem::equivalent(first, second, error) ||
+           std::filesystem::weakly_canonical(first) == std::filesystem::weakly_canonical(second);
+}
+
+Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Workspace& workspace,
+                                 const LaunchOptions& launch) {
+    const auto bundled = workspace.romfs ? data / "romfs.bin" : std::filesystem::path{};
+    const auto& image = launch.romfs.empty() ? bundled : launch.romfs;
+    const auto& source = launch.replay_romfs.empty() ? image : launch.replay_romfs;
+    if (SameFile(launch.trace, source) || SameFile(launch.trace, bundled) || SameFile(launch.trace, launch.capture_romfs)) {
+        return Fail(Errc::kInvalidArgument, "The trace must use a separate path from the RomFS image or capture");
+    }
+    if (source.empty()) {
+        if (!launch.capture_romfs.empty()) {
+            return Fail(Errc::kInvalidArgument, "--capture-romfs needs an image from --romfs or the workspace");
+        }
+        return nx::StoragePtr{};
+    }
+    auto storage = launch.replay_romfs.empty() ? nx::OpenFileStorage(source)
+                                               : nx::ReplayRomfs(source, CaptureIdentity(workspace));
+    if (!storage) {
+        return std::unexpected(std::move(storage).error());
+    }
+    if (workspace.romfs && (*storage)->Size() != workspace.romfs->size) {
+        return Fail(Errc::kCorrupt, "romfs.bin size does not match the data manifest");
+    }
+    if (!launch.capture_romfs.empty()) {
+        return nx::CaptureRomfs(std::move(*storage), launch.capture_romfs, CaptureIdentity(workspace));
+    }
+    return storage;
+}
 
 int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     const auto workspace = ReadWorkspace(data);
@@ -48,6 +103,11 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         std::cerr << "The data manifest does not match this game build\n";
         return 1;
     }
+    auto romfs = OpenRomfs(data, *workspace, launch);
+    if (!romfs) {
+        std::cerr << romfs.error() << '\n';
+        return 1;
+    }
     runtime::BootOptions options;
     options.contiguous_modules = true;
     options.identity.thread_handle = runtime::kMainThreadHandle;
@@ -55,29 +115,18 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.fastmem = launch.fastmem || options.fastmem;
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
+    options.romfs_storage = std::move(*romfs);
     options.debug_output = &std::cerr;
     options.diagnostic_output = &std::cerr;
     options.strict_ipc = launch.strict_ipc || options.strict_ipc;
     std::ofstream trace;
-    if (launch.trace) {
-        trace.open(*launch.trace, std::ios::binary);
+    if (!launch.trace.empty()) {
+        trace.open(launch.trace, std::ios::binary);
         if (!trace) {
-            std::cerr << std::format("Could not open trace file {}\n", launch.trace->string());
+            std::cerr << std::format("Could not open trace file {}\n", launch.trace.string());
             return 1;
         }
         options.trace_output = &trace;
-    }
-    if (workspace->romfs) {
-        options.romfs_image = data / "romfs.bin";
-        const auto file = InputFile::Open(options.romfs_image);
-        if (!file) {
-            std::cerr << file.error() << '\n';
-            return 1;
-        }
-        if (file->Size() != workspace->romfs->size) {
-            std::cerr << "romfs.bin size does not match the data manifest\n";
-            return 1;
-        }
     }
     const auto exefs = data / "exefs";
     std::vector<runtime::BootModule> companions;
@@ -127,6 +176,15 @@ int main(int argc, char** argv) {
     try {
         biwa::game::LaunchOptions options;
         bool offscreen = false;
+        const auto usage = [&] {
+            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
+                      << "       [ [--romfs <file>] [--capture-romfs <file>] | --replay-romfs <file> ]\n";
+            return 2;
+        };
+        const std::pair<std::string_view, std::filesystem::path*> paths[] = {
+            {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
+            {"--replay-romfs", &options.replay_romfs},
+        };
         for (int i = 1; i < argc; ++i) {
             const std::string_view option = argv[i];
             if (option == "--offscreen" && !offscreen) {
@@ -136,12 +194,16 @@ int main(int argc, char** argv) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {
                 options.strict_ipc = true;
-            } else if (option == "--trace" && !options.trace && i + 1 < argc) {
-                options.trace = std::filesystem::path(argv[++i]);
             } else {
-                std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n";
-                return 2;
+                const auto path = std::ranges::find(paths, option, [](const auto& item) { return item.first; });
+                if (path == std::end(paths) || !path->second->empty() || i + 1 == argc || argv[i + 1][0] == '\0') {
+                    return usage();
+                }
+                *path->second = std::filesystem::path(argv[++i]);
             }
+        }
+        if (!options.replay_romfs.empty() && (!options.romfs.empty() || !options.capture_romfs.empty())) {
+            return usage();
         }
         const auto exe = biwa::ExecutablePath();
         if (!exe) {

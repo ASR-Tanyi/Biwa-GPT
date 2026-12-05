@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <iosfwd>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,6 +15,10 @@
 
 #include "biwa/runtime/memory.h"
 #include "biwa/runtime/module.h"
+
+namespace biwa::nx {
+class Storage;
+}
 
 namespace biwa::runtime {
 
@@ -65,12 +70,13 @@ struct BootOptions {
     // LanguageCode returned by the headless settings service, at most seven bytes.
     std::string_view settings_language_code = "en-US";
     std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.
+    std::shared_ptr<const nx::Storage> romfs_storage{};  // Use this storage in place of a file path.
     std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
     bool fastmem = false;  // Reserve the guest window before loading any images.
     bool cooperative_threads = false;  // Deterministic single-host-thread execution for tests.
     std::ostream* diagnostic_output = nullptr;  // Human-readable guest call sites and backtraces.
     std::ostream* trace_output = nullptr;  // One JSON object per line, including successful calls.
-    bool strict_ipc = false;  // Stop on an unknown service, command, or unsupported HIPC layout.
+    bool strict_ipc = false;  // Stop on unknown IPC calls, unsupported HIPC layouts, or RomFS failures.
 };
 
 struct BootReport {

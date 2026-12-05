@@ -37,7 +37,8 @@ target_link_libraries(biwa_core PUBLIC nlohmann_json::nlohmann_json PRIVATE Mbed
 add_library(biwa_nx STATIC
     src/nx/src/bucket_tree.cpp src/nx/src/cnmt.cpp src/nx/src/compressed.cpp src/nx/src/content.cpp
     src/nx/src/crypto.cpp src/nx/src/hash.cpp src/nx/src/keys.cpp src/nx/src/nca.cpp src/nx/src/nso.cpp
-    src/nx/src/nsp.cpp src/nx/src/patch.cpp src/nx/src/pfs0.cpp src/nx/src/section.cpp src/nx/src/storage.cpp src/nx/src/ticket.cpp)
+    src/nx/src/nsp.cpp src/nx/src/patch.cpp src/nx/src/pfs0.cpp src/nx/src/romfs_capture.cpp
+    src/nx/src/section.cpp src/nx/src/storage.cpp src/nx/src/ticket.cpp)
 target_include_directories(biwa_nx PUBLIC src/nx/include)
 target_link_libraries(biwa_nx PUBLIC biwa_core PRIVATE biwa_lz4 MbedTLS::mbedcrypto Threads::Threads)
 

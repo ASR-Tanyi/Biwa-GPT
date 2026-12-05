@@ -11,6 +11,15 @@
 #include <utility>
 
 namespace biwa::nx {
+
+Status Storage::CheckRead(std::uint64_t offset, std::uint64_t size) const {
+    const auto total = Size();
+    if (!RangeFits(offset, size, total)) {
+        return ReadPastEnd(offset, size, total);
+    }
+    return {};
+}
+
 namespace {
 
 class MemoryStorage final : public Storage {

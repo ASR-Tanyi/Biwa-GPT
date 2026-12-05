@@ -49,7 +49,8 @@ class InputFile {
 // ranges that do not overlap. Close reports errors; the destructor closes silently.
 class OutputFile {
    public:
-    static Result<OutputFile> Create(const std::filesystem::path& path);
+    // Exclusive creation preserves an existing path.
+    static Result<OutputFile> Create(const std::filesystem::path& path, bool exclusive = false);
 
     OutputFile(OutputFile&& other) noexcept;
     OutputFile& operator=(OutputFile&& other) noexcept;

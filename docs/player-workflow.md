@@ -81,7 +81,7 @@ The extraction record tracks the base and optional update archives. An unchanged
 2. The loader applies relocations, runs the module initializers, and transfers to the guest entry. Generated code handles lifted blocks. The interpreter handles supported instructions at valid guest targets the build did not cover. Horizon services provide the process environment.
 3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. First-frame acceptance means that a frame drawn by the guest appears on screen. Input, audio, and saves are gameplay milestones.
 
-The launcher prints the guest module and offset, available symbol, and guest frame-pointer backtrace for unhandled SVCs, IPC issues, and NVN failures. `--trace <file>` records JSON Lines with first execution in each module, SVC and IPC requests and results, NVN calls, and terminal faults. `--strict-ipc` stops at the first unknown service, unknown command, unsupported HIPC layout, or missing RomFS request. The default lets the guest handle IPC errors.
+The launcher prints the guest module and offset, available symbol, and guest frame-pointer backtrace for unhandled SVCs, IPC issues, and NVN failures. `--trace <file>` records JSON Lines with first execution in each module, SVC and IPC requests and results, NVN calls, and terminal faults. It records RomFS read offsets and lengths. `--strict-ipc` stops at the first unknown service, unknown command, unsupported HIPC layout, or missing or unreadable RomFS data. The default lets the guest handle IPC errors.
 
 ### Echoes of Wisdom bring-up
 
@@ -95,7 +95,27 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 ./eow-play/echoes-of-wisdom --offscreen --strict-ipc --trace eow-boot.jsonl
 ```
 
-With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port takes over the driver's bootstrap after `nv::InitializeGraphics` records its guest workspace. To continue to game data access, prepare a new workspace with `--romfs /path/to/romfs.bin` and build to a new play folder.
+With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port takes over the driver's bootstrap after `nv::InitializeGraphics` records its guest workspace. Use the matching raw RomFS for the next boot.
+
+### Share a RomFS startup capture
+
+The game can read the original RomFS in place with `--romfs`. Reuse the ExeFS-only play folder. This PowerShell command records the startup trace and captures the bytes returned by RomFS reads.
+
+```powershell
+.\eow-play\echoes-of-wisdom.exe --offscreen --strict-ipc `
+  --romfs "D:\Dumps\romfs.bin" --trace eow-boot.jsonl --capture-romfs eow-boot.brfs
+```
+
+Share `eow-boot.jsonl` for the call trace and `eow-boot.brfs` to reproduce the game reads. The capture keeps the original offsets and logical image size, stores overlapping bytes once, and has a 64 MiB file limit. The output path must be new. Under `--strict-ipc`, hitting the limit stops at the first range that would exceed it. A run that stops on an unimplemented call still leaves a usable capture.
+
+Replay from an executable built for the same ExeFS revision.
+
+```powershell
+.\eow-play\echoes-of-wisdom.exe --offscreen --strict-ipc `
+  --replay-romfs eow-boot.brfs --trace eow-replay.jsonl
+```
+
+A read beyond the captured ranges reports the first missing byte range and its guest caller. A prepared play folder can also use its bundled `data/romfs.bin` as the capture source by omitting `--romfs`.
 
 ## Which executables ship
 

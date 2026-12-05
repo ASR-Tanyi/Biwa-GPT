@@ -8,6 +8,7 @@
 #include <expected>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "biwa/nx/storage.h"
@@ -37,6 +38,8 @@ struct IpcCall {
     std::optional<std::uint32_t> command;
     std::optional<std::uint32_t> domain_object;
     std::optional<std::uint32_t> binder_transaction;
+    std::optional<std::array<std::uint64_t, 2>> romfs_read;  // Offset and byte count.
+    std::string romfs_error;
     std::array<char, 8> requested_service{};
     std::optional<std::uint32_t> result;
     bool control = false;
@@ -92,14 +95,14 @@ class Ipc {
     void CloseDomainObjects(std::uint32_t owner);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(
         SessionObject& object, const IpcRequest& request, GuestMemory& memory, std::uint64_t address,
-        std::unique_lock<std::mutex>& lock);
+        std::unique_lock<std::mutex>& lock, IpcCall* call);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchControl(
         SessionObject& object, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSettings(const IpcRequest& request) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFilesystem(
         const SessionObject& object, const IpcRequest& request, const GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
-                                                                        GuestMemory& memory) const;
+                                                                        GuestMemory& memory, IpcCall* call) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchApplet(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchDisplay(IpcService service, const IpcRequest& request);

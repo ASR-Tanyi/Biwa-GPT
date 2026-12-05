@@ -314,13 +314,22 @@ void GuestTrace::Ipc(const BiwaCpu& cpu, std::uint16_t number, std::uint32_t han
     if (call.result) {
         event["service_result"] = Hex(*call.result);
     }
+    if (call.romfs_read) {
+        event["romfs_read"] = {{"offset", Hex((*call.romfs_read)[0])}, {"size", (*call.romfs_read)[1]}};
+    }
+    if (!call.romfs_error.empty()) {
+        event["detail"] = call.romfs_error;
+    }
     if (!issue.empty()) {
         event["issue"] = issue;
     }
     auto diagnostic = issue.empty() ? std::string{} :
         std::format("IPC {} [{}, {:#x}]", target, issue, transport ? transport : call.result.value_or(0));
     if (issue == "missing_romfs") {
-        diagnostic += " requires the matching RomFS image in the prepared workspace";
+        diagnostic += " requires the matching RomFS image via --romfs or the prepared workspace";
+    }
+    if (!call.romfs_error.empty()) {
+        diagnostic += ": " + call.romfs_error;
     }
     Record(cpu, CallSite(cpu.pc), std::move(event), diagnostic);
 }

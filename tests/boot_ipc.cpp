@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "biwa/core/file.h"
+#include "biwa/nx/romfs_capture.h"
 #include "biwa/runtime/boot.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
@@ -25,6 +26,22 @@ constexpr std::uint16_t kSendSyncRequest = 0x21;
 constexpr std::uint16_t kGetThreadId = 0x25;
 constexpr std::uint32_t kSfci = 0x49434653;
 constexpr std::uint32_t kSfco = 0x4f434653;
+constexpr auto kHighRomfsOffset = UINT64_C(0x100000000);
+
+class LargeRomfs final : public biwa::nx::Storage {
+   public:
+    explicit LargeRomfs(biwa::nx::StoragePtr sample) : sample_(std::move(sample)) {}
+
+    std::uint64_t Size() const override { return UINT64_C(6) << 30; }
+
+    biwa::Status Read(std::uint64_t offset, std::span<std::byte> out) const override {
+        BIWA_RETURN_IF_ERROR(CheckRead(offset, out.size()));
+        return sample_->Read(offset % kHighRomfsOffset, out);
+    }
+
+   private:
+    biwa::nx::StoragePtr sample_;
+};
 
 constexpr std::array<std::uint32_t, 15> kRegister{4, 0x8000000a, 1, 0xdeadbeef, 0, 0, 0, 0, kSfci, 0, 0, 0, 0, 0, 0};
 constexpr std::array<std::uint32_t, 12> kGetSet{4, 10, 0, 0, kSfci, 0, 1, 0, 0x00746573, 0, 0, 0};
@@ -654,6 +671,13 @@ BiwaNsoResult ExerciseFilesystem(BiwaCpu* cpu, BiwaNsoContext* context) {
         !send(storage, BindReceive(read, output, sizeof(received))) || reply[6] != 0 || !bytes_match()) {
         return Failure("IStorage must fill only the requested bytes in a writable receive buffer");
     }
+    if (*image_size > kHighRomfsOffset) {
+        auto far_read = BindReceive(read, output, sizeof(received));
+        far_read[13] = 1;
+        if (!send(copied, far_read) || reply[6] != 0 || !bytes_match()) {
+            return Failure("IStorage must preserve offsets above 4 GiB");
+        }
+    }
     auto outside = BindReceive(read, output, sizeof(received), 1);
     outside[12] = static_cast<std::uint32_t>(*image_size);
     outside[13] = static_cast<std::uint32_t>(*image_size >> 32);
@@ -703,6 +727,71 @@ bool CheckIpcTrace(const std::string& lines) {
         }
     }
     return service && command;
+}
+
+bool CheckRomfsCapture(const std::filesystem::path& nso, const std::filesystem::path& image,
+                       const BiwaNsoProgram& program, biwa::runtime::BootOptions options) {
+    const auto raw = biwa::nx::OpenFileStorage(image);
+    if (!raw) {
+        return false;
+    }
+    const auto input = std::make_shared<LargeRomfs>(*raw);
+    const biwa::Sha256Digest identity{42};
+    if (biwa::nx::CaptureRomfs(input, image, identity)) {
+        return false;
+    }
+    auto path = image;
+    path += ".brfs";
+    auto limited = image;
+    limited += ".limited.brfs";
+    std::filesystem::remove(path);
+    std::filesystem::remove(limited);
+    auto capture = biwa::nx::CaptureRomfs(input, path, identity);
+    if (!capture) {
+        return false;
+    }
+    auto image_size = input->Size();
+    options.romfs_image.clear();
+    options.port_data = &image_size;
+    std::ostringstream trace;
+    options.trace_output = &trace;
+    const auto run = [&](biwa::nx::StoragePtr storage) {
+        options.romfs_storage = std::move(storage);
+        const auto boot = biwa::runtime::BootNso(nso, program, options);
+        options.romfs_storage.reset();
+        return boot && boot->result == BIWA_NSO_SUPERVISOR_CALL && boot->svc == biwa::runtime::kSvcExitProcess;
+    };
+    if (!run(std::move(*capture)) || std::filesystem::file_size(path) >= 144 * 1024 ||
+        !trace.str().contains("\"offset\":\"0x100000044\"")) {
+        return false;
+    }
+    auto replay = biwa::nx::ReplayRomfs(path, identity);
+    if (!replay || (*replay)->Size() != image_size || biwa::nx::ReplayRomfs(path, biwa::Sha256Digest{})) {
+        return false;
+    }
+    const std::array guard{std::byte{0xee}, std::byte{0x55}};
+    auto out = guard;
+    const auto hole = (*replay)->Read(kHighRomfsOffset + 0x47, out);
+    if (hole || hole.error().code() != biwa::Errc::kNotFound || out != guard || !run(std::move(*replay))) {
+        return false;
+    }
+    auto corrupted = biwa::ReadFileBytes(path);
+    if (!corrupted || corrupted->empty()) {
+        return false;
+    }
+    corrupted->back() ^= std::byte{1};
+    if (!biwa::WriteFileAtomic(path, *corrupted) || biwa::nx::ReplayRomfs(path, identity)) {
+        return false;
+    }
+    auto small = biwa::nx::CaptureRomfs(input, limited, identity, 128);
+    if (!small) {
+        return false;
+    }
+    std::array<std::byte, 64> bytes;
+    const auto exceeded = (*small)->Read(0x44, bytes);
+    small->reset();
+    return !exceeded && exceeded.error().code() == biwa::Errc::kUnsupported &&
+           std::filesystem::file_size(limited) <= 128 && biwa::nx::ReplayRomfs(limited, identity).has_value();
 }
 
 BiwaNsoResult RequestMissingService(BiwaCpu* cpu, BiwaNsoContext* context) {
@@ -809,6 +898,10 @@ int main(int argc, char** argv) {
     const auto missing = biwa::runtime::BootNso(argv[1], program, options);
     if (missing || !missing.error().message().contains("romfs.bin")) {
         std::cerr << "Boot must report an unreadable configured RomFS image\n";
+        return 1;
+    }
+    if (!CheckRomfsCapture(argv[1], argv[2], program, options)) {
+        std::cerr << "RomFS capture and replay must preserve sparse reads, identity, and the byte limit\n";
         return 1;
     }
     return 0;

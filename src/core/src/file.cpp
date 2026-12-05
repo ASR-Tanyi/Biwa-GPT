@@ -234,16 +234,17 @@ OutputFile& OutputFile::operator=(OutputFile&& other) noexcept {
 
 OutputFile::~OutputFile() { CloseHandleIfOpen(handle_); }
 
-Result<OutputFile> OutputFile::Create(const std::filesystem::path& path) {
+Result<OutputFile> OutputFile::Create(const std::filesystem::path& path, bool exclusive) {
 #ifdef _WIN32
-    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                exclusive ? CREATE_NEW : CREATE_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         return SystemFailure("cannot create", path);
     }
     return OutputFile(path, FromHandle(handle));
 #else
-    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | (exclusive ? O_EXCL : O_TRUNC), 0644);
     if (fd < 0) {
         return SystemFailure("cannot create", path);
     }

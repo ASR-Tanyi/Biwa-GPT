@@ -34,6 +34,9 @@ class Storage {
 
     [[nodiscard]] virtual std::uint64_t Size() const = 0;
 
+    // Preflight a complete read before streaming it in chunks. Sparse storage can report missing ranges.
+    [[nodiscard]] virtual Status CheckRead(std::uint64_t offset, std::uint64_t size) const;
+
     // Fills `out` from `offset`. A range past Size() is Errc::kCorrupt.
     [[nodiscard]] virtual Status Read(std::uint64_t offset, std::span<std::byte> out) const = 0;
 };
