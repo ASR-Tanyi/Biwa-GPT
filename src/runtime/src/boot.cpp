@@ -52,7 +52,9 @@ constexpr std::uint16_t kSvcUnmapMemory = 0x05;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcMapSharedMemory = 0x13;
 constexpr std::uint16_t kSvcUnmapSharedMemory = 0x14;
+constexpr std::uint16_t kSvcClearEvent = 0x12;
 constexpr std::uint16_t kSvcCloseHandle = 0x16;
+constexpr std::uint16_t kSvcResetSignal = 0x17;
 constexpr std::uint16_t kSvcConnectToNamedPort = 0x1f;
 constexpr std::uint16_t kSvcSendSyncRequest = 0x21;
 constexpr std::uint16_t kSvcGetProcessId = 0x24;
@@ -507,6 +509,10 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
             cpu->x[0] = closed ? 0 : kResultInvalidHandle;
             return BIWA_NSO_OK;
         }
+        case kSvcClearEvent:
+        case kSvcResetSignal:
+            cpu->x[0] = execution.ipc.ClearVsyncEvent(static_cast<std::uint32_t>(cpu->x[0]), number == kSvcResetSignal);
+            return BIWA_NSO_OK;
         case kSvcConnectToNamedPort: {
             const auto connection = execution.ipc.ConnectToNamedPort(execution.memory, cpu->x[1]);
             cpu->x[0] = connection.result;
@@ -557,7 +563,7 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
             cpu->x[0] = MapPhysical(*cpu, execution, number == kSvcUnmapPhysicalMemory);
             return BIWA_NSO_OK;
         default:
-            return execution.threads.Call(*cpu, number, execution.ipc);
+            return execution.threads.Call(*cpu, number);
     }
 }
 
@@ -1118,7 +1124,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .trace = GuestTrace(options, process->memory, process->trace_modules),
         .control = {.remaining = options.max_blocks, .limited = options.max_blocks != 0},
         .coverage = {},
-        .threads = GuestThreads(process->memory, report.cpu, options, execution.control),
+        .threads = GuestThreads(process->memory, report.cpu, options, execution.control, execution.ipc),
     };
     constexpr auto return_pc = UINT64_MAX - 3;
     execution.threads.SetRunner([&](BiwaCpu& cpu) {

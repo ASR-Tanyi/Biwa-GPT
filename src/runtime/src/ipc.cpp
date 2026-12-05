@@ -76,6 +76,7 @@ constexpr auto kInvalidCurrentMemory = KernelResult(106);
 constexpr auto kOutOfRange = KernelResult(119);
 constexpr auto kPortNotFound = KernelResult(121);
 constexpr auto kSessionClosed = KernelResult(123);
+constexpr auto kInvalidState = KernelResult(125);
 constexpr auto kUnsupported = KernelResult(127);
 constexpr auto kInvalidClient = HorizonResult(21, 2);
 constexpr auto kInvalidServiceName = HorizonResult(21, 6);
@@ -155,6 +156,7 @@ constexpr std::uint32_t kMapAliasNonSecure = 1;
 constexpr std::uint32_t kMapAliasInvalid = 2;
 constexpr std::size_t kFsPathSize = 0x301;
 constexpr std::uint32_t kDefaultDisplayId = 1;
+constexpr auto kVsyncPeriod = std::chrono::nanoseconds(16666667);
 constexpr std::uint32_t kManagedLayerId = 1;
 constexpr std::uint32_t kRecordingLayerId = 2;
 constexpr std::array<std::uint64_t, 2> kLocalUserId{1, 0};
@@ -195,8 +197,9 @@ std::string_view ServiceName(IpcService service) {
         "acc:u0", "appletOE/IStorage", "appletOE/IStorageAccessor", "acc:u0/IManagerForApplication",
         "vi:m", "vi:m/IApplicationDisplayService", "vi:s", "vi:s/IApplicationDisplayService",
         "vi:m/IManagerDisplayService", "vi/ISystemDisplayService",
+        "vi/KDisplayVsyncEvent",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kViSystemDisplay) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kDisplayVsyncEvent) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -629,15 +632,37 @@ bool Ipc::HasHandle(std::uint32_t handle, IpcService service) const {
     });
 }
 
-std::optional<bool> Ipc::EventState(std::uint32_t handle) const {
+std::optional<IpcService> Ipc::WaitEvent(std::uint32_t handle) const {
     const std::lock_guard lock(mutex_);
-    if (HasHandle(handle, IpcService::kAppletMessageEvent)) {
-        return initial_focus_pending_;
-    }
-    if (HasHandle(handle, IpcService::kIdleEvent)) {
-        return false;
+    for (const auto service : {IpcService::kAppletMessageEvent, IpcService::kIdleEvent, IpcService::kDisplayVsyncEvent}) {
+        if (HasHandle(handle, service)) {
+            return service;
+        }
     }
     return std::nullopt;
+}
+
+std::chrono::steady_clock::time_point Ipc::EventDeadline(IpcService event) const {
+    using Clock = std::chrono::steady_clock;
+    const std::lock_guard lock(mutex_);
+    if (event == IpcService::kDisplayVsyncEvent) {
+        return vsync_deadline_;
+    }
+    return event == IpcService::kAppletMessageEvent && initial_focus_pending_ ? Clock::time_point::min()
+                                                                              : Clock::time_point::max();
+}
+
+std::uint32_t Ipc::ClearVsyncEvent(std::uint32_t handle, bool reset) {
+    const std::lock_guard lock(mutex_);
+    if (!HasHandle(handle, IpcService::kDisplayVsyncEvent)) {
+        return kResultInvalidHandle;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (vsync_deadline_ > now) {
+        return reset ? kInvalidState : 0;
+    }
+    vsync_deadline_ += kVsyncPeriod * ((now - vsync_deadline_) / kVsyncPeriod + 1);
+    return 0;
 }
 
 std::optional<IpcService> Ipc::SharedMemory(std::uint32_t handle) const {
@@ -1126,6 +1151,16 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, 
             }
             return IpcReply{};
         }
+        case 5202: {  // GetDisplayVsyncEvent
+            if (!display_open_ || in.size() != 2 || ReadU64(in, 0) != kDefaultDisplayId) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto event = Open(IpcService::kDisplayVsyncEvent);
+            if (event.handle && vsync_deadline_ == std::chrono::steady_clock::time_point{}) {
+                vsync_deadline_ = std::chrono::steady_clock::now() + kVsyncPeriod;
+            }
+            return IpcReply{.result = event.result, .copy_handle = event.handle};
+        }
         default:
             return IpcReply{.result = kUnknownCommand};
     }
@@ -1442,6 +1477,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kTimeSharedMemory:
         case IpcService::kIdleEvent:
         case IpcService::kAppletMessageEvent:
+        case IpcService::kDisplayVsyncEvent:
             return std::unexpected(kResultInvalidHandle);
         case IpcService::kViRoot:
         case IpcService::kViManagerRoot:
@@ -1640,6 +1676,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         return kSessionClosed;
     }
     if (session->service == IpcService::kIdleEvent || session->service == IpcService::kAppletMessageEvent ||
+        session->service == IpcService::kDisplayVsyncEvent ||
         IsSharedMemory(session->service)) {
         return kResultInvalidHandle;
     }

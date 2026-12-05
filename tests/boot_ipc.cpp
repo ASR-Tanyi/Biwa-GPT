@@ -421,9 +421,36 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         }
         const auto display = reply[3];
         if (!send(display, manager_display) ||
-            (root_command == 2 ? (!moved() || !with_handle(kCloseHandle, reply[3], 0)) : !response(0x1ba0a)) ||
-            !with_handle(kCloseHandle, display, 0) || !with_handle(kCloseHandle, root, 0)) {
+            (root_command == 2 ? (!moved() || !with_handle(kCloseHandle, reply[3], 0)) : !response(0x1ba0a))) {
             return Failure("Only the manager root may open IManagerDisplayService");
+        }
+        if (root_command == 2) {
+            constexpr std::array<std::uint32_t, 26> open_display{
+                4, 24, 0, 0, kSfci, 0, 1010, 0, 0x61666544, 0x00746c75,
+            };
+            constexpr std::array<std::uint32_t, 12> get_vsync{4, 10, 0, 0, kSfci, 0, 5202, 0, 1, 0, 0, 0};
+            if (!send(display, open_display) || !response(0, 8) || reply[8] != 1 ||
+                !send(display, get_vsync) || !response(0, 0x80000004) || reply[2] != 2 || reply[3] == 0) {
+                return Failure("The default display must return a copied Vsync event handle");
+            }
+            const auto vsync = reply[3];
+            if (!context->write(context->state, cpu->sp - 16, &vsync, sizeof(vsync))) {
+                return Failure("Cannot store the Vsync wait handle");
+            }
+            for (int refresh = 0; refresh < 2; ++refresh) {
+                cpu->x[1] = cpu->sp - 16;
+                cpu->x[2] = 1;
+                cpu->x[3] = 1'000'000'000;
+                if (!invoke(0x18, 0) || cpu->x[1] != 0 || !with_handle(0x17, vsync, 0)) {
+                    return Failure("Waiting on Vsync must wake at successive refreshes and permit ResetSignal");
+                }
+            }
+            if (!with_handle(kCloseHandle, vsync, 0)) {
+                return Failure("The copied Vsync handle must close");
+            }
+        }
+        if (!with_handle(kCloseHandle, display, 0) || !with_handle(kCloseHandle, root, 0)) {
+            return Failure("VI root and application sessions must close");
         }
     }
     const auto poll_event = [&](std::uint32_t result) {

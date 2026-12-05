@@ -22,10 +22,14 @@ namespace {
 constexpr std::uint32_t kRgbaMask = 0xf;
 constexpr std::uint32_t kTexture2D = 1;
 constexpr std::uint32_t kRgba8Format = 0x25;
-constexpr std::uint32_t kTextureBuffer = 10;
+constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
+constexpr std::uint32_t kTextureDisplay = 0x01;
+constexpr std::uint32_t kTextureImage = 0x04;
+constexpr std::uint32_t kTextureCompressible = 0x08;
 constexpr std::uint32_t kTextureLinear = 0x10;
 constexpr std::uint32_t kTextureLinearRenderTarget = 0x40;
-constexpr std::uint32_t kTextureSparse = 0x20;
+constexpr std::uint32_t kTextureMinimalLayout = 0x200;
+constexpr std::uint32_t kMaxTextureExtent = 16384;
 constexpr std::uint32_t kRg32fFormat = 0x16;
 constexpr std::uint32_t kTriangles = 4;
 constexpr std::uint32_t kCpuNoAccess = 0x01;
@@ -41,6 +45,12 @@ constexpr std::uint32_t kMaxSamplerDescriptors = 1u << kSamplerIdBits;
 constexpr std::uint32_t kDescriptorSize = 32;
 constexpr std::uint32_t kReservedDescriptors = 256;
 constexpr std::uint64_t kPoolPage = 4096;
+constexpr std::uint32_t kCommandMemoryAlignment = 4;
+constexpr std::uint32_t kControlMemoryAlignment = 8;
+
+constexpr std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
 
 bool Overlaps(std::uint64_t left, std::uint64_t left_size, std::uint64_t right, std::uint64_t right_size) {
     if (left_size == 0 || right_size == 0) {
@@ -130,6 +140,9 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnQueueFinalize", Invoke<&NvnFrame::Finalize<Object::kQueue>>},
         {"nvnSyncInitialize", Invoke<&NvnFrame::Initialize<Object::kSync>>},
         {"nvnSyncFinalize", Invoke<&NvnFrame::Finalize<Object::kSync>>},
+        {"nvnSyncWait", Invoke<&NvnFrame::SyncWait>},
+        {"nvnQueueFenceSync", Invoke<&NvnFrame::QueueFenceSync>},
+        {"nvnQueueWaitSync", Invoke<&NvnFrame::QueueWaitSync>},
         {"nvnMemoryPoolBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kPool>>},
         {"nvnMemoryPoolBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kPool>>},
         {"nvnMemoryPoolBuilderSetStorage",
@@ -163,24 +176,42 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnTextureBuilderSetDepth", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::depth>>},
         {"nvnTextureBuilderSetLevels", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::levels>>},
         {"nvnTextureBuilderSetSamples", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::samples>>},
+        {"nvnTextureBuilderSetStride", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::stride, true>>},
         {"nvnTextureBuilderSetSize2D",
          Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::width, &Builder::height>>},
         {"nvnTextureBuilderSetStorage",
          Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::storage, &Builder::byte_count_or_offset>>},
-        {"nvnTextureBuilderGetStorageAlignment", Invoke<&NvnFrame::TextureStorageAlignment>},
+        {"nvnTextureBuilderGetStorageAlignment", Invoke<&NvnFrame::TextureStorage<true>>},
+        {"nvnTextureBuilderGetStorageSize", Invoke<&NvnFrame::TextureStorage<false>>},
+        {"nvnTextureViewSetDefaults", Invoke<&NvnFrame::StateDefaults<TextureView>>},
+        {"nvnTextureViewSetLevels", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::first_level,
+                                                                    &TextureView::levels>>},
+        {"nvnTextureViewSetLayers", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::first_layer,
+                                                                    &TextureView::layers>>},
+        {"nvnTextureViewSetFormat", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::format>>},
+        {"nvnTextureViewSetTarget", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::target>>},
         {"nvnTextureInitialize", Invoke<&NvnFrame::Initialize<Object::kTexture>>},
         {"nvnTextureFinalize", Invoke<&NvnFrame::Finalize<Object::kTexture>>},
         {"nvnWindowBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kWindow>>},
         {"nvnWindowBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kWindow>>},
+        {"nvnWindowBuilderSetNativeWindow", Invoke<&NvnFrame::WindowNativeWindow>},
+        {"nvnWindowBuilderSetPresentInterval", Invoke<&NvnFrame::WindowPresentInterval>},
         {"nvnWindowBuilderSetTextures", Invoke<&NvnFrame::WindowTextures>},
         {"nvnWindowInitialize", Invoke<&NvnFrame::Initialize<Object::kWindow>>},
         {"nvnWindowFinalize", Invoke<&NvnFrame::Finalize<Object::kWindow>>},
         {"nvnCommandBufferInitialize", Invoke<&NvnFrame::Initialize<Object::kCommandBuffer>>},
         {"nvnCommandBufferFinalize", Invoke<&NvnFrame::Finalize<Object::kCommandBuffer>>},
+        {"nvnCommandBufferSetMemoryCallback",
+         Invoke<&NvnFrame::SetCommandBufferField<&CommandBuffer::memory_callback>>},
+        {"nvnCommandBufferSetMemoryCallbackData",
+         Invoke<&NvnFrame::SetCommandBufferField<&CommandBuffer::memory_callback_data>>},
+        {"nvnCommandBufferAddCommandMemory", Invoke<&NvnFrame::AddCommandBufferMemory<true>>},
+        {"nvnCommandBufferAddControlMemory", Invoke<&NvnFrame::AddCommandBufferMemory<false>>},
         {"nvnProgramInitialize", Invoke<&NvnFrame::Initialize<Object::kProgram>>},
         {"nvnProgramFinalize", Invoke<&NvnFrame::Finalize<Object::kProgram>>},
         {"nvnProgramSetShaders", Invoke<&NvnFrame::SetShaders>},
-        {"nvnQueueAcquireTexture", Invoke<&NvnFrame::AcquireTexture>},
+        {"nvnQueueAcquireTexture", Invoke<&NvnFrame::AcquireTexture<true>>},
+        {"nvnWindowAcquireTexture", Invoke<&NvnFrame::AcquireTexture<false>>},
         {"nvnCommandBufferBeginRecording", Invoke<&NvnFrame::BeginRecording>},
         {"nvnCommandBufferSetRenderTargets", Invoke<&NvnFrame::SetRenderTargets>},
         {"nvnCommandBufferClearColor", Invoke<&NvnFrame::ClearColor>},
@@ -287,6 +318,15 @@ BiwaNsoResult NvnFrame::GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context) 
         case 0x12:  // Reserved sampler descriptors
             value = kReservedDescriptors;
             break;
+        case 0x13:  // Command-buffer command memory alignment
+            value = kCommandMemoryAlignment;
+            break;
+        case 0x14:  // Command-buffer control memory alignment
+            value = kControlMemoryAlignment;
+            break;
+        case 0x1a:  // Shader scratch memory allocation granularity
+            value = 128 * 1024;
+            break;
         case 0x24:  // Maximum texture pool entries
             value = kMaxTextureDescriptors;
             break;
@@ -345,6 +385,10 @@ NvnFrame::Builder NvnFrame::DefaultBuilder(Object kind) {
     if (kind == Object::kTexture) {
         const TextureBuilder texture{.tag = BuilderTag(kind), .target = kTexture2D, .depth = 1, .levels = 1};
         return std::bit_cast<Builder>(texture);
+    }
+    if (kind == Object::kWindow) {
+        const WindowBuilder window{.tag = BuilderTag(kind), .present_interval = 1};
+        return std::bit_cast<Builder>(window);
     }
     return {.tag = BuilderTag(kind)};
 }
@@ -461,7 +505,7 @@ BiwaNsoResult NvnFrame::SetQueueSize(BiwaCpu& cpu, BiwaNsoContext& context) {
     return WriteBuilder(context, Object::kQueue, cpu.x[0], std::bit_cast<Builder>(queue));
 }
 
-template <std::uint32_t NvnFrame::TextureBuilder::*field>
+template <auto field, bool wide>
 BiwaNsoResult NvnFrame::SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context) {
     Builder builder;
     const auto read = ReadBuilder(context, Object::kTexture, cpu.x[0], builder);
@@ -469,7 +513,12 @@ BiwaNsoResult NvnFrame::SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context) {
         return read;
     }
     auto texture = std::bit_cast<TextureBuilder>(builder);
-    texture.*field = W(cpu, 1);
+    using Field = std::remove_reference_t<decltype(texture.*field)>;
+    const auto value = wide ? cpu.x[1] : W(cpu, 1);
+    if (value > std::numeric_limits<Field>::max()) {
+        return Stop("NVN texture builder", "value exceeds the supported range");
+    }
+    texture.*field = static_cast<Field>(value);
     return WriteBuilder(context, Object::kTexture, cpu.x[0], std::bit_cast<Builder>(texture));
 }
 
@@ -556,23 +605,32 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
             }
         } else {
             const auto texture = std::bit_cast<TextureBuilder>(builder);
-            const auto pixels = std::uint64_t{builder.width} * builder.height;
-            if (builder.target != kTexture2D || builder.format != kRgba8Format ||
-                texture.depth != 1 || texture.levels != 1 || texture.samples > 1 || builder.flags != 0 ||
-                builder.width == 0 || builder.width > INT32_MAX ||
-                builder.height == 0 || builder.height > INT32_MAX || pixels > available / 4) {
+            const auto layout = GuestTextureLayout(texture);
+            if (!layout) {
+                return Stop("nvnTextureInitialize",
+                            std::format("unsupported texture target {:#x}, format {:#x}, flags {:#x}, {} x {} x {}, "
+                                        "{} levels, {} samples", texture.target, texture.format, texture.flags,
+                                        texture.width, texture.height, texture.depth, texture.levels, texture.samples));
+            }
+            if (texture.levels != 1 || offset % layout->alignment || layout->size > available ||
+                ((texture.flags & kTextureCompressible) && !(pool->builder.flags & kCompressiblePool))) {
                 return reject();
             }
-            object.state.emplace<Texture>();
+            if (next_texture_id_ == 0) {
+                return Stop("nvnTextureInitialize", "texture IDs exhausted");
+            }
+            const auto format = texture.format == kRgba8SrgbFormat ? FrameColorFormat::kRgba8Srgb : FrameColorFormat::kRgba8;
+            object.state = std::make_shared<Texture>(Texture{next_texture_id_++, {texture.width, texture.height}, format});
         }
     }
     if constexpr (kind == Object::kWindow) {
         const auto window = std::bit_cast<WindowBuilder>(builder);
-        if (window.count == 0 || window.count > window.textures.size()) {
+        if (window.count == 0 || window.count > window.textures.size() || window.present_interval != 1) {
             return reject();
         }
         auto& state = object.state.emplace<Window>();
         FrameExtent extent{};
+        std::uint32_t format = 0;
         for (const auto texture : std::span(window.textures).first(window.count)) {
             const auto* image = FindObject(Object::kTexture, texture);
             if (!image || image->builder.device != builder.device || std::ranges::find(state.textures, texture) !=
@@ -580,10 +638,11 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
                 return reject();
             }
             const FrameExtent size{image->builder.width, image->builder.height};
-            if (!state.textures.empty() && extent != size) {
+            if (!state.textures.empty() && (extent != size || format != image->builder.format)) {
                 return reject();
             }
             extent = size;
+            format = image->builder.format;
             state.textures.push_back(texture);
         }
     }
@@ -592,6 +651,9 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     if constexpr (kind == Object::kProgram) {
         object.state.emplace<GraphicsShaders>();
+    }
+    if constexpr (kind == Object::kSync) {
+        object.state.emplace<Sync>();
     }
 
     objects_.emplace(address, std::move(object));
@@ -605,11 +667,6 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
     }
     return std::ranges::any_of(commands, [&](const Command& entry) {
         return std::visit([&](const auto& command) {
-            if constexpr (requires { command.texture; }) {
-                if (kind == Object::kTexture && command.texture == address) {
-                    return true;
-                }
-            }
             if constexpr (requires { command.buffer; }) {
                 return kind == Object::kBuffer && command.buffer == address;
             }
@@ -627,7 +684,7 @@ bool NvnFrame::InUse(Object kind, std::uint64_t address) const {
             return true;
         }
         if (const auto* window = std::get_if<Window>(&resource.state)) {
-            if ((kind == Object::kWindow && other == address && window->acquiring_queue != 0) ||
+            if ((kind == Object::kWindow && other == address && window->acquired) ||
                 (kind == Object::kQueue && window->acquiring_queue == address) ||
                 (kind == Object::kTexture && std::ranges::find(window->textures, address) != window->textures.end())) {
                 return true;
@@ -635,7 +692,6 @@ bool NvnFrame::InUse(Object kind, std::uint64_t address) const {
         }
         if (const auto* state = std::get_if<CommandBuffer>(&resource.state); state && state->recording) {
             if ((kind == Object::kBuffer && state->vertex_buffer == address) ||
-                (kind == Object::kTexture && state->texture == address) ||
                 (kind == Object::kCommandBuffer && other == address) ||
                 state->recording->References(kind, address)) {
                 return true;
@@ -663,20 +719,35 @@ BiwaNsoResult NvnFrame::Finalize(BiwaCpu& cpu, BiwaNsoContext&) {
         }
     }
     if constexpr (kind == Object::kTexture) {
+        const auto& texture = std::get<std::shared_ptr<Texture>>(object->state);
+        retired_textures_.emplace(texture->id, texture);
+    }
+    objects_.erase(address);
+    CollectRetiredTextures();
+    return BIWA_NSO_OK;
+}
+
+void NvnFrame::CollectRetiredTextures() {
+    // VulkanFrame waits for its fence before returning from RenderTexture. Command recordings
+    // can still own a target after the guest finalizes or reuses its opaque texture storage.
+    std::erase_if(retired_textures_, [&](const auto& entry) {
+        const auto& [id, reference] = entry;
+        if (!reference.expired()) {
+            return false;
+        }
         if (offscreen_) {
-            offscreen_->ReleaseTexture(address);
+            offscreen_->ReleaseTexture(id);
         }
         if (retired_display_) {
-            retired_display_->ReleaseTexture(address);
+            retired_display_->ReleaseTexture(id);
         }
         for (auto& [other, resource] : objects_) {
             if (auto* window = std::get_if<Window>(&resource.state); window && window->swapchain) {
-                window->swapchain->ReleaseTexture(address);
+                window->swapchain->ReleaseTexture(id);
             }
         }
-    }
-    objects_.erase(address);
-    return BIWA_NSO_OK;
+        return true;
+    });
 }
 
 BiwaNsoResult NvnFrame::LabelPool(BiwaCpu& cpu, BiwaNsoContext& context) {
@@ -756,6 +827,32 @@ BiwaNsoResult NvnFrame::WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context) {
     return WriteBuilder(context, Object::kWindow, cpu.x[0], std::bit_cast<Builder>(window));
 }
 
+BiwaNsoResult NvnFrame::WindowNativeWindow(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto read = ReadBuilder(context, Object::kWindow, cpu.x[0], builder);
+    if (read != BIWA_NSO_OK) {
+        return read;
+    }
+    auto window = std::bit_cast<WindowBuilder>(builder);
+    // This token belongs to the guest window service. Presentation uses the host's own window.
+    window.native_window = cpu.x[1];
+    return WriteBuilder(context, Object::kWindow, cpu.x[0], std::bit_cast<Builder>(window));
+}
+
+BiwaNsoResult NvnFrame::WindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto read = ReadBuilder(context, Object::kWindow, cpu.x[0], builder);
+    if (read != BIWA_NSO_OK) {
+        return read;
+    }
+    if (W(cpu, 1) != 1) {
+        return Stop("nvnWindowBuilderSetPresentInterval", "only a one-refresh presentation interval is supported");
+    }
+    auto window = std::bit_cast<WindowBuilder>(builder);
+    window.present_interval = W(cpu, 1);
+    return WriteBuilder(context, Object::kWindow, cpu.x[0], std::bit_cast<Builder>(window));
+}
+
 BiwaNsoResult NvnFrame::TextureHandle(BiwaCpu& cpu, BiwaNsoContext&) {
     const auto texture = W(cpu, 1);
     const auto sampler = W(cpu, 2);
@@ -766,27 +863,66 @@ BiwaNsoResult NvnFrame::TextureHandle(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
-BiwaNsoResult NvnFrame::TextureStorageAlignment(BiwaCpu& cpu, BiwaNsoContext& context) {
+std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const TextureBuilder& texture) {
+    constexpr auto flags = kTextureDisplay | kTextureImage | kTextureCompressible | kTextureLinear |
+                           kTextureLinearRenderTarget | kTextureMinimalLayout;
+    if (texture.target != kTexture2D || (texture.format != kRgba8Format && texture.format != kRgba8SrgbFormat) ||
+        (texture.flags & ~flags) || texture.width == 0 || texture.width > kMaxTextureExtent ||
+        texture.height == 0 || texture.height > kMaxTextureExtent || texture.depth != 1 || texture.samples > 1 ||
+        texture.levels == 0 || texture.levels > std::bit_width(std::max(texture.width, texture.height))) {
+        return std::nullopt;
+    }
+    const bool big_page = (texture.flags & (kTextureDisplay | kTextureCompressible)) != 0;
+    if (texture.flags & (kTextureLinear | kTextureLinearRenderTarget)) {
+        if (texture.levels != 1) {
+            return std::nullopt;
+        }
+        const auto pitch_alignment = (texture.flags & kTextureLinearRenderTarget) ? 128u : 32u;
+        const std::uint64_t alignment = big_page ? 65536 : pitch_alignment;
+        const auto pitch = texture.stride ? texture.stride : AlignUp(4u * texture.width, pitch_alignment);
+        if (pitch < 4u * texture.width || pitch % pitch_alignment != 0) {
+            return std::nullopt;
+        }
+        return TextureLayout{AlignUp(pitch * texture.height, alignment), alignment};
+    }
+
+    // Tegra X1 GOBs span 64 bytes and eight rows. Mips use progressively shorter block heights.
+    constexpr std::uint64_t gob_width = 64;
+    constexpr std::uint64_t gob_rows = 8;
+    constexpr std::uint64_t gob_bytes = gob_width * gob_rows;
+    const auto base_gobs = std::max(1u, texture.height * 3 / (2 * static_cast<unsigned>(gob_rows)));
+    const auto base_block_height = std::min(16u, std::bit_floor(base_gobs));
+    std::uint64_t size = 0;
+    std::uint64_t minimal_size = 0;
+    for (std::uint32_t level = 0; level < texture.levels; ++level) {
+        const auto row_bytes = 4u * std::max(1u, texture.width >> level);
+        const auto rows = std::max(1u, texture.height >> level);
+        const auto rows_in_gobs = AlignUp(rows, gob_rows) / gob_rows;
+        const auto block_height = std::min<std::uint64_t>(base_block_height, std::bit_ceil(rows_in_gobs));
+        const auto padded_row_bytes = AlignUp(row_bytes, gob_width);
+        size += padded_row_bytes * AlignUp(rows, gob_rows * block_height);
+        minimal_size += padded_row_bytes * AlignUp(rows, gob_rows);
+    }
+    const auto alignment = big_page ? 65536 : gob_bytes;
+    return TextureLayout{AlignUp((texture.flags & kTextureMinimalLayout) ? minimal_size : size, alignment), alignment};
+}
+
+template <bool alignment>
+BiwaNsoResult NvnFrame::TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context) {
     Builder builder;
     const auto read = ReadBuilder(context, Object::kTexture, cpu.x[0], builder);
     if (read != BIWA_NSO_OK) {
         return read;
     }
-    if (builder.target >= kTextureBuffer) {
-        return Stop("nvnTextureBuilderGetStorageAlignment",
-                    std::format("unsupported target {:#x}, format {:#x}, flags {:#x}",
-                                builder.target, builder.format, builder.flags));
+    const auto texture = std::bit_cast<TextureBuilder>(builder);
+    const auto layout = GuestTextureLayout(texture);
+    if (!layout) {
+        return Stop(alignment ? "nvnTextureBuilderGetStorageAlignment" : "nvnTextureBuilderGetStorageSize",
+                    std::format("unsupported texture target {:#x}, format {:#x}, flags {:#x}, {} x {} x {}, "
+                                "{} levels, {} samples", texture.target, texture.format, texture.flags,
+                                texture.width, texture.height, texture.depth, texture.levels, texture.samples));
     }
-    // These are guest storage constraints. Vulkan images have their own layout and alignment.
-    if (builder.flags & kTextureLinearRenderTarget) {
-        cpu.x[0] = 128;
-    } else if (builder.flags & kTextureLinear) {
-        cpu.x[0] = 32;
-    } else if (builder.flags & kTextureSparse) {
-        cpu.x[0] = 65536;
-    } else {
-        cpu.x[0] = 512;
-    }
+    cpu.x[0] = alignment ? layout->alignment : layout->size;
     return BIWA_NSO_OK;
 }
 
@@ -955,6 +1091,7 @@ BiwaNsoResult NvnFrame::FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnDeviceFinalizeCommandHandle", "unknown device or command handle");
     }
     recordings_.erase(recording);
+    CollectRetiredTextures();
     return BIWA_NSO_OK;
 }
 
@@ -984,14 +1121,16 @@ NvnFrame::CommandBuffer* NvnFrame::ActiveCommands(std::uint64_t address) {
     return state.recording ? &state : nullptr;
 }
 
+template <bool with_queue>
 BiwaNsoResult NvnFrame::AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
-    const auto* queue = FindObject(Object::kQueue, cpu.x[0]);
-    auto* object = FindObject(Object::kWindow, cpu.x[1]);
-    if (!queue || !object || queue->builder.device != object->builder.device) {
-        return Stop("nvnQueueAcquireTexture", "unknown queue or window");
+    auto* object = FindObject(Object::kWindow, cpu.x[with_queue ? 1 : 0]);
+    auto* dependency = FindObject(with_queue ? Object::kQueue : Object::kSync, cpu.x[with_queue ? 0 : 1]);
+    if (!object || !dependency || dependency->builder.device != object->builder.device) {
+        return Stop(with_queue ? "nvnQueueAcquireTexture" : "nvnWindowAcquireTexture",
+                    "unknown or incompatible window, queue, or sync object");
     }
     auto& window = std::get<Window>(object->state);
-    if (window.acquiring_queue) {
+    if (window.acquired) {
         cpu.x[0] = 1;
         return BIWA_NSO_OK;
     }
@@ -1001,9 +1140,47 @@ BiwaNsoResult NvnFrame::AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
         return MemoryFault(context, address);
     }
     window.active_texture = index;
-    window.acquiring_queue = cpu.x[0];
+    window.acquired = true;
+    if constexpr (with_queue) {
+        window.acquiring_queue = cpu.x[0];
+    } else {
+        // Each previous presentation completed rendering before returning. Acquire immediately owns this texture.
+        std::get<Sync>(dependency->state).signaled = true;
+    }
     window.acquired_at = submission_;
     cpu.x[0] = 0;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::QueueFenceSync(BiwaCpu& cpu, BiwaNsoContext&) {
+    const auto* queue = FindObject(Object::kQueue, cpu.x[0]);
+    auto* fence = FindObject(Object::kSync, cpu.x[1]);
+    if (!queue || !fence || queue->builder.device != fence->builder.device || W(cpu, 2) > 1 || W(cpu, 3) > 1) {
+        return Stop("nvnQueueFenceSync", "invalid queue, sync, condition, or flags");
+    }
+    // SubmitCommands applies the batch synchronously and presentation waits for its Vulkan fence.
+    std::get<Sync>(fence->state).signaled = true;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::QueueWaitSync(BiwaCpu& cpu, BiwaNsoContext&) {
+    const auto* queue = FindObject(Object::kQueue, cpu.x[0]);
+    const auto* fence = FindObject(Object::kSync, cpu.x[1]);
+    if (!queue || !fence || queue->builder.device != fence->builder.device) {
+        return Stop("nvnQueueWaitSync", "unknown or incompatible queue and sync object");
+    }
+    cpu.x[0] = std::get<Sync>(fence->state).signaled;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::SyncWait(BiwaCpu& cpu, BiwaNsoContext&) {
+    const auto* fence = FindObject(Object::kSync, cpu.x[0]);
+    if (!fence) {
+        return Stop("nvnSyncWait", "unknown sync object");
+    }
+    constexpr auto already_signaled = 0u;
+    constexpr auto timeout_expired = 2u;
+    cpu.x[0] = std::get<Sync>(fence->state).signaled ? already_signaled : timeout_expired;
     return BIWA_NSO_OK;
 }
 
@@ -1013,9 +1190,44 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnCommandBufferBeginRecording", "command buffer unavailable");
     }
     auto& state = std::get<CommandBuffer>(object->state);
-    state = {};
     state.recording.emplace(Recording{.device = object->builder.device});
     return BIWA_NSO_OK;
+}
+
+template <std::uint64_t NvnFrame::CommandBuffer::*field>
+BiwaNsoResult NvnFrame::SetCommandBufferField(BiwaCpu& cpu, BiwaNsoContext&) {
+    auto* object = FindObject(Object::kCommandBuffer, cpu.x[0]);
+    if (!object) {
+        return Stop("NVN command buffer", "unknown command buffer");
+    }
+    std::get<CommandBuffer>(object->state).*field = cpu.x[1];
+    return BIWA_NSO_OK;
+}
+
+template <bool command>
+BiwaNsoResult NvnFrame::AddCommandBufferMemory(BiwaCpu& cpu, BiwaNsoContext& context) {
+    const auto* object = FindObject(Object::kCommandBuffer, cpu.x[0]);
+    constexpr auto operation = command ? "nvnCommandBufferAddCommandMemory" : "nvnCommandBufferAddControlMemory";
+    constexpr auto alignment = command ? kCommandMemoryAlignment : kControlMemoryAlignment;
+    if (!object) {
+        return Stop(operation, "unknown command buffer");
+    }
+    const auto size = cpu.x[command ? 3 : 2];
+    auto address = cpu.x[1];
+    if constexpr (command) {
+        const auto* pool = FindObject(Object::kPool, cpu.x[1]);
+        const auto offset = cpu.x[2];
+        if (!pool || pool->builder.device != object->builder.device || (pool->builder.flags & kGpuNoAccess) ||
+            offset > pool->builder.byte_count_or_offset || size > pool->builder.byte_count_or_offset - offset) {
+            return Stop(operation, "invalid command memory-pool range");
+        }
+        address = pool->builder.storage + offset;
+    }
+    if (size == 0 || size > std::numeric_limits<std::size_t>::max() || address % alignment) {
+        return Stop(operation, "invalid or unaligned command-buffer memory");
+    }
+    // Guest backing remains valid under the API contract. Host recordings own their command data.
+    return Probe(context, address, static_cast<std::size_t>(size), true) ? BIWA_NSO_OK : MemoryFault(context, address);
 }
 
 BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) {
@@ -1027,15 +1239,21 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
     if (!ReadGuest(context, cpu.x[2], texture)) {
         return MemoryFault(context, cpu.x[2]);
     }
-    std::uint64_t view = 0;
-    if (cpu.x[3] && !ReadGuest(context, cpu.x[3], view)) {
+    std::uint64_t view_address = 0;
+    if (cpu.x[3] && !ReadGuest(context, cpu.x[3], view_address)) {
         return MemoryFault(context, cpu.x[3]);
     }
+    TextureView view{};
+    if (view_address && !ReadGuest(context, view_address, view)) {
+        return MemoryFault(context, view_address);
+    }
     const auto* image = FindObject(Object::kTexture, texture);
-    if (!image || image->builder.device != state->recording->device || view) {
+    if (!image || image->builder.device != state->recording->device || view.first_level || view.levels > 1 ||
+        view.first_layer || view.layers > 1 || (view.format && view.format != image->builder.format) ||
+        (view.target != UINT32_MAX && view.target != kTexture2D)) {
         return Stop("nvnCommandBufferSetRenderTargets", "unknown texture or unsupported view");
     }
-    state->texture = texture;
+    state->texture = std::get<std::shared_ptr<Texture>>(image->state);
     return BIWA_NSO_OK;
 }
 
@@ -1164,7 +1382,8 @@ BiwaNsoResult NvnFrame::EndRecording(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     recordings_.emplace(next_handle_, std::move(*state->recording));
     cpu.x[0] = next_handle_++;
-    *state = {};
+    *state = CommandBuffer{.memory_callback = state->memory_callback, .memory_callback_data = state->memory_callback_data};
+    CollectRetiredTextures();
     return BIWA_NSO_OK;
 }
 
@@ -1224,12 +1443,12 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
         return result;
     }
     // Validate a complete batch before committing any textures or guest uniform updates.
-    std::map<std::uint64_t, FrameContents> staged;
+    std::map<Texture*, FrameContents> staged;
     std::vector<const UniformUpdate*> updates;
-    const auto edit = [&](std::uint64_t address) -> FrameContents& {
-        const auto [it, inserted] = staged.try_emplace(address);
+    const auto edit = [&](const std::shared_ptr<Texture>& texture) -> FrameContents& {
+        const auto [it, inserted] = staged.try_emplace(texture.get());
         if (inserted) {
-            it->second = std::get<Texture>(objects_.at(address).state).contents;
+            it->second = texture->contents;
         }
         return it->second;
     };
@@ -1280,42 +1499,43 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
             return MemoryFault(context, update->address);
         }
     }
-    for (auto& [address, contents] : staged) {
-        auto& texture = std::get<Texture>(objects_.at(address).state);
-        texture.contents = std::move(contents);
-        texture.submission = ++submission_;
+    for (auto& [texture, contents] : staged) {
+        texture->contents = std::move(contents);
+        texture->submission = ++submission_;
     }
     return BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
     auto* object = FindObject(Object::kWindow, cpu.x[1]);
-    if (!object || !IsObject(Object::kQueue, cpu.x[0])) {
+    const auto* queue = FindObject(Object::kQueue, cpu.x[0]);
+    if (!object || !queue || object->builder.device != queue->builder.device) {
         return Stop("nvnQueuePresentTexture", "unknown queue or window");
     }
     auto& window = std::get<Window>(object->state);
-    if (window.acquiring_queue != cpu.x[0] || W(cpu, 2) != window.active_texture) {
+    if (!window.acquired || (window.acquiring_queue && window.acquiring_queue != cpu.x[0]) ||
+        W(cpu, 2) != window.active_texture) {
         return Stop("nvnQueuePresentTexture", "expected a submitted frame for the acquired texture");
     }
     const auto texture_address = window.textures[window.active_texture];
     auto& texture = objects_.at(texture_address);
-    auto& image = std::get<Texture>(texture.state);
+    const auto& image = *std::get<std::shared_ptr<Texture>>(texture.state);
     if (image.submission <= window.acquired_at) {
         return Stop("nvnQueuePresentTexture", "the acquired texture has no new submission");
     }
     auto& target = mode_ == FrameMode::kWindow ? window.swapchain : offscreen_;
-    const FrameExtent extent{texture.builder.width, texture.builder.height};
+    const auto extent = image.extent;
     if (!target) {
         auto opened = VulkanFrame::Create(mode_, extent, FramePipeline::kProgrammable,
-                                          static_cast<std::uint32_t>(window.textures.size()));
+                                          static_cast<std::uint32_t>(window.textures.size()), image.format);
         if (!opened) {
             failure_ = std::move(opened).error();
             return BIWA_NSO_HOST_CALLBACK_FAILED;
         }
         target.emplace(std::move(*opened));
     }
-    auto result = target->RenderTexture(texture_address, extent, image.contents.color,
-                                       image.contents.vertices, image.contents.draws);
+    auto result = target->RenderTexture(image.id, extent, image.contents.color,
+                                       image.contents.vertices, image.contents.draws, image.format);
     if (!result) {
         failure_ = std::move(result).error();
         return BIWA_NSO_HOST_CALLBACK_FAILED;
@@ -1323,6 +1543,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
     pixels_ = *result;
     ++frames_;
     window.next_texture = (window.active_texture + 1) % window.textures.size();
+    window.acquired = false;
     window.acquiring_queue = 0;
     if (mode_ == FrameMode::kWindow) {
         last_window_ = cpu.x[1];

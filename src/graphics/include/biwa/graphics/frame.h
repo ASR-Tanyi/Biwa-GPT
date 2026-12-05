@@ -16,6 +16,7 @@ namespace biwa::graphics {
 
 enum class FrameMode { kOffscreen, kWindow };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
+enum class FrameColorFormat { kRgba8, kRgba8Srgb };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
@@ -58,7 +59,8 @@ class VulkanFrame {
    public:
     static Result<VulkanFrame> Create(FrameMode mode, FrameExtent extent = {},
                                       FramePipeline pipeline = FramePipeline::kClearOnly,
-                                      std::uint32_t preferred_images = 2);
+                                      std::uint32_t preferred_images = 2,
+                                      FrameColorFormat format = FrameColorFormat::kRgba8);
 
     VulkanFrame(VulkanFrame&&) noexcept;
     VulkanFrame& operator=(VulkanFrame&&) noexcept;
@@ -70,7 +72,8 @@ class VulkanFrame {
     Result<std::optional<Rgba8>> Clear(const Rgba8& color);
     Result<std::optional<FramePixels>> Render(const Rgba8& background, std::span<const DrawTriangle> triangles);
     Result<std::optional<FramePixels>> RenderTexture(std::uint64_t texture, FrameExtent extent, const Rgba8& background,
-                                                    std::span<const std::byte> vertices, std::span<const FrameDraw> draws);
+                                                    std::span<const std::byte> vertices, std::span<const FrameDraw> draws,
+                                                    FrameColorFormat format = FrameColorFormat::kRgba8);
     void ReleaseTexture(std::uint64_t texture);
     void WaitForClose();
 

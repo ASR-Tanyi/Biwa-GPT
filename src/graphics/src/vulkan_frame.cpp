@@ -17,7 +17,11 @@ namespace biwa::graphics {
 namespace {
 
 constexpr VkImageSubresourceRange kColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr std::array kColorFormats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+
+constexpr VkFormat ColorFormat(FrameColorFormat format) {
+    return format == FrameColorFormat::kRgba8Srgb ? kColorFormats[1] : kColorFormats[0];
+}
 constexpr std::array kShaderStages{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
 
 Status VkCheck(VkResult result, std::string_view operation) {
@@ -49,6 +53,7 @@ struct FrameAttachment {
     VkImage image;
     VkImageView view;
     VkExtent2D extent;
+    VkFormat format;
 };
 
 struct ImageAllocation {
@@ -72,6 +77,7 @@ struct DeviceChoice {
 struct DrawPipeline {
     VkPipeline handle;
     VertexLayout layout;
+    VkFormat format;
     bool programmable;
     std::array<std::weak_ptr<const MaxwellShader>, 2> shaders;
 };
@@ -119,16 +125,16 @@ Result<HWND> OpenWindow(HINSTANCE module) {
 }  // namespace
 
 struct VulkanFrame::Impl {
-    explicit Impl(FrameMode target, FrameExtent size, FramePipeline requested, std::uint32_t images)
+    explicit Impl(FrameMode target, FrameExtent size, FramePipeline requested, std::uint32_t images, FrameColorFormat format)
         : mode(target), default_extent(size), draw_enabled(requested != FramePipeline::kClearOnly),
-          preferred_images(images) {}
+          preferred_images(images), default_format(format) {}
     ~Impl();
 
     Status Initialize();
     Status ChooseDevice();
     Status CreateDevice();
-    Result<FrameAttachment> ColorImage(std::uint64_t key, FrameExtent extent);
-    Status CreateColorImage(ImageAllocation& image, FrameExtent extent);
+    Result<FrameAttachment> ColorImage(std::uint64_t key, FrameExtent extent, VkFormat format);
+    Status CreateColorImage(ImageAllocation& image, FrameExtent extent, VkFormat format);
     void ReleaseImage(ImageAllocation& image);
     void ReleaseTexture(std::uint64_t key);
     Status CreateBuffer(BufferAllocation& out, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -138,9 +144,9 @@ struct VulkanFrame::Impl {
     Status UploadVertices(std::span<const std::byte> vertices);
     Status CreateDrawLayout();
     Status UploadDriverConstants(std::span<const FrameDraw> draws);
-    Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws);
+    Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format);
     Result<VkImageView> View(VkImage target, VkFormat format);
-    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw);
+    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw, VkFormat format);
     Result<VkShaderModule> Shader(std::span<const std::uint32_t> words);
     void RecordDraws(const FrameAttachment& target, VkClearColorValue clear, std::span<const FrameDraw> draws,
                      std::span<const VkPipeline> draw_pipelines) const;
@@ -151,7 +157,7 @@ struct VulkanFrame::Impl {
                     VkAccessFlags before_access, VkAccessFlags after_access) const;
     Status Record(const FrameAttachment& target, const Rgba8& color, std::size_t vertex_bytes,
                   std::span<const FrameDraw> draws, std::span<const VkPipeline> draw_pipelines, VkImage present_image);
-    Result<std::optional<FramePixels>> Render(std::uint64_t key, FrameExtent extent, const Rgba8& color,
+    Result<std::optional<FramePixels>> Render(std::uint64_t key, FrameExtent extent, FrameColorFormat format, const Rgba8& color,
                                              std::span<const std::byte> vertices, std::span<const FrameDraw> draws);
     Status Submit();
     Result<FramePixels> ReadPixels() const;
@@ -166,6 +172,7 @@ struct VulkanFrame::Impl {
     const FrameExtent default_extent;
     const bool draw_enabled;
     const std::uint32_t preferred_images;
+    const FrameColorFormat default_format;
     VulkanLibrary library;
     VulkanDispatch vk;
     VkInstance instance = VK_NULL_HANDLE;
@@ -350,7 +357,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             BIWA_RETURN_IF_ERROR(VkCheck(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(candidate, surface, &capabilities),
                                          "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
             VkFormatProperties source{};
-            vk.GetPhysicalDeviceFormatProperties(candidate, kColorFormat, &source);
+            vk.GetPhysicalDeviceFormatProperties(candidate, ColorFormat(default_format), &source);
             if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
                 !(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
                 continue;
@@ -518,32 +525,39 @@ Status VulkanFrame::Impl::WriteBuffer(const BufferAllocation& buffer, std::span<
     return flush;
 }
 
-Result<FrameAttachment> VulkanFrame::Impl::ColorImage(std::uint64_t key, FrameExtent extent) {
+Result<FrameAttachment> VulkanFrame::Impl::ColorImage(std::uint64_t key, FrameExtent extent, VkFormat format) {
     const auto [it, inserted] = images.try_emplace(key);
     auto& image = it->second;
     if (inserted) {
-        const auto created = CreateColorImage(image, extent);
+        const auto created = CreateColorImage(image, extent, format);
         if (!created) {
             ReleaseImage(image);
             images.erase(it);
             return std::unexpected(created.error());
         }
     }
-    if (image.attachment.extent.width != extent.width || image.attachment.extent.height != extent.height) {
-        return Fail(Errc::kInvalidArgument, "Vulkan texture extent changed without releasing its image");
+    if (image.attachment.extent.width != extent.width || image.attachment.extent.height != extent.height ||
+        image.attachment.format != format) {
+        return Fail(Errc::kInvalidArgument, "Vulkan texture layout changed without releasing its image");
     }
     return image.attachment;
 }
 
-Status VulkanFrame::Impl::CreateColorImage(ImageAllocation& image, FrameExtent extent) {
+Status VulkanFrame::Impl::CreateColorImage(ImageAllocation& image, FrameExtent extent, VkFormat format) {
     if (extent.width == 0 || extent.height == 0 || extent.width > limits.maxImageDimension2D ||
         extent.height > limits.maxImageDimension2D) {
         return Fail(Errc::kInvalidArgument, "color image extent exceeds the Vulkan device limits");
     }
+    VkImageFormatListCreateInfo formats{};
+    formats.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    formats.viewFormatCount = kColorFormats.size();
+    formats.pViewFormats = kColorFormats.data();
     VkImageCreateInfo target{};
     target.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     target.imageType = VK_IMAGE_TYPE_2D;
-    target.format = kColorFormat;
+    target.pNext = &formats;
+    target.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    target.format = format;
     target.extent = {extent.width, extent.height, 1};
     target.mipLevels = 1;
     target.arrayLayers = 1;
@@ -555,6 +569,7 @@ Status VulkanFrame::Impl::CreateColorImage(ImageAllocation& image, FrameExtent e
     target.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     auto& attachment = image.attachment;
     attachment.extent = {extent.width, extent.height};
+    attachment.format = format;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateImage(device, &target, nullptr, &attachment.image), "vkCreateImage"));
 
     VkMemoryRequirements requirements{};
@@ -697,7 +712,7 @@ Status VulkanFrame::Impl::UploadDriverConstants(std::span<const FrameDraw> draws
     return WriteBuffer(driver_buffer, values);
 }
 
-Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const FrameDraw> draws) {
+Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const FrameDraw> draws, VkFormat format) {
     std::vector<VkPipeline> prepared;
     if (draws.empty()) {
         return prepared;
@@ -717,7 +732,7 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
     for (const auto& draw : draws) {
         const bool programmable = draw.shaders[0] != nullptr;
         const auto it = std::ranges::find_if(pipelines, [&](const DrawPipeline& pipeline) {
-            return pipeline.layout == draw.layout && pipeline.programmable == programmable &&
+            return pipeline.layout == draw.layout && pipeline.format == format && pipeline.programmable == programmable &&
                    (!programmable ||
                     (pipeline.shaders[0].lock() == draw.shaders[0] && pipeline.shaders[1].lock() == draw.shaders[1]));
         });
@@ -727,18 +742,18 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
         }
         // Reserve the slot before creating the Vulkan object so allocation failure cannot leak it.
         pipelines.emplace_back();
-        const auto pipeline = CreateDrawPipeline(draw);
+        const auto pipeline = CreateDrawPipeline(draw, format);
         if (!pipeline) {
             pipelines.pop_back();
             return std::unexpected(pipeline.error());
         }
-        pipelines.back() = {*pipeline, draw.layout, programmable, {draw.shaders[0], draw.shaders[1]}};
+        pipelines.back() = {*pipeline, draw.layout, format, programmable, {draw.shaders[0], draw.shaders[1]}};
         prepared.push_back(*pipeline);
     }
     return prepared;
 }
 
-Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw) {
+Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, VkFormat format) {
     const bool programmable = draw.shaders[0] != nullptr;
     const auto vert = Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[0]->spirv) : kPositionColorVertex);
     if (!vert) {
@@ -799,7 +814,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw) 
     VkPipelineRenderingCreateInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &kColorFormat;
+    rendering.pColorAttachmentFormats = &format;
 
     VkGraphicsPipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1017,6 +1032,10 @@ Status VulkanFrame::Impl::CreateSwapchain() {
                                    VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB};
     std::optional<VkSurfaceFormatKHR> selected;
     for (const auto format : preferred) {
+        if (default_format == FrameColorFormat::kRgba8Srgb &&
+            format != VK_FORMAT_B8G8R8A8_SRGB && format != VK_FORMAT_R8G8B8A8_SRGB) {
+            continue;
+        }
         const auto it = std::ranges::find_if(*formats, [&](const VkSurfaceFormatKHR& candidate) {
             if (candidate.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || candidate.format != format) {
                 return false;
@@ -1127,16 +1146,16 @@ VulkanFrame& VulkanFrame::operator=(VulkanFrame&&) noexcept = default;
 VulkanFrame::~VulkanFrame() = default;
 
 Result<VulkanFrame> VulkanFrame::Create(FrameMode mode, FrameExtent extent, FramePipeline pipeline,
-                                        std::uint32_t preferred_images) {
+                                        std::uint32_t preferred_images, FrameColorFormat format) {
     if (extent.width == 0 || extent.height == 0) {
         return Fail(Errc::kInvalidArgument, "a Vulkan frame must have a nonzero extent");
     }
-    auto impl = std::make_unique<Impl>(mode, extent, pipeline, preferred_images);
+    auto impl = std::make_unique<Impl>(mode, extent, pipeline, preferred_images, format);
     BIWA_RETURN_IF_ERROR(impl->Initialize());
     return VulkanFrame(std::move(impl));
 }
 
-Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(std::uint64_t key, FrameExtent extent, const Rgba8& color,
+Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(std::uint64_t key, FrameExtent extent, FrameColorFormat format, const Rgba8& color,
                                                             std::span<const std::byte> vertices,
                                                             std::span<const FrameDraw> draws) {
     if (!draws.empty() && !draw_enabled) {
@@ -1160,13 +1179,13 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(std::uint64_t key, 
             return Fail(Errc::kInvalidArgument, "invalid Vulkan draw layout, shaders, or vertex range");
         }
     }
-    const auto pipelines_for_draws = PrepareDraws(draws);
+    const auto pipelines_for_draws = PrepareDraws(draws, ColorFormat(format));
     if (!pipelines_for_draws) {
         return std::unexpected(pipelines_for_draws.error());
     }
     BIWA_RETURN_IF_ERROR(UploadVertices(vertices));
     BIWA_RETURN_IF_ERROR(UploadDriverConstants(draws));
-    const auto attachment = ColorImage(key, extent);
+    const auto attachment = ColorImage(key, extent, ColorFormat(format));
     if (!attachment) {
         return std::unexpected(attachment.error());
     }
@@ -1201,17 +1220,18 @@ Result<std::optional<FramePixels>> VulkanFrame::Render(const Rgba8& background,
     }
     const FrameDraw draw{.vertex_count = static_cast<std::uint32_t>(triangles.size() * 3)};
     const auto draws = triangles.empty() ? std::span<const FrameDraw>{} : std::span(&draw, 1);
-    return RenderTexture(0, impl_ ? impl_->default_extent : FrameExtent{}, background, std::as_bytes(triangles), draws);
+    return RenderTexture(0, impl_ ? impl_->default_extent : FrameExtent{}, background, std::as_bytes(triangles), draws,
+                         impl_ ? impl_->default_format : FrameColorFormat::kRgba8);
 }
 
 Result<std::optional<FramePixels>> VulkanFrame::RenderTexture(std::uint64_t texture, FrameExtent extent,
                                                              const Rgba8& background,
                                                              std::span<const std::byte> vertices,
-                                                             std::span<const FrameDraw> draws) {
+                                                             std::span<const FrameDraw> draws, FrameColorFormat format) {
     if (!impl_) {
         return Fail(Errc::kInvalidArgument, "the Vulkan frame target is closed");
     }
-    auto result = impl_->Render(texture, extent, background, vertices, draws);
+    auto result = impl_->Render(texture, extent, format, background, vertices, draws);
     if (!result) {
         // A failed acquisition or submit may leave an image owned by the device.
         impl_.reset();

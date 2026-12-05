@@ -78,10 +78,28 @@ class NvnFrame {
         std::uint32_t target;
         std::uint32_t format;
         std::uint32_t depth;
-        std::uint32_t levels;
-        std::uint32_t samples;
+        std::uint16_t levels;
+        std::uint16_t samples;
+        std::uint32_t stride;
     };
     static_assert(sizeof(TextureBuilder) == sizeof(Builder) && std::is_trivial_v<TextureBuilder>);
+
+    struct TextureLayout {
+        std::uint64_t size;
+        std::uint64_t alignment;
+    };
+    static std::optional<TextureLayout> GuestTextureLayout(const TextureBuilder& texture);
+
+    struct TextureView {
+        std::uint32_t first_level;
+        std::uint32_t levels;
+        std::uint32_t first_layer;
+        std::uint32_t layers;
+        std::uint32_t format;
+        std::uint32_t target = UINT32_MAX;
+        std::array<std::uint32_t, 4> reserved;
+    };
+    static_assert(sizeof(TextureView) == 0x28);
 
     struct QueueBuilder {
         std::uint64_t tag;
@@ -96,9 +114,10 @@ class NvnFrame {
     struct WindowBuilder {
         std::uint64_t tag;
         std::uint64_t device;
-        std::array<std::uint64_t, 5> textures;
+        std::array<std::uint64_t, 4> textures;
+        std::uint64_t native_window;
         std::uint32_t count;
-        std::uint32_t reserved;
+        std::uint32_t present_interval;
     };
     static_assert(sizeof(WindowBuilder) == sizeof(Builder));
     static_assert(std::is_trivial_v<Builder> && std::is_trivial_v<WindowBuilder>);
@@ -125,13 +144,14 @@ class NvnFrame {
         void Apply(Rgba8& destination) const;
     };
 
+    struct Texture;
     struct ClearTarget {
-        std::uint64_t texture;
+        std::shared_ptr<Texture> texture;
         Clear clear;
     };
 
     struct DrawRange {
-        std::uint64_t texture;
+        std::shared_ptr<Texture> texture;
         std::uint64_t buffer;
         std::uint64_t address;
         std::size_t bytes;
@@ -159,6 +179,9 @@ class NvnFrame {
     };
 
     struct Texture {
+        std::uint64_t id;
+        FrameExtent extent;
+        FrameColorFormat format;
         FrameContents contents;
         std::uint64_t submission = 0;
     };
@@ -169,12 +192,19 @@ class NvnFrame {
         std::uint32_t active_texture = 0;
         std::uint64_t acquiring_queue = 0;
         std::uint64_t acquired_at = 0;
+        bool acquired = false;
         std::optional<VulkanFrame> swapchain;
     };
 
+    struct Sync {
+        bool signaled = false;
+    };
+
     struct CommandBuffer {
+        std::uint64_t memory_callback = 0;
+        std::uint64_t memory_callback_data = 0;
         std::optional<Recording> recording;
-        std::uint64_t texture = 0;
+        std::shared_ptr<Texture> texture;
         std::uint64_t vertex_buffer = 0;
         std::uint64_t vertex_address = 0;
         std::uint64_t vertex_size = 0;
@@ -186,7 +216,7 @@ class NvnFrame {
     struct Resource {
         Object kind;
         Builder builder;
-        std::variant<std::monostate, Texture, Window, CommandBuffer, GraphicsShaders> state;
+        std::variant<std::monostate, std::shared_ptr<Texture>, Window, CommandBuffer, GraphicsShaders, Sync> state;
         std::string debug_label{};
     };
 
@@ -196,7 +226,7 @@ class NvnFrame {
     template <Object kind> BiwaNsoResult SetDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult SetDevice(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind, auto... fields> BiwaNsoResult SetBuilderFields(BiwaCpu& cpu, BiwaNsoContext& context);
-    template <std::uint32_t TextureBuilder::*field> BiwaNsoResult SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <auto field, bool wide = false> BiwaNsoResult SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context);
     template <std::uint64_t QueueBuilder::*field> BiwaNsoResult SetQueueSize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Initialize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Finalize(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -217,6 +247,7 @@ class NvnFrame {
     [[nodiscard]] bool OverlapsObjects(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool OverlapsPoolStorage(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool InUse(Object kind, std::uint64_t address) const;
+    void CollectRetiredTextures();
     [[nodiscard]] std::uint64_t FindBuffer(std::uint64_t device, std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] std::uint64_t BufferBase(const Builder& buffer) const;
     [[nodiscard]] CommandBuffer* ActiveCommands(std::uint64_t address);
@@ -232,15 +263,23 @@ class NvnFrame {
     BiwaNsoResult PoolSize(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BufferAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult WindowNativeWindow(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult WindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureHandle(BiwaCpu& cpu, BiwaNsoContext& context);
-    BiwaNsoResult TextureStorageAlignment(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool alignment> BiwaNsoResult TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext& context);
-    BiwaNsoResult AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool with_queue> BiwaNsoResult AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult QueueFenceSync(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult QueueWaitSync(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SyncWait(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BeginRecording(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <std::uint64_t CommandBuffer::*field>
+    BiwaNsoResult SetCommandBufferField(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool command> BiwaNsoResult AddCommandBufferMemory(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult ClearColor(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -257,6 +296,8 @@ class NvnFrame {
     const FrameMode mode_;
     const FramePipeline pipeline_;
     std::map<std::uint64_t, Resource> objects_;
+    std::uint64_t next_texture_id_ = 1;
+    std::map<std::uint64_t, std::weak_ptr<Texture>> retired_textures_;
     std::uint64_t next_handle_ = 1;
     std::map<std::uint64_t, Recording> recordings_;
     std::uint64_t submission_ = 0;

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -30,6 +31,7 @@ enum class IpcService {
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
+    kDisplayVsyncEvent,
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -65,7 +67,9 @@ class Ipc {
     [[nodiscard]] std::uint32_t SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t buffer,
                                                 IpcCall* call = nullptr);
     [[nodiscard]] bool CloseHandle(std::uint32_t handle);
-    [[nodiscard]] std::optional<bool> EventState(std::uint32_t handle) const;
+    [[nodiscard]] std::optional<IpcService> WaitEvent(std::uint32_t handle) const;
+    [[nodiscard]] std::chrono::steady_clock::time_point EventDeadline(IpcService event) const;
+    [[nodiscard]] std::uint32_t ClearVsyncEvent(std::uint32_t handle, bool reset);
     [[nodiscard]] std::optional<IpcService> SharedMemory(std::uint32_t handle) const;
     [[nodiscard]] std::uint32_t MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
 
@@ -139,6 +143,7 @@ class Ipc {
     bool initial_focus_pending_ = true;
     bool preselected_user_pending_ = true;
     bool display_open_ = false;
+    std::chrono::steady_clock::time_point vsync_deadline_{};
     std::array<Layer, 2> layers_{};
 };
 

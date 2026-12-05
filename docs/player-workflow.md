@@ -97,7 +97,7 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 
 With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 256 MiB. `GetInfo` reports a 1.5 GiB heap region, and `SetHeapSize` can grow the initial heap within that region using the backing budget it shares with committed SDK alias pages.
 
-With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. The replay initializes an NVN device, queue, and descriptor pools, then reaches `nvnTextureBuilderGetStorageSize` at `main+0x32f5a4`. A retail frame still requires texture storage and rendering support. Use the raw RomFS or a startup capture for the matching revision.
+With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. The replay initializes two 1920×1080 RGBA8 sRGB display textures, an NVN window, the VI Vsync event, and command-buffer memory. It reaches `nvnChannelMaskStateSetDefaults` at `main+0x32e3ac` during render-state setup. Use the raw RomFS or a startup capture for the matching revision.
 
 ### Share a RomFS startup capture
 
