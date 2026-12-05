@@ -24,6 +24,9 @@ namespace biwa::runtime {
 
 inline constexpr std::uint64_t kBootStackPageSize = 4096;
 inline constexpr std::uint64_t kMaxBootStackSize = 64 * UINT64_C(1024) * 1024;
+inline constexpr std::uint64_t kHeapGranularity = 2 * UINT64_C(1024) * 1024;
+inline constexpr std::uint64_t kMaxHeapSize = 4 * UINT64_C(1024) * 1024 * 1024;
+inline constexpr std::uint64_t kMaxSystemResourceSize = 0x1fe00000;
 inline constexpr std::size_t kGuestTlrSize = 0x200;
 inline constexpr std::size_t kGuestTlrHandleOffset = 0x110;
 inline constexpr std::uint64_t kGuestApplicationCoreMask = 0x7;  // Horizon application cores 0 through 2.
@@ -64,9 +67,11 @@ struct BootOptions {
     bool contiguous_modules = false;  // Place the NSOs starting at base and assign companion bases.
     bool boot_rtld = false;  // Run the guest loader with contiguous modules and guest-owned fixups.
     BootIdentity identity{};
-    // Guest address and byte capacity for SetHeapSize. Both are 2 MiB aligned.
+    // Guest heap base and capacity, both 2 MiB aligned. Heap and alias pages share the backing budget.
     std::uint64_t heap_base = UINT64_C(0x4000000000);
     std::uint64_t heap_capacity = 256 * UINT64_C(1024) * 1024;
+    // Kernel resource reservation in bytes. A nonzero reservation enables alias memory.
+    std::uint64_t system_resource_size = 0;
     // LanguageCode returned by the headless settings service, at most seven bytes.
     std::string_view settings_language_code = "en-US";
     std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.

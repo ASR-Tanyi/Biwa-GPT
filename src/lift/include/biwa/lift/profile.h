@@ -22,6 +22,8 @@ struct PortBinding {
 
 struct PortRuntime {
     std::optional<std::uint64_t> stack_size;
+    std::optional<std::uint64_t> heap_capacity;
+    std::optional<std::uint64_t> system_resource_size;
     std::optional<std::uint64_t> max_blocks;
     std::optional<bool> run_main_initializers;
     std::optional<bool> apply_main_relocations;

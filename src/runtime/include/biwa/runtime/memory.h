@@ -51,8 +51,9 @@ struct GuestMapping {
 inline constexpr std::uint32_t kIsBorrowed = 1;
 inline constexpr std::uint32_t kPermissionLocked = 0x10;
 enum class GuestProtectionResult { kOk, kInvalidRange, kOutOfMemory };
+enum class GuestPhysicalResult { kOk, kInvalidRange, kLimitReached, kOutOfMemory };
 
-// All guest accesses stay within a mapping. Enable concurrency before publishing the address space to workers.
+// Enable concurrency before publishing the address space to workers.
 class GuestMemory {
    public:
     GuestMemory() = default;
@@ -70,6 +71,9 @@ class GuestMemory {
     [[nodiscard]] bool Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryType type);
     Status ReserveHeap(std::uint64_t address, std::uint64_t capacity);
     [[nodiscard]] std::optional<std::uint64_t> ResizeHeap(std::uint64_t size);
+    Status ReserveAlias(std::uint64_t address, std::uint64_t capacity);
+    [[nodiscard]] GuestPhysicalResult MapPhysical(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] GuestPhysicalResult UnmapPhysical(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] GuestProtectionResult UpdateCodeDataProtection(
         std::uint64_t address, std::size_t size, std::optional<GuestAccess> access, bool lock);
     [[nodiscard]] GuestProtectionResult MapStack(std::uint64_t destination, std::uint64_t source, std::size_t size);
@@ -100,15 +104,20 @@ class GuestMemory {
         std::uint32_t attributes = 0;
         bool backed = true;
         bool stack_alias = false;
+        bool physical = false;
     };
     using Regions = std::map<std::uint64_t, Region>;
     Status MapLocked(std::uint64_t address, std::uint64_t size, GuestAccess access,
                      std::span<const std::byte> initial, GuestMemoryType type);
     void UnmapLocked(Regions::iterator region);
     [[nodiscard]] Regions::const_iterator Find(std::uint64_t address, std::size_t size, GuestAccess access) const;
+    [[nodiscard]] Regions::const_iterator FindPhysicalEnd(Regions::const_iterator first, std::uint64_t address,
+                                                         std::size_t size, GuestAccess access) const;
     [[nodiscard]] GuestMapping VisibleMapping(Regions::const_iterator region, std::uint64_t address) const;
     [[nodiscard]] bool ContainsRange(std::uint64_t address, std::uint64_t size) const;
     [[nodiscard]] bool OverlapsMappings(std::uint64_t begin, std::uint64_t end) const;
+    [[nodiscard]] bool InAliasRange(std::uint64_t address, std::uint64_t size) const;
+    [[nodiscard]] std::uint64_t HeapSize() const;
     [[nodiscard]] const std::byte* Backing(Regions::const_iterator region) const;
     [[nodiscard]] const std::byte* AtomicBacking(std::uint64_t address, std::size_t size, GuestAccess access) const;
     [[nodiscard]] std::unique_lock<std::mutex> Lock() const;
@@ -122,7 +131,7 @@ class GuestMemory {
         void operator()(std::uint8_t* base) const;
     };
 
-    struct Heap {
+    struct Range {
         std::uint64_t address;
         std::uint64_t end;
     };
@@ -133,7 +142,9 @@ class GuestMemory {
         std::uint64_t destination;
     };
     std::map<std::uint64_t, StackAlias> stack_aliases_;  // keyed by the borrowed source address
-    std::optional<Heap> heap_;
+    std::optional<Range> heap_;
+    std::optional<Range> alias_;
+    std::uint64_t physical_bytes_ = 0;
     std::uint64_t address_limit_ = 0;  // Exclusive upper bound. Zero represents the full 64-bit range.
     std::unique_ptr<std::uint8_t[], WindowDeleter> window_{nullptr, {}};
     BiwaFastmem fastmem_{};

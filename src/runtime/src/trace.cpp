@@ -40,6 +40,10 @@ std::string_view SvcName(std::uint16_t number) {
         return names[number];
     }
     switch (number) {
+        case 0x2c:
+            return "MapPhysicalMemory";
+        case 0x2d:
+            return "UnmapPhysicalMemory";
         case 0x34:
             return "WaitForAddress";
         case 0x35:

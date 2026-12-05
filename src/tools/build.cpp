@@ -582,6 +582,12 @@ void GenerateLauncherInputs(const Workspace& workspace, const lift::PortRuntime&
     if (runtime.stack_size) {
         source += std::format("    options.stack_size = UINT64_C({});\n", *runtime.stack_size);
     }
+    if (runtime.heap_capacity) {
+        source += std::format("    options.heap_capacity = UINT64_C({});\n", *runtime.heap_capacity);
+    }
+    if (runtime.system_resource_size) {
+        source += std::format("    options.system_resource_size = UINT64_C({});\n", *runtime.system_resource_size);
+    }
     if (runtime.max_blocks) {
         source += std::format("    options.max_blocks = UINT64_C({});\n", *runtime.max_blocks);
     }

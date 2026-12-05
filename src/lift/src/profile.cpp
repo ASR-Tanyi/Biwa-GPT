@@ -215,7 +215,7 @@ void ReadAnalysisHints(const Json& revision, PortModules& modules) {
 
 PortRuntime ReadRuntime(const Json& settings) {
     CheckFields(settings, {"stack_size", "max_blocks", "run_main_initializers", "apply_main_relocations",
-                           "main_thread_handle", "boot_rtld"}, "runtime");
+                           "main_thread_handle", "boot_rtld", "heap_capacity", "system_resource_size"}, "runtime");
     PortRuntime options;
     if (const auto size = settings.find("stack_size"); size != settings.end()) {
         const auto bytes = size->is_number_unsigned() ? size->get<std::uint64_t>() : 0;
@@ -223,6 +223,20 @@ PortRuntime ReadRuntime(const Json& settings) {
             Invalid("runtime stack_size must be page aligned and between 4 KiB and 64 MiB");
         }
         options.stack_size = bytes;
+    }
+    if (const auto size = settings.find("heap_capacity"); size != settings.end()) {
+        const auto bytes = size->is_number_unsigned() ? size->get<std::uint64_t>() : 0;
+        if (bytes == 0 || bytes > runtime::kMaxHeapSize || bytes % runtime::kHeapGranularity != 0) {
+            Invalid("runtime heap_capacity must be 2 MiB aligned and between 2 MiB and 4 GiB");
+        }
+        options.heap_capacity = bytes;
+    }
+    if (const auto size = settings.find("system_resource_size"); size != settings.end()) {
+        if (!size->is_number_unsigned() || *size > runtime::kMaxSystemResourceSize ||
+            size->get<std::uint64_t>() % runtime::kBootStackPageSize != 0) {
+            Invalid("runtime system_resource_size must be page aligned and at most 510 MiB");
+        }
+        options.system_resource_size = size->get<std::uint64_t>();
     }
     if (const auto limit = settings.find("max_blocks"); limit != settings.end()) {
         if (!limit->is_number_unsigned()) {

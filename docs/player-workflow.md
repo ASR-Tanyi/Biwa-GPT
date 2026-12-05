@@ -95,7 +95,7 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 ./eow-play/echoes-of-wisdom --offscreen --strict-ipc --trace eow-boot.jsonl
 ```
 
-With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port takes over the driver's bootstrap after `nv::InitializeGraphics` records its guest workspace. Use the matching raw RomFS for the next boot.
+With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port takes over the driver's bootstrap after `nv::InitializeGraphics` records its guest workspace. It enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 256 MiB so later allocations can commit pages from the same guest budget. With the startup capture covering RomFS metadata reads, the game opens the preselected local user and reaches Npad initialization (`hid` command `109`). Use the raw RomFS or a startup capture for the matching revision.
 
 ### Share a RomFS startup capture
 

@@ -888,6 +888,12 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
         std::cerr << "GetInfo must validate the entropy handle and index\n";
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
+    cpu->x[0] = 0x4400000000;
+    cpu->x[1] = 4096;
+    if (biwa_nso_svc(cpu, context, 0x2c) != BIWA_NSO_OK || cpu->x[0] != 0xfa01) {
+        std::cerr << "Physical memory mapping must require a system resource reservation\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
 
     if (!resize(kHeapChunk - 1, 0xca01) || !resize(UINT64_C(0x100200000), 0xca01) ||
         !inspect(kTestHeap) || info.fields[0] != 0 ||
@@ -975,12 +981,73 @@ BiwaNsoResult ExerciseMemorySvcs(BiwaCpu* cpu, BiwaNsoContext* context) {
     return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
 }
 
+BiwaNsoResult ExercisePhysicalMemory(BiwaCpu* cpu, BiwaNsoContext* context) {
+    constexpr std::uint64_t page = 4096;
+    constexpr std::uint64_t value = 0x123456789abcdef0;
+    const auto info = [&](std::uint32_t type) {
+        cpu->x[1] = type;
+        cpu->x[2] = biwa::runtime::kCurrentProcessHandle;
+        cpu->x[3] = 0;
+        return biwa_nso_svc(cpu, context, 0x29) == BIWA_NSO_OK && cpu->x[0] == 0 ? cpu->x[1] : UINT64_MAX;
+    };
+    const auto base = info(2);
+    const auto capacity = info(3);
+    const auto initial = info(22);
+    const auto physical = [&](std::uint16_t svc, std::uint64_t address, std::uint64_t size, std::uint32_t result = 0) {
+        cpu->x[0] = address;
+        cpu->x[1] = size;
+        return biwa_nso_svc(cpu, context, svc) == BIWA_NSO_OK && cpu->x[0] == result;
+    };
+    const auto query = [&](std::uint64_t address, std::array<std::uint32_t, 6> fields) {
+        const auto output = cpu->tpidrro_el0;
+        QueryOutput mapping{};
+        cpu->x[0] = output;
+        cpu->x[2] = address;
+        return biwa_nso_svc(cpu, context, 6) == BIWA_NSO_OK && cpu->x[0] == 0 &&
+               context->read(context->state, output, &mapping, sizeof(mapping)) && mapping.fields == fields;
+    };
+    constexpr std::uint16_t map = 0x2c;
+    constexpr std::uint16_t unmap = 0x2d;
+    std::uint64_t loaded = 0;
+    const auto load = [&](std::uint64_t address, std::uint64_t expected) {
+        return BIWA_MEM_LOAD(context, address, &loaded, sizeof(loaded)) && loaded == expected;
+    };
+    if (base == 0 || capacity <= kHeapChunk || info(16) != page || info(17) != 0 ||
+        info(6) != initial + kHeapChunk + page || info(7) != initial + page ||
+        !physical(map, base + 1, page, 0xcc01) || !physical(map, base, 0, 0xca01) ||
+        !physical(map, base + capacity - page, 2 * page, 0xdc01) ||
+        !physical(map, base, kHeapChunk + page, 0x10801) ||
+        !query(base, {}) || !physical(map, base, 3 * page) || !physical(map, base + 3 * page, page) ||
+        !query(base, {5, 0, 3, 0, 0, 0}) || info(22) != initial + 4 * page) {
+        std::cerr << "Alias memory must validate ranges, report its budget and expose only committed pages\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    const auto crossing = base + 3 * page - 4;
+    bool stored = true;
+    if (!BIWA_MEM_STORE(context, crossing, &value, sizeof(value)) || !load(crossing, value) ||
+        !BIWA_MEM_STORE(context, base + page, &value, sizeof(value)) ||
+        !context->read_exclusive(context->state, base + page, &loaded, sizeof(loaded)) ||
+        !physical(map, base + page, 3 * page) || !load(base + page, value) ||
+        !physical(unmap, base + page, page) || !physical(unmap, base + page, page) ||
+        !query(base + page, {}) || info(22) != initial + 3 * page ||
+        BIWA_MEM_LOAD(context, base + page, &loaded, sizeof(loaded)) ||
+        !physical(map, base + page, page) || !load(base + page, 0) || !load(crossing, value) ||
+        !context->write_exclusive(context->state, base + page, &value, sizeof(value), &stored) || stored ||
+        !physical(unmap, base, 4 * page) || info(22) != initial || !query(base, {})) {
+        std::cerr << "Physical unmapping must retain neighboring bytes, invalidate access and zero remapped pages\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
 bool TestMemorySvcs(const std::filesystem::path& path) {
     const BiwaNsoBlock blocks[] = {{0, ExerciseMemorySvcs}};
+    const BiwaNsoBlock physical_blocks[] = {{0, ExercisePhysicalMemory}};
     auto program = biwa_nso_program;
     program.blocks = blocks;
     program.block_count = 1;
     for (const bool fastmem : {false, true}) {
+        program.blocks = blocks;
         const auto boot = biwa::runtime::BootNso(path, program, {
             .base = kBase, .stack_size = kTestStackSize, .run_main_initializers = false,
             .identity = {.program_id = kTestProgramId},
@@ -990,7 +1057,17 @@ bool TestMemorySvcs(const std::filesystem::path& path) {
             std::cerr << "The memory SVC sequence must reach ExitProcess with Fastmem " << fastmem << '\n';
             return false;
         }
+        program.blocks = physical_blocks;
+        const auto physical = biwa::runtime::BootNso(path, program, {
+            .base = kBase, .stack_size = kTestStackSize, .run_main_initializers = false,
+            .heap_base = kTestHeap, .heap_capacity = kHeapChunk, .system_resource_size = 4096, .fastmem = fastmem,
+        });
+        if (!physical || physical->result != BIWA_NSO_SUPERVISOR_CALL || physical->svc != biwa::runtime::kSvcExitProcess) {
+            std::cerr << "The physical memory SVC sequence must reach ExitProcess with Fastmem " << fastmem << '\n';
+            return false;
+        }
     }
+    program.blocks = blocks;
 
     const auto overlapping = biwa::runtime::BootNso(path, program, {
         .base = kTestHeap, .run_main_initializers = false, .heap_base = kTestHeap, .heap_capacity = kHeapChunk,

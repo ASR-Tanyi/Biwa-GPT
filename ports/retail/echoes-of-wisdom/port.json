@@ -47,8 +47,18 @@
           "with_context": true
         }
       ],
+      "patches": [
+        {
+          "module": "main",
+          "offset": "0x360ad8",
+          "expected": ["0x926ba900"],
+          "replacement": ["0xd2a20000"]
+        }
+      ],
       "runtime": {
         "boot_rtld": true,
+        "heap_capacity": 1610612736,
+        "system_resource_size": 16777216,
         "max_blocks": 200000000
       }
     }

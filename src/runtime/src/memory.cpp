@@ -191,7 +191,7 @@ bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryTy
     const auto lock = Lock();
     const auto region = regions_.find(address);
     if (region == regions_.end() || region->second.type != type || region->second.end - address != size ||
-        region->second.stack_alias || Find(address, size, GuestAccess::kNone) == regions_.end()) {
+        region->second.stack_alias || region->second.physical || Find(address, size, GuestAccess::kNone) == regions_.end()) {
         return false;
     }
     UnmapLocked(region);
@@ -229,7 +229,7 @@ Status GuestMemory::ReserveHeap(std::uint64_t address, std::uint64_t capacity) {
 
 std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
     const auto lock = Lock();
-    if (!heap_ || size > heap_->end - heap_->address) {
+    if (!heap_ || size > heap_->end - heap_->address - physical_bytes_) {
         return std::nullopt;
     }
     const auto base = heap_->address;
@@ -282,6 +282,127 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
         }
     }
     return base;
+}
+
+Status GuestMemory::ReserveAlias(std::uint64_t address, std::uint64_t capacity) {
+    const auto lock = Lock();
+    if (!heap_ || alias_ || capacity == 0 || (address | capacity) % kPageSize != 0 ||
+        !ContainsRange(address, capacity) || (address < heap_->end && heap_->address < address + capacity) ||
+        OverlapsMappings(address, address + capacity)) {
+        return Failf(Errc::kInvalidArgument, "cannot reserve a {:#x}-byte alias region at {:#x}", capacity, address);
+    }
+    alias_.emplace(address, address + capacity);
+    return {};
+}
+
+bool GuestMemory::InAliasRange(std::uint64_t address, std::uint64_t size) const {
+    return alias_ && size != 0 && (address | size) % kPageSize == 0 && address >= alias_->address &&
+           address < alias_->end && size <= alias_->end - address;
+}
+
+std::uint64_t GuestMemory::HeapSize() const {
+    const auto mapped = regions_.find(heap_->address);
+    return mapped == regions_.end() ? 0 : mapped->second.end - heap_->address;
+}
+
+GuestPhysicalResult GuestMemory::MapPhysical(std::uint64_t address, std::uint64_t size) {
+    const auto lock = Lock();
+    if (!InAliasRange(address, size)) {
+        return GuestPhysicalResult::kInvalidRange;
+    }
+    std::vector<Range> holes;
+    std::uint64_t fresh_bytes = 0;
+    auto next = regions_.upper_bound(address);
+    if (next != regions_.begin() && std::prev(next)->second.end > address) {
+        --next;
+    }
+    const auto end = address + size;
+    try {
+        for (auto at = address; at < end;) {
+            if (next != regions_.end() && next->first <= at) {
+                at = next++->second.end;
+                continue;
+            }
+            const auto last = next == regions_.end() ? end : std::min(end, next->first);
+            // Only completely free pages may be committed.
+            if ((at | last) % kPageSize != 0) {
+                return GuestPhysicalResult::kInvalidRange;
+            }
+            holes.push_back({at, last});
+            fresh_bytes += last - at;
+            at = last;
+        }
+    } catch (const std::bad_alloc&) {
+        return GuestPhysicalResult::kOutOfMemory;
+    }
+    if (fresh_bytes > heap_->end - heap_->address - HeapSize() - physical_bytes_) {
+        return GuestPhysicalResult::kLimitReached;
+    }
+    for (auto hole = holes.begin(); hole != holes.end(); ++hole) {
+        if (!MapLocked(hole->address, hole->end - hole->address, kReadWrite, {}, GuestMemoryType::kHeap)) {
+            for (auto done = holes.begin(); done != hole; ++done) {
+                UnmapLocked(regions_.find(done->address));
+            }
+            return GuestPhysicalResult::kOutOfMemory;
+        }
+        regions_.find(hole->address)->second.physical = true;
+    }
+    physical_bytes_ += fresh_bytes;
+    return GuestPhysicalResult::kOk;
+}
+
+GuestPhysicalResult GuestMemory::UnmapPhysical(std::uint64_t address, std::uint64_t size) {
+    const auto lock = Lock();
+    if (!InAliasRange(address, size)) {
+        return GuestPhysicalResult::kInvalidRange;
+    }
+    auto first = regions_.lower_bound(address);
+    if (first != regions_.begin() && std::prev(first)->second.end > address) {
+        --first;
+    }
+    const auto end = address + size;
+    const auto next_alias = stack_aliases_.lower_bound(end);
+    if (next_alias != stack_aliases_.begin() && std::prev(next_alias)->second.source_end > address) {
+        return GuestPhysicalResult::kInvalidRange;
+    }
+    const auto after = regions_.lower_bound(end);
+    Regions retained;
+    const auto keep = [&](Regions::const_iterator origin, std::uint64_t begin, std::uint64_t last) {
+        Region region{.end = last, .access = kReadWrite, .type = GuestMemoryType::kHeap, .physical = true};
+        if (!window_) {
+            const auto* const bytes = Backing(origin) + (begin - origin->first);
+            region.bytes.assign(bytes, bytes + (last - begin));
+        }
+        retained.emplace(begin, std::move(region));
+    };
+    try {
+        for (auto region = first; region != after; ++region) {
+            if (!region->second.physical) {
+                return GuestPhysicalResult::kInvalidRange;
+            }
+            if (region->first < address) {
+                keep(region, region->first, address);
+            }
+            if (region->second.end > end) {
+                keep(region, end, region->second.end);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return GuestPhysicalResult::kOutOfMemory;
+    }
+    for (auto region = first; region != after; ++region) {
+        const auto begin = std::max(address, region->first);
+        const auto last = std::min(end, region->second.end);
+        physical_bytes_ -= last - begin;
+        if (window_) {
+            DiscardPages(begin, last);
+        }
+    }
+    regions_.erase(first, after);
+    regions_.merge(retained);
+    InvalidateReservations(address, size);
+    ClearFastmemCache();
+    return GuestPhysicalResult::kOk;
 }
 
 GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
@@ -454,6 +575,32 @@ GuestMemory::Regions::const_iterator GuestMemory::Find(std::uint64_t address, st
     return region;
 }
 
+GuestMemory::Regions::const_iterator GuestMemory::FindPhysicalEnd(Regions::const_iterator region,
+                                                                  std::uint64_t address, std::size_t size,
+                                                                  GuestAccess access) const {
+    if (size == 0 || !ContainsRange(address, size)) {
+        return regions_.end();
+    }
+    for (; region != regions_.end() && region->second.physical && region->first <= address; ++region) {
+        const auto view = VisibleMapping(region, address);
+        const auto end = view.address + view.size;
+        if (view.attributes != 0 ||
+            (static_cast<unsigned>(view.access) & static_cast<unsigned>(access)) != static_cast<unsigned>(access)) {
+            break;
+        }
+        const auto count = end - address;
+        if (size <= count) {
+            return region;
+        }
+        if (end != region->second.end) {
+            break;
+        }
+        size -= count;
+        address = end;
+    }
+    return regions_.end();
+}
+
 const std::byte* GuestMemory::Backing(Regions::const_iterator region) const {
     return window_ ? reinterpret_cast<const std::byte*>(window_.get() + region->first)
                    : region->second.bytes.data() + BackingPrefix(region->first);
@@ -468,12 +615,18 @@ const std::byte* GuestMemory::AtomicBacking(std::uint64_t address, std::size_t s
 }
 
 bool GuestMemory::CacheFastmem(std::uint64_t address, std::size_t size, bool writable) {
-    const auto region = Find(address, size, writable ? GuestAccess::kWrite : GuestAccess::kRead);
+    auto& span = writable ? fastmem_.writable : fastmem_.readable;
+    const auto access = writable ? GuestAccess::kWrite : GuestAccess::kRead;
+    const auto region = Find(address, size, access);
     if (region == regions_.end()) {
-        return false;
+        if (FindPhysicalEnd(Find(address, 1, access), address, size, access) == regions_.end()) {
+            return false;
+        }
+        span = {address, address + size};
+        return true;
     }
     const auto view = VisibleMapping(region, address);
-    (writable ? fastmem_.writable : fastmem_.readable) = {view.address, view.address + view.size};
+    span = {view.address, view.address + view.size};
     return true;
 }
 
@@ -481,7 +634,17 @@ bool GuestMemory::Read(std::uint64_t address, std::span<std::byte> out) const {
     const auto lock = Lock();
     const auto region = Find(address, out.size(), GuestAccess::kRead);
     if (region == regions_.end()) {
-        return false;
+        auto part = Find(address, 1, GuestAccess::kRead);
+        if (FindPhysicalEnd(part, address, out.size(), GuestAccess::kRead) == regions_.end()) {
+            return false;
+        }
+        for (; !out.empty(); ++part) {
+            const auto count = std::min<std::size_t>(out.size(), part->second.end - address);
+            std::memcpy(out.data(), Backing(part) + (address - part->first), count);
+            out = out.subspan(count);
+            address += count;
+        }
+        return true;
     }
     if (!out.empty()) {
         std::memcpy(out.data(), Backing(region) + (address - region->first), out.size());
@@ -493,7 +656,19 @@ bool GuestMemory::Write(std::uint64_t address, std::span<const std::byte> data) 
     const auto lock = Lock();
     const auto region = Find(address, data.size(), GuestAccess::kWrite);
     if (region == regions_.end()) {
-        return false;
+        auto part = Find(address, 1, GuestAccess::kWrite);
+        if (FindPhysicalEnd(part, address, data.size(), GuestAccess::kWrite) == regions_.end()) {
+            return false;
+        }
+        InvalidateReservations(address, data.size());
+        for (; !data.empty(); ++part) {
+            const auto count = std::min<std::size_t>(data.size(), part->second.end - address);
+            auto* const bytes = const_cast<std::byte*>(Backing(part));
+            std::memcpy(bytes + (address - part->first), data.data(), count);
+            data = data.subspan(count);
+            address += count;
+        }
+        return true;
     }
     if (!data.empty()) {
         auto* const bytes = const_cast<std::byte*>(Backing(region));
@@ -638,7 +813,9 @@ std::optional<bool> GuestMemory::CompareExchangeSyncWord(std::uint64_t address, 
 
 bool GuestMemory::CanAccess(std::uint64_t address, std::size_t size, GuestAccess access) const {
     const auto lock = Lock();
-    return access != GuestAccess::kNone && Find(address, size, access) != regions_.end();
+    return access != GuestAccess::kNone &&
+           (Find(address, size, access) != regions_.end() ||
+            FindPhysicalEnd(Find(address, 1, access), address, size, access) != regions_.end());
 }
 
 bool GuestMemory::Fetch(std::uint64_t pc, std::uint32_t& word) const {

@@ -27,6 +27,7 @@ enum class IpcService {
     kHid, kHidResource, kHidSharedMemory,
     kViRoot, kViApplication, kBinder,
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
+    kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -121,6 +122,7 @@ class Ipc {
     std::uint32_t next_domain_id_ = 1;
     std::array<std::uint32_t, 2> performance_configurations_{0x20003, 0x20003};
     bool initial_focus_pending_ = true;
+    bool preselected_user_pending_ = true;
     bool display_open_ = false;
     bool managed_layer_ = false;
     bool layer_open_ = false;

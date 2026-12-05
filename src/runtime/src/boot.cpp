@@ -42,8 +42,8 @@ constexpr std::uint64_t kPageSize = 4096;
 constexpr std::uint64_t kMainThreadLocalOffset = 0x200;
 static_assert(kMainThreadLocalOffset + kGuestTlrSize <= kPageSize &&
               kGuestTlrHandleOffset + sizeof(std::uint32_t) <= kGuestTlrSize);
-constexpr std::uint64_t kHeapGranularity = 2 * 1024 * 1024;
-constexpr std::uint64_t kMaxHeapSize = UINT64_C(4) * 1024 * 1024 * 1024;
+constexpr std::uint64_t kAliasRegionBase = UINT64_C(0x4400000000);
+constexpr std::uint64_t kAliasRegionSize = UINT64_C(16) * 1024 * 1024 * 1024;
 constexpr std::uint16_t kSvcSetHeapSize = 0x01;
 constexpr std::uint16_t kSvcSetMemoryPermission = 0x02;
 constexpr std::uint16_t kSvcSetMemoryAttribute = 0x03;
@@ -59,6 +59,8 @@ constexpr std::uint16_t kSvcGetProcessId = 0x24;
 constexpr std::uint16_t kSvcGetThreadId = 0x25;
 constexpr std::uint16_t kSvcOutputDebugString = 0x27;
 constexpr std::uint16_t kSvcGetInfo = 0x29;
+constexpr std::uint16_t kSvcMapPhysicalMemory = 0x2c;
+constexpr std::uint16_t kSvcUnmapPhysicalMemory = 0x2d;
 constexpr std::uint32_t kResultInvalidSize = KernelResult(101);
 constexpr std::uint32_t kResultInvalidAddress = KernelResult(102);
 constexpr std::uint32_t kResultOutOfMemory = KernelResult(104);
@@ -67,6 +69,8 @@ constexpr std::uint32_t kResultInvalidNewMemoryPermission = KernelResult(108);
 constexpr std::uint32_t kResultInvalidMemoryRegion = KernelResult(110);
 constexpr std::uint32_t kResultInvalidCombination = KernelResult(116);
 constexpr std::uint32_t kResultInvalidEnumValue = KernelResult(120);
+constexpr std::uint32_t kResultInvalidState = KernelResult(125);
+constexpr std::uint32_t kResultLimitReached = KernelResult(132);
 constexpr auto kReadWrite = GuestAccess::kRead | GuestAccess::kWrite;
 
 struct Execution {
@@ -210,6 +214,32 @@ std::uint32_t MapStack(const BiwaCpu& cpu, GuestMemory& memory, bool unmap) {
     return kResultInvalidCurrentMemory;
 }
 
+std::uint32_t MapPhysical(const BiwaCpu& cpu, Execution& execution, bool unmap) {
+    const auto address = cpu.x[0];
+    const auto size = cpu.x[1];
+    if (address % kPageSize != 0) {
+        return kResultInvalidAddress;
+    }
+    if (size == 0 || size % kPageSize != 0) {
+        return kResultInvalidSize;
+    }
+    if (execution.options.system_resource_size == 0) {
+        return kResultInvalidState;
+    }
+    if (address < kAliasRegionBase || !nx::RangeFits(address - kAliasRegionBase, size, kAliasRegionSize)) {
+        return kResultInvalidMemoryRegion;
+    }
+    const auto result = unmap ? execution.memory.UnmapPhysical(address, size)
+                              : execution.memory.MapPhysical(address, size);
+    switch (result) {
+        case GuestPhysicalResult::kOk: return 0;
+        case GuestPhysicalResult::kInvalidRange: return kResultInvalidCurrentMemory;
+        case GuestPhysicalResult::kLimitReached: return kResultLimitReached;
+        case GuestPhysicalResult::kOutOfMemory: return kResultOutOfMemory;
+    }
+    return kResultInvalidCurrentMemory;
+}
+
 BiwaNsoResult QueryMemory(BiwaCpu& cpu, GuestMemory& memory) {
     const auto mapping = memory.Query(cpu.x[2]);
     const SvcMemoryInfo output{
@@ -303,6 +333,7 @@ enum class InfoType : std::uint32_t {
     kStackRegionAddress = 14,
     kStackRegionSize = 15,
     kSystemResourceSizeTotal = 16,
+    kSystemResourceSizeUsed = 17,
     kProgramId = 18,
     kTotalNonSystemMemorySize = 21,
     kUsedNonSystemMemorySize = 22,
@@ -314,19 +345,25 @@ std::optional<std::uint64_t> ProcessInfoValue(InfoType type, const Execution& ex
         case InfoType::kCoreMask:
             return kGuestApplicationCoreMask;
         case InfoType::kAliasRegionAddress:
+            return execution.options.system_resource_size ? kAliasRegionBase : 0;
         case InfoType::kAliasRegionSize:
+            return execution.options.system_resource_size ? kAliasRegionSize : 0;
         case InfoType::kAliasRegionExtraSize:
         case InfoType::kAslrRegionAddress:
-        case InfoType::kSystemResourceSizeTotal:  // There is no separate guest system resource pool.
+        case InfoType::kSystemResourceSizeUsed:  // Host mapping metadata has no guest physical backing.
             return 0;
+        case InfoType::kSystemResourceSizeTotal:
+            return execution.options.system_resource_size;
         case InfoType::kHeapRegionAddress:
             return execution.options.heap_base;
         case InfoType::kHeapRegionSize:
             return execution.options.heap_capacity;
         case InfoType::kTotalMemorySize:
+            return execution.total_memory + execution.options.system_resource_size;
         case InfoType::kTotalNonSystemMemorySize:
             return execution.total_memory;
         case InfoType::kUsedMemorySize:
+            return execution.memory.AccessibleBytes() + execution.options.system_resource_size;
         case InfoType::kUsedNonSystemMemorySize:
             return execution.memory.AccessibleBytes();
         case InfoType::kAslrRegionSize:
@@ -512,6 +549,10 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
         }
         case kSvcGetInfo:
             return GetInfo(*cpu, execution);
+        case kSvcMapPhysicalMemory:
+        case kSvcUnmapPhysicalMemory:
+            cpu->x[0] = MapPhysical(*cpu, execution, number == kSvcUnmapPhysicalMemory);
+            return BIWA_NSO_OK;
         default:
             return execution.threads.Call(*cpu, number, execution.ipc);
     }
@@ -1027,6 +1068,9 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         options.heap_capacity > kMaxHeapSize) {
         return Fail(Errc::kInvalidArgument, "guest heap configuration uses an invalid size or alignment");
     }
+    if (options.system_resource_size % kPageSize != 0 || options.system_resource_size > kMaxSystemResourceSize) {
+        return Fail(Errc::kInvalidArgument, "guest system resource size must be page aligned and at most 510 MiB");
+    }
     std::array<char, 8> language_code{};
     if (options.settings_language_code.empty() || options.settings_language_code.size() >= language_code.size() ||
         options.settings_language_code.contains('\0')) {
@@ -1046,6 +1090,9 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     BIWA_RETURN_IF_ERROR(process->memory.Map(kThreadLocalPage, tlr.size(), kReadWrite, tlr,
                                              GuestMemoryType::kThreadLocal));
     BIWA_RETURN_IF_ERROR(process->memory.ReserveHeap(options.heap_base, options.heap_capacity));
+    if (options.system_resource_size != 0) {
+        BIWA_RETURN_IF_ERROR(process->memory.ReserveAlias(kAliasRegionBase, kAliasRegionSize));
+    }
     auto romfs = std::move(options.romfs_storage);
     if (!options.romfs_image.empty()) {
         auto input = nx::OpenFileStorage(options.romfs_image);

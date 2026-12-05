@@ -271,6 +271,33 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("The shared time page must expose consistent source IDs and a read-only wall clock");
     }
 
+    auto get_account = kGetSet;
+    get_account[8] = 0x3a636361;
+    get_account[9] = 0x3075;  // "acc:u0"
+    if (!send(manager, get_account) || !moved()) {
+        return Failure("SM must open the application account service");
+    }
+    const auto account = reply[3];
+    if (!send(account, kConvertToDomain) || !response(0, 7) || reply[8] == 0) {
+        return Failure("The account service must return a root domain object");
+    }
+    const auto account_root = reply[8];
+    const std::array<std::uint32_t, 20> initialize_account{
+        6, 0x8000000e, 1, 0, 0, 0, 0, 0, 0x00180001, account_root, 0, 0, kSfci, 1, 160, 0, 0, 0, 0, 0,
+    };
+    auto switch_locked = kDomainGetLanguage;
+    switch_locked[5] = account_root;
+    switch_locked[10] = 150;
+    const std::array<std::uint32_t, 18> open_account_manager{
+        6, 16, 0, 0, 0x00200001, account_root, 0, 0, kSfci, 1, 101, 0, 1, 0, 0, 0, 0, 0,
+    };
+    if (!send(account, initialize_account) || !domain_response(0) ||
+        !send(account, switch_locked) || !domain_response(0, 11) || reply[12] != 0 ||
+        !send(account, open_account_manager) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0 ||
+        !with_handle(kCloseHandle, account, 0)) {
+        return Failure("The account service must initialize, report unlocked user switching, and open the local user");
+    }
+
     auto get_applet = kGetSet;
     get_applet[8] = 0x6c707061;
     get_applet[9] = 0x454f7465;  // "appletOE"
@@ -319,6 +346,39 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0 ||
         !read_event(reply[12], 130) || !with_handle(kCloseHandle, reply[3], 0)) {
         return Failure("GetGpuErrorDetectedSystemEvent must return a copied handle");
+    }
+    const std::array<std::uint32_t, 15> pop_launch_parameter{
+        6, 13, 0, 0, 0x00140001, applet_event[5], 0, 0, kSfci, 1, 1, 0, 2, 0, 0,
+    };
+    if (!send(applet, pop_launch_parameter) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("The launch parameter channel must supply the local user storage once");
+    }
+    auto open_user_storage = kDomainGetLanguage;
+    open_user_storage[5] = reply[12];
+    if (!send(applet, open_user_storage) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("The launch parameter storage must open an accessor");
+    }
+    auto user_size = kDomainGetLanguage;
+    user_size[5] = reply[12];
+    const std::array<std::uint32_t, 22> read_user{
+        0x01000006, 0xc0f, 0, 0, 0, 0, 0, 0, 0x00180001, user_size[5], 0, 0, kSfci, 1, 11, 0, 0, 0, 0, 0, 0, 0,
+    };
+    std::array<std::uint32_t, 0x88 / sizeof(std::uint32_t)> user{};
+    const auto user_output = cpu->sp - 0x200;
+    auto unsupported_pointer = BindReceive(read_user, user_output, sizeof(user));
+    unsupported_pointer[21] = 1 << 16;
+    if (!send(applet, user_size) || !domain_response(0, 12) || reply[12] != sizeof(user) ||
+        !rejected(applet, unsupported_pointer, 0xfe01) ||
+        !send(applet, BindReceive(read_user, user_output, sizeof(user))) || !domain_response(0) ||
+        !context->read(context->state, user_output, user.data(), sizeof(user)) ||
+        user != decltype(user){0xc79497ca, 1, 1} || !send(applet, pop_launch_parameter) || !domain_response(0x480)) {
+        return Failure("The applet storage must expose the stable local user record and consume its launch parameter");
+    }
+    auto get_desired_language = kDomainGetLanguage;
+    get_desired_language[5] = applet_event[5];
+    get_desired_language[10] = 21;
+    if (!send(applet, get_desired_language) || !domain_response(0, 12) || reply[12] != 0x442d6564 || reply[13] != 0x45) {
+        return Failure("The applet must return the configured language");
     }
     open_controller[10] = 0;  // GetCommonStateGetter.
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
