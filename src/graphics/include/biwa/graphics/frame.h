@@ -41,6 +41,35 @@ struct VertexLayout {
     bool operator==(const VertexLayout&) const = default;
 };
 
+struct FrameRect {
+    std::int32_t x;
+    std::int32_t y;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
+struct FrameRasterState {
+    std::optional<FrameRect> viewport;
+    std::optional<FrameRect> scissor;
+    std::uint8_t cull_face = 0;
+    bool counter_clockwise = true;
+    std::uint8_t primitive = 4;
+    bool depth_test = false;
+    bool depth_write = true;
+    std::uint8_t depth_compare = 2;
+    bool stencil_test = false;
+    std::array<std::uint16_t, 2> stencil{0x1118, 0x1118};
+};
+
+struct FrameColorState {
+    // Factors and equations retain their NVN enum values.
+    std::uint8_t write_mask = 15;
+    bool blend_enable = false;
+    std::array<std::uint8_t, 4> factors{2, 1, 2, 1};
+    std::array<std::uint8_t, 2> equations{1, 1};
+    bool operator==(const FrameColorState&) const = default;
+};
+
 struct FrameDraw {
     GraphicsShaders shaders;
     VertexLayout layout;
@@ -48,6 +77,8 @@ struct FrameDraw {
     std::uint32_t vertex_count = 0;
     std::uint32_t base_instance = 0;
     std::uint32_t instance_count = 1;
+    FrameRasterState raster{};
+    FrameColorState color{};
 };
 
 struct FramePixels {

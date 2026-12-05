@@ -23,6 +23,34 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
     return format == FrameColorFormat::kRgba8Srgb ? kColorFormats[1] : kColorFormats[0];
 }
 constexpr std::array kShaderStages{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+constexpr std::array kTriangleTopologies{VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
+constexpr std::array kBlendFactors{
+    VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+    VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA,
+    VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+    VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+};
+
+VkViewport DrawViewport(const FrameRasterState& state, VkExtent2D extent) {
+    const auto rect = state.viewport.value_or(FrameRect{0, 0, extent.width, extent.height});
+    return {static_cast<float>(rect.x), static_cast<float>(std::int64_t{extent.height} - rect.y),
+            static_cast<float>(rect.width), -static_cast<float>(rect.height), 0, 1};
+}
+
+VkRect2D DrawScissor(const FrameRasterState& state, VkExtent2D extent) {
+    if (!state.scissor) {
+        return {{0, 0}, extent};
+    }
+    const auto& rect = *state.scissor;
+    const auto top = std::int64_t{extent.height} - rect.y - rect.height;
+    const auto x = std::clamp<std::int64_t>(rect.x, 0, extent.width);
+    const auto y = std::clamp<std::int64_t>(top, 0, extent.height);
+    const auto right = std::clamp<std::int64_t>(std::int64_t{rect.x} + rect.width, x, extent.width);
+    const auto bottom = std::clamp<std::int64_t>(top + rect.height, y, extent.height);
+    return {{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)},
+            {static_cast<std::uint32_t>(right - x), static_cast<std::uint32_t>(bottom - y)}};
+}
 
 Status VkCheck(VkResult result, std::string_view operation) {
     if (result != VK_SUCCESS) {
@@ -77,6 +105,7 @@ struct DeviceChoice {
 struct DrawPipeline {
     VkPipeline handle;
     VertexLayout layout;
+    FrameColorState color;
     VkFormat format;
     bool programmable;
     std::array<std::weak_ptr<const MaxwellShader>, 2> shaders;
@@ -732,7 +761,8 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
     for (const auto& draw : draws) {
         const bool programmable = draw.shaders[0] != nullptr;
         const auto it = std::ranges::find_if(pipelines, [&](const DrawPipeline& pipeline) {
-            return pipeline.layout == draw.layout && pipeline.format == format && pipeline.programmable == programmable &&
+            return pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.format == format &&
+                   pipeline.programmable == programmable &&
                    (!programmable ||
                     (pipeline.shaders[0].lock() == draw.shaders[0] && pipeline.shaders[1].lock() == draw.shaders[1]));
         });
@@ -747,7 +777,7 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
             pipelines.pop_back();
             return std::unexpected(pipeline.error());
         }
-        pipelines.back() = {*pipeline, draw.layout, format, programmable, {draw.shaders[0], draw.shaders[1]}};
+        pipelines.back() = {*pipeline, draw.layout, draw.color, format, programmable, {draw.shaders[0], draw.shaders[1]}};
         prepared.push_back(*pipeline);
     }
     return prepared;
@@ -800,16 +830,32 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
     VkPipelineColorBlendAttachmentState attachment{};
-    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    attachment.colorWriteMask = draw.color.write_mask;
+    attachment.blendEnable = draw.color.blend_enable;
+    if (draw.color.blend_enable) {
+        attachment.srcColorBlendFactor = kBlendFactors[draw.color.factors[0] - 1];
+        attachment.dstColorBlendFactor = kBlendFactors[draw.color.factors[1] - 1];
+        attachment.srcAlphaBlendFactor = kBlendFactors[draw.color.factors[2] - 1];
+        attachment.dstAlphaBlendFactor = kBlendFactors[draw.color.factors[3] - 1];
+        attachment.colorBlendOp = static_cast<VkBlendOp>(draw.color.equations[0] - 1);
+        attachment.alphaBlendOp = static_cast<VkBlendOp>(draw.color.equations[1] - 1);
+    }
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = 1;
     blend.pAttachments = &attachment;
-    constexpr VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.front.compareMask = depth_stencil.back.compareMask = UINT32_MAX;
+    depth_stencil.front.writeMask = depth_stencil.back.writeMask = UINT32_MAX;
+    constexpr VkDynamicState states[]{
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+        VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+    };
     VkPipelineDynamicStateCreateInfo dynamic{};
     dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = 2;
+    dynamic.dynamicStateCount = std::size(states);
     dynamic.pDynamicStates = states;
     VkPipelineRenderingCreateInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
@@ -826,6 +872,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     info.pViewportState = &viewport;
     info.pRasterizationState = &raster;
     info.pMultisampleState = &samples;
+    info.pDepthStencilState = &depth_stencil;
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic;
     info.layout = pipeline_layout;
@@ -854,15 +901,28 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, VkClearColorV
     render.pColorAttachments = &attachment;
     vk.CmdBeginRendering(commands, &render);
 
-    const auto width = static_cast<float>(target.extent.width);
-    const auto height = static_cast<float>(target.extent.height);
-    const VkViewport viewport{0, height, width, -height, 0, 1};
-    const VkRect2D scissor{{0, 0}, target.extent};
-    vk.CmdSetViewport(commands, 0, 1, &viewport);
-    vk.CmdSetScissor(commands, 0, 1, &scissor);
     for (std::size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
+        const auto& raster = draw.raster;
         vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i]);
+        const auto viewport = DrawViewport(raster, target.extent);
+        const auto scissor = DrawScissor(raster, target.extent);
+        vk.CmdSetViewport(commands, 0, 1, &viewport);
+        vk.CmdSetScissor(commands, 0, 1, &scissor);
+        vk.CmdSetCullMode(commands, raster.cull_face);
+        vk.CmdSetFrontFace(commands, raster.counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+        vk.CmdSetPrimitiveTopology(commands, kTriangleTopologies[raster.primitive - 4]);
+        vk.CmdSetDepthTestEnable(commands, raster.depth_test);
+        vk.CmdSetDepthWriteEnable(commands, raster.depth_write);
+        vk.CmdSetDepthCompareOp(commands, static_cast<VkCompareOp>(raster.depth_compare - 1));
+        vk.CmdSetStencilTestEnable(commands, raster.stencil_test);
+        for (std::uint32_t face = 0; face < raster.stencil.size(); ++face) {
+            const auto stencil = raster.stencil[face];
+            vk.CmdSetStencilOp(commands, 1u << face, static_cast<VkStencilOp>(((stencil >> 4) & 15) - 1),
+                               static_cast<VkStencilOp>(((stencil >> 12) & 15) - 1),
+                               static_cast<VkStencilOp>(((stencil >> 8) & 15) - 1),
+                               static_cast<VkCompareOp>((stencil & 15) - 1));
+        }
         if (ReadsDriverConstants(draw)) {
             const auto offset = (i * kShaderStages.size()) * driver_stride;
             const std::uint32_t offsets[]{static_cast<std::uint32_t>(offset),
@@ -1163,6 +1223,30 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::Render(std::uint64_t key, 
     }
     for (const auto& draw : draws) {
         const bool programmable = draw.shaders[0] != nullptr;
+        const auto& raster = draw.raster;
+        const auto viewport = DrawViewport(raster, {extent.width, extent.height});
+        if (raster.cull_face > 3 || raster.primitive < 4 || raster.primitive > 6 ||
+            raster.depth_compare < 1 || raster.depth_compare > 8 || raster.depth_test || raster.stencil_test ||
+            viewport.width <= 0 || viewport.height >= 0 || viewport.width > limits.maxViewportDimensions[0] ||
+            -viewport.height > limits.maxViewportDimensions[1] ||
+            viewport.x < limits.viewportBoundsRange[0] || viewport.x + viewport.width > limits.viewportBoundsRange[1] ||
+            viewport.y + viewport.height < limits.viewportBoundsRange[0] || viewport.y > limits.viewportBoundsRange[1]) {
+            return Fail(Errc::kInvalidArgument, "invalid raster state for the Vulkan color target");
+        }
+        for (auto stencil : raster.stencil) {
+            for (unsigned shift = 0; shift < 16; shift += 4) {
+                const auto operation = (stencil >> shift) & 15;
+                if (operation < 1 || operation > 8) {
+                    return Fail(Errc::kInvalidArgument, "invalid Vulkan stencil state");
+                }
+            }
+        }
+        if (draw.color.write_mask > 15 ||
+            (draw.color.blend_enable &&
+             (!std::ranges::all_of(draw.color.factors, [](auto f) { return f >= 1 && f <= kBlendFactors.size(); }) ||
+              !std::ranges::all_of(draw.color.equations, [](auto op) { return op >= 1 && op <= 5; })))) {
+            return Fail(Errc::kInvalidArgument, "invalid Vulkan blend state");
+        }
         const auto position_end = std::uint64_t{draw.layout.position_offset} + 2 * sizeof(float);
         const auto last_bytes = programmable ? position_end : sizeof(DrawVertex);
         if (programmable != (draw.shaders[1] != nullptr) ||

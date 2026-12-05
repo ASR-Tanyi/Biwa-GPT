@@ -22,7 +22,9 @@ namespace {
 constexpr std::uint32_t kRgbaMask = 0xf;
 constexpr std::uint32_t kTexture2D = 1;
 constexpr std::uint32_t kRgba8Format = 0x25;
+constexpr std::uint32_t kDepth24Stencil8Format = 0x35;
 constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
+constexpr std::uint32_t kR11G11B10FloatFormat = 0x3f;
 constexpr std::uint32_t kTextureDisplay = 0x01;
 constexpr std::uint32_t kTextureImage = 0x04;
 constexpr std::uint32_t kTextureCompressible = 0x08;
@@ -32,6 +34,7 @@ constexpr std::uint32_t kTextureMinimalLayout = 0x200;
 constexpr std::uint32_t kMaxTextureExtent = 16384;
 constexpr std::uint32_t kRg32fFormat = 0x16;
 constexpr std::uint32_t kTriangles = 4;
+constexpr std::uint32_t kTriangleFan = 6;
 constexpr std::uint32_t kCpuNoAccess = 0x01;
 constexpr std::uint32_t kGpuNoAccess = 0x08;
 constexpr std::uint32_t kCpuAccessMask = 0x07;
@@ -47,6 +50,10 @@ constexpr std::uint32_t kReservedDescriptors = 256;
 constexpr std::uint64_t kPoolPage = 4096;
 constexpr std::uint32_t kCommandMemoryAlignment = 4;
 constexpr std::uint32_t kControlMemoryAlignment = 8;
+
+constexpr bool IsRgba8(std::uint32_t format) {
+    return format == kRgba8Format || format == kRgba8SrgbFormat;
+}
 
 constexpr std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -149,27 +156,49 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
          Invoke<&NvnFrame::SetBuilderFields<Object::kPool, &Builder::storage, &Builder::byte_count_or_offset>>},
         {"nvnMemoryPoolBuilderSetFlags", Invoke<&NvnFrame::SetBuilderFields<Object::kPool, &Builder::flags>>},
         {"nvnMemoryPoolInitialize", Invoke<&NvnFrame::Initialize<Object::kPool>>},
-        {"nvnMemoryPoolSetDebugLabel", Invoke<&NvnFrame::LabelPool>},
+        {"nvnMemoryPoolSetDebugLabel", Invoke<&NvnFrame::LabelObject<Object::kPool>>},
         {"nvnMemoryPoolMap", Invoke<&NvnFrame::MapPool>},
         {"nvnMemoryPoolGetBufferAddress", Invoke<&NvnFrame::PoolAddress>},
         {"nvnMemoryPoolGetSize", Invoke<&NvnFrame::PoolSize>},
+        {"nvnMemoryPoolGetFlags", Invoke<&NvnFrame::PoolFlags>},
         {"nvnMemoryPoolFinalize", Invoke<&NvnFrame::Finalize<Object::kPool>>},
         {"nvnTexturePoolInitialize", Invoke<&NvnFrame::Initialize<Object::kTexturePool>>},
         {"nvnTexturePoolFinalize", Invoke<&NvnFrame::Finalize<Object::kTexturePool>>},
+        {"nvnTexturePoolRegisterTexture", Invoke<&NvnFrame::RegisterTexture>},
         {"nvnSamplerPoolInitialize", Invoke<&NvnFrame::Initialize<Object::kSamplerPool>>},
         {"nvnSamplerPoolFinalize", Invoke<&NvnFrame::Finalize<Object::kSamplerPool>>},
+        {"nvnSamplerPoolRegisterSampler", Invoke<&NvnFrame::RegisterSampler>},
+        {"nvnSamplerBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kSampler>>},
+        {"nvnSamplerBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kSampler>>},
+        {"nvnSamplerBuilderSetMinMagFilter",
+         Invoke<&NvnFrame::SetSamplerFields<&SamplerState::min_filter, &SamplerState::mag_filter>>},
+        {"nvnSamplerBuilderSetWrapMode",
+         Invoke<&NvnFrame::SetSamplerFields<&SamplerState::wrap_s, &SamplerState::wrap_t, &SamplerState::wrap_r>>},
+        {"nvnSamplerBuilderSetLodClamp",
+         Invoke<&NvnFrame::SetSamplerFields<&SamplerState::lod_min, &SamplerState::lod_max>>},
+        {"nvnSamplerBuilderSetLodBias", Invoke<&NvnFrame::SetSamplerFields<&SamplerState::lod_bias>>},
+        {"nvnSamplerBuilderSetCompare",
+         Invoke<&NvnFrame::SetSamplerFields<&SamplerState::compare_mode, &SamplerState::compare_func>>},
+        {"nvnSamplerBuilderSetBorderColor", Invoke<&NvnFrame::SetSamplerBorder>},
+        {"nvnSamplerBuilderSetMaxAnisotropy", Invoke<&NvnFrame::SetSamplerFields<&SamplerState::max_anisotropy>>},
+        {"nvnSamplerBuilderSetReductionFilter", Invoke<&NvnFrame::SetSamplerFields<&SamplerState::reduction>>},
+        {"nvnSamplerInitialize", Invoke<&NvnFrame::Initialize<Object::kSampler>>},
+        {"nvnSamplerFinalize", Invoke<&NvnFrame::Finalize<Object::kSampler>>},
+        {"nvnSamplerSetDebugLabel", Invoke<&NvnFrame::LabelObject<Object::kSampler>>},
         {"nvnBufferBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kBuffer>>},
         {"nvnBufferBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kBuffer>>},
         {"nvnBufferBuilderSetStorage",
          Invoke<&NvnFrame::SetBuilderFields<Object::kBuffer, &Builder::storage, &Builder::byte_count_or_offset,
                                              &Builder::byte_count>>},
         {"nvnBufferInitialize", Invoke<&NvnFrame::Initialize<Object::kBuffer>>},
+        {"nvnBufferSetDebugLabel", Invoke<&NvnFrame::LabelObject<Object::kBuffer>>},
         {"nvnBufferFinalize", Invoke<&NvnFrame::Finalize<Object::kBuffer>>},
         {"nvnBufferGetAddress", Invoke<&NvnFrame::BufferAddress>},
         {"nvnTextureBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kTexture>>},
         {"nvnTextureBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kTexture>>},
         {"nvnTextureBuilderSetTarget", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::target>>},
         {"nvnTextureBuilderSetFlags", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::flags>>},
+        {"nvnTextureBuilderGetFlags", Invoke<&NvnFrame::TextureBuilderFlags>},
         {"nvnTextureBuilderSetFormat", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::format>>},
         {"nvnTextureBuilderSetWidth", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::width>>},
         {"nvnTextureBuilderSetHeight", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::height>>},
@@ -189,6 +218,9 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnTextureViewSetLayers", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::first_layer,
                                                                     &TextureView::layers>>},
         {"nvnTextureViewSetFormat", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::format>>},
+        {"nvnTextureViewSetSwizzle", Invoke<&NvnFrame::SetTextureViewSwizzle>},
+        {"nvnTextureViewSetDepthStencilMode",
+         Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::depth_stencil_mode>>},
         {"nvnTextureViewSetTarget", Invoke<&NvnFrame::SetStateFields<TextureView, 0, &TextureView::target>>},
         {"nvnTextureInitialize", Invoke<&NvnFrame::Initialize<Object::kTexture>>},
         {"nvnTextureFinalize", Invoke<&NvnFrame::Finalize<Object::kTexture>>},
@@ -215,6 +247,8 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferBeginRecording", Invoke<&NvnFrame::BeginRecording>},
         {"nvnCommandBufferSetRenderTargets", Invoke<&NvnFrame::SetRenderTargets>},
         {"nvnCommandBufferClearColor", Invoke<&NvnFrame::ClearColor>},
+        {"nvnCommandBufferSetViewport", Invoke<&NvnFrame::SetRasterRect<&CommandBuffer::viewport>>},
+        {"nvnCommandBufferSetScissor", Invoke<&NvnFrame::SetRasterRect<&CommandBuffer::scissor>>},
         {"nvnCommandBufferBindVertexBuffer", Invoke<&NvnFrame::BindVertexBuffer>},
         {"nvnCommandBufferBindProgram", Invoke<&NvnFrame::BindProgram>},
         {"nvnCommandBufferBindVertexAttribState",
@@ -228,6 +262,50 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferEndRecording", Invoke<&NvnFrame::EndRecording>},
         {"nvnQueueSubmitCommands", Invoke<&NvnFrame::SubmitCommands>},
         {"nvnQueuePresentTexture", Invoke<&NvnFrame::PresentTexture>},
+        {"nvnChannelMaskStateSetDefaults", Invoke<&NvnFrame::StateDefaults<ChannelMaskState>>},
+        {"nvnChannelMaskStateSetChannelMask", Invoke<&NvnFrame::SetChannelMask>},
+        {"nvnCommandBufferBindChannelMaskState", Invoke<&NvnFrame::BindState<ChannelMaskState, &CommandBuffer::channels>>},
+        {"nvnPolygonStateSetDefaults", Invoke<&NvnFrame::StateDefaults<PolygonState>>},
+        {"nvnPolygonStateSetCullFace", Invoke<&NvnFrame::SetStateFields<PolygonState, 0, &PolygonState::cull_face>>},
+        {"nvnPolygonStateSetFrontFace", Invoke<&NvnFrame::SetStateFields<PolygonState, 0, &PolygonState::front_face>>},
+        {"nvnPolygonStateSetPolygonMode", Invoke<&NvnFrame::SetStateFields<PolygonState, 0, &PolygonState::mode>>},
+        {"nvnPolygonStateSetPolygonOffsetEnables",
+         Invoke<&NvnFrame::SetStateFields<PolygonState, 0, &PolygonState::offset_enables>>},
+        {"nvnCommandBufferBindPolygonState", Invoke<&NvnFrame::BindState<PolygonState, &CommandBuffer::polygon>>},
+        {"nvnBlendStateSetDefaults", Invoke<&NvnFrame::StateDefaults<BlendState>>},
+        {"nvnBlendStateSetBlendTarget", Invoke<&NvnFrame::SetStateFields<BlendState, 0, &BlendState::target>>},
+        {"nvnBlendStateSetBlendFunc",
+         Invoke<&NvnFrame::SetStateFields<BlendState, 0, &BlendState::src_color, &BlendState::dst_color,
+                                          &BlendState::src_alpha, &BlendState::dst_alpha>>},
+        {"nvnBlendStateSetBlendEquation",
+         Invoke<&NvnFrame::SetStateFields<BlendState, 0, &BlendState::color_op, &BlendState::alpha_op>>},
+        {"nvnDepthStencilStateSetDefaults", Invoke<&NvnFrame::StateDefaults<DepthStencilState>>},
+        {"nvnDepthStencilStateSetDepthTestEnable",
+         Invoke<&NvnFrame::SetStateFields<DepthStencilState, 0, &DepthStencilState::depth_test>>},
+        {"nvnDepthStencilStateSetDepthWriteEnable",
+         Invoke<&NvnFrame::SetStateFields<DepthStencilState, 0, &DepthStencilState::depth_write>>},
+        {"nvnDepthStencilStateSetDepthFunc",
+         Invoke<&NvnFrame::SetStateFields<DepthStencilState, 0, &DepthStencilState::depth_func>>},
+        {"nvnDepthStencilStateSetStencilTestEnable",
+         Invoke<&NvnFrame::SetStateFields<DepthStencilState, 0, &DepthStencilState::stencil_test>>},
+        {"nvnDepthStencilStateSetStencilFunc", Invoke<&NvnFrame::SetStencil<false>>},
+        {"nvnDepthStencilStateSetStencilOp", Invoke<&NvnFrame::SetStencil<true>>},
+        {"nvnCommandBufferBindDepthStencilState",
+         Invoke<&NvnFrame::BindState<DepthStencilState, &CommandBuffer::depth_stencil>>},
+        {"nvnMultisampleStateSetDefaults", Invoke<&NvnFrame::StateDefaults<MultisampleState>>},
+        {"nvnMultisampleStateSetMultisampleEnable", Invoke<&NvnFrame::SetMultisampleEnable<1>>},
+        {"nvnMultisampleStateSetAlphaToCoverageEnable", Invoke<&NvnFrame::SetMultisampleEnable<2>>},
+        {"nvnMultisampleStateSetAlphaToCoverageDither", Invoke<&NvnFrame::SetMultisampleEnable<4>>},
+        {"nvnMultisampleStateSetSamples",
+         Invoke<&NvnFrame::SetStateFields<MultisampleState, 0, &MultisampleState::samples>>},
+        {"nvnMultisampleStateSetRasterSamples",
+         Invoke<&NvnFrame::SetStateFields<MultisampleState, 0, &MultisampleState::raster_samples>>},
+        {"nvnCommandBufferBindMultisampleState",
+         Invoke<&NvnFrame::BindState<MultisampleState, &CommandBuffer::multisample>>},
+        {"nvnColorStateSetLogicOp", Invoke<&NvnFrame::SetStateFields<ColorState, 0, &ColorState::logic_op>>},
+        {"nvnColorStateSetAlphaTest", Invoke<&NvnFrame::SetStateFields<ColorState, 0, &ColorState::alpha_test>>},
+        {"nvnCommandBufferBindColorState", Invoke<&NvnFrame::BindState<ColorState, &CommandBuffer::color>>},
+        {"nvnCommandBufferBindBlendState", Invoke<&NvnFrame::BindBlendState>},
         {"nvnColorStateSetDefaults", Invoke<&NvnFrame::StateDefaults<ColorState>>},
         {"nvnColorStateSetBlendEnable", Invoke<&NvnFrame::SetBlendEnable>},
         {"nvnColorStateGetBlendEnable", Invoke<&NvnFrame::GetBlendEnable>},
@@ -310,6 +388,9 @@ BiwaNsoResult NvnFrame::GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context) 
     const auto property = W(cpu, 1);
     std::uint32_t value = 0;
     switch (property) {
+        case 0xa:   // Counter buffer alignment
+            value = 16;
+            break;
         case 0xf:   // Texture descriptor size
         case 0x10:  // Sampler descriptor size
             value = kDescriptorSize;
@@ -372,6 +453,7 @@ const NvnFrame::ObjectLayout& NvnFrame::Layout(Object kind) {
         {0x40, 0, "sync"},
         {0x20, 0, "texture pool"},
         {0x20, 0, "sampler pool"},
+        {0x30, 0x40, "sampler"},
     };
     static_assert(std::size(layouts) == static_cast<std::size_t>(Object::kCount));
     return layouts[static_cast<std::size_t>(kind)];
@@ -389,6 +471,12 @@ NvnFrame::Builder NvnFrame::DefaultBuilder(Object kind) {
     if (kind == Object::kWindow) {
         const WindowBuilder window{.tag = BuilderTag(kind), .present_interval = 1};
         return std::bit_cast<Builder>(window);
+    }
+    if (kind == Object::kSampler) {
+        const SamplerBuilder sampler{.tag = BuilderTag(kind),
+                                     .state = {.lod_min = -1000, .lod_max = 1000, .max_anisotropy = 1,
+                                               .min_filter = 4, .mag_filter = 1, .compare_func = 2}};
+        return std::bit_cast<Builder>(sampler);
     }
     return {.tag = BuilderTag(kind)};
 }
@@ -522,6 +610,46 @@ BiwaNsoResult NvnFrame::SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context) {
     return WriteBuilder(context, Object::kTexture, cpu.x[0], std::bit_cast<Builder>(texture));
 }
 
+template <auto... fields>
+BiwaNsoResult NvnFrame::SetSamplerFields(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto result = ReadBuilder(context, Object::kSampler, cpu.x[0], builder);
+    if (result != BIWA_NSO_OK) {
+        return result;
+    }
+    auto sampler = std::bit_cast<SamplerBuilder>(builder);
+    unsigned scalar_reg = 1;
+    unsigned vector_reg = 0;
+    const auto set = [&](auto& field) {
+        using Field = std::remove_reference_t<decltype(field)>;
+        if constexpr (std::is_same_v<Field, float>) {
+            std::memcpy(&field, cpu.v[vector_reg++], sizeof(field));
+            return std::isfinite(field);
+        } else {
+            const auto value = W(cpu, scalar_reg++);
+            field = static_cast<Field>(value);
+            return value <= std::numeric_limits<Field>::max();
+        }
+    };
+    if (!(set(sampler.state.*fields) && ...)) {
+        return Stop("NVN sampler builder", "invalid state value");
+    }
+    return WriteBuilder(context, Object::kSampler, cpu.x[0], std::bit_cast<Builder>(sampler));
+}
+
+BiwaNsoResult NvnFrame::SetSamplerBorder(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto result = ReadBuilder(context, Object::kSampler, cpu.x[0], builder);
+    if (result != BIWA_NSO_OK) {
+        return result;
+    }
+    auto sampler = std::bit_cast<SamplerBuilder>(builder);
+    if (!ReadGuest(context, cpu.x[1], sampler.state.border)) {
+        return MemoryFault(context, cpu.x[1]);
+    }
+    return WriteBuilder(context, Object::kSampler, cpu.x[0], std::bit_cast<Builder>(sampler));
+}
+
 template <NvnFrame::Object kind>
 BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     const auto address = cpu.x[0];
@@ -575,6 +703,15 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
 
     Resource object{kind, builder, {}};
+    if constexpr (kind == Object::kTexturePool) {
+        object.state.emplace<TextureDescriptorPool>();
+    }
+    if constexpr (kind == Object::kSamplerPool) {
+        object.state.emplace<SamplerDescriptorPool>();
+    }
+    if constexpr (kind == Object::kSampler) {
+        object.state = std::bit_cast<SamplerBuilder>(builder).state;
+    }
     if constexpr (kind == Object::kPool) {
         const auto size = builder.byte_count_or_offset;
         if ((builder.flags & ~(kCpuAccessMask | kGpuAccessMask | kShaderCodePool | kCompressiblePool)) != 0 ||
@@ -619,8 +756,8 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
             if (next_texture_id_ == 0) {
                 return Stop("nvnTextureInitialize", "texture IDs exhausted");
             }
-            const auto format = texture.format == kRgba8SrgbFormat ? FrameColorFormat::kRgba8Srgb : FrameColorFormat::kRgba8;
-            object.state = std::make_shared<Texture>(Texture{next_texture_id_++, {texture.width, texture.height}, format});
+            object.state = std::make_shared<Texture>(Texture{next_texture_id_++, {texture.width, texture.height},
+                                                            texture.format});
         }
     }
     if constexpr (kind == Object::kWindow) {
@@ -633,8 +770,8 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
         std::uint32_t format = 0;
         for (const auto texture : std::span(window.textures).first(window.count)) {
             const auto* image = FindObject(Object::kTexture, texture);
-            if (!image || image->builder.device != builder.device || std::ranges::find(state.textures, texture) !=
-                state.textures.end()) {
+            if (!image || image->builder.device != builder.device || !IsRgba8(image->builder.format) ||
+                std::ranges::find(state.textures, texture) != state.textures.end()) {
                 return reject();
             }
             const FrameExtent size{image->builder.width, image->builder.height};
@@ -750,10 +887,11 @@ void NvnFrame::CollectRetiredTextures() {
     });
 }
 
-BiwaNsoResult NvnFrame::LabelPool(BiwaCpu& cpu, BiwaNsoContext& context) {
-    auto* pool = FindObject(Object::kPool, cpu.x[0]);
-    if (!pool) {
-        return Stop("nvnMemoryPoolSetDebugLabel", "unknown memory pool");
+template <NvnFrame::Object kind>
+BiwaNsoResult NvnFrame::LabelObject(BiwaCpu& cpu, BiwaNsoContext& context) {
+    auto* object = FindObject(kind, cpu.x[0]);
+    if (!object) {
+        return Stop(Layout(kind).name, "cannot label an unknown object");
     }
     std::string label;
     const auto address = cpu.x[1];
@@ -769,7 +907,7 @@ BiwaNsoResult NvnFrame::LabelPool(BiwaCpu& cpu, BiwaNsoContext& context) {
             label.push_back(byte);
         }
     }
-    pool->debug_label = std::move(label);
+    object->debug_label = std::move(label);
     return BIWA_NSO_OK;
 }
 
@@ -797,6 +935,15 @@ BiwaNsoResult NvnFrame::PoolSize(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnMemoryPoolGetSize", "unknown pool");
     }
     cpu.x[0] = pool->builder.byte_count_or_offset;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::PoolFlags(BiwaCpu& cpu, BiwaNsoContext&) {
+    const auto* pool = FindObject(Object::kPool, cpu.x[0]);
+    if (!pool) {
+        return Stop("nvnMemoryPoolGetFlags", "unknown pool");
+    }
+    cpu.x[0] = pool->builder.flags;
     return BIWA_NSO_OK;
 }
 
@@ -863,10 +1010,47 @@ BiwaNsoResult NvnFrame::TextureHandle(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
+BiwaNsoResult NvnFrame::RegisterTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
+    auto* pool = FindObject(Object::kTexturePool, cpu.x[0]);
+    const auto index = W(cpu, 1);
+    const auto* image = FindObject(Object::kTexture, cpu.x[2]);
+    if (!pool || !image || pool->builder.device != image->builder.device ||
+        index < kReservedDescriptors || index >= pool->builder.byte_count) {
+        return Stop("nvnTexturePoolRegisterTexture", "invalid descriptor index, pool, or texture");
+    }
+    auto view = TextureView::Defaults();
+    if (cpu.x[3] && !ReadGuest(context, cpu.x[3], view)) {
+        return MemoryFault(context, cpu.x[3]);
+    }
+    const auto texture = std::bit_cast<TextureBuilder>(image->builder);
+    if (view.first_level >= texture.levels || view.levels > texture.levels - view.first_level ||
+        view.first_layer || view.layers > 1) {
+        return Stop("nvnTexturePoolRegisterTexture", "view lies outside the texture");
+    }
+    auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
+    descriptors.insert_or_assign(index, TextureDescriptor{std::get<std::shared_ptr<Texture>>(image->state), view});
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::RegisterSampler(BiwaCpu& cpu, BiwaNsoContext&) {
+    auto* pool = FindObject(Object::kSamplerPool, cpu.x[0]);
+    const auto index = W(cpu, 1);
+    const auto* sampler = FindObject(Object::kSampler, cpu.x[2]);
+    if (!pool || !sampler || pool->builder.device != sampler->builder.device ||
+        index < kReservedDescriptors || index >= pool->builder.byte_count) {
+        return Stop("nvnSamplerPoolRegisterSampler", "invalid descriptor index, pool, or sampler");
+    }
+    auto& descriptors = std::get<SamplerDescriptorPool>(pool->state);
+    descriptors.insert_or_assign(index, std::get<SamplerState>(sampler->state));
+    return BIWA_NSO_OK;
+}
+
 std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const TextureBuilder& texture) {
     constexpr auto flags = kTextureDisplay | kTextureImage | kTextureCompressible | kTextureLinear |
                            kTextureLinearRenderTarget | kTextureMinimalLayout;
-    if (texture.target != kTexture2D || (texture.format != kRgba8Format && texture.format != kRgba8SrgbFormat) ||
+    const bool four_byte_format = IsRgba8(texture.format) || texture.format == kR11G11B10FloatFormat ||
+                                  texture.format == kDepth24Stencil8Format;
+    if (texture.target != kTexture2D || !four_byte_format ||
         (texture.flags & ~flags) || texture.width == 0 || texture.width > kMaxTextureExtent ||
         texture.height == 0 || texture.height > kMaxTextureExtent || texture.depth != 1 || texture.samples > 1 ||
         texture.levels == 0 || texture.levels > std::bit_width(std::max(texture.width, texture.height))) {
@@ -926,9 +1110,39 @@ BiwaNsoResult NvnFrame::TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context) {
     return BIWA_NSO_OK;
 }
 
+BiwaNsoResult NvnFrame::TextureBuilderFlags(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto result = ReadBuilder(context, Object::kTexture, cpu.x[0], builder);
+    if (result == BIWA_NSO_OK) {
+        cpu.x[0] = builder.flags;
+    }
+    return result;
+}
+
+BiwaNsoResult NvnFrame::SetTextureViewSwizzle(BiwaCpu& cpu, BiwaNsoContext& context) {
+    TextureView view;
+    if (!ReadGuest(context, cpu.x[0], view)) {
+        return MemoryFault(context, cpu.x[0]);
+    }
+    std::uint32_t swizzle = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto component = W(cpu, i + 1);
+        if (component > 5) {
+            return Stop("nvnTextureViewSetSwizzle", "invalid swizzle component");
+        }
+        swizzle |= component << (i * 3);
+    }
+    view.swizzle = swizzle;
+    return WriteGuest(context, cpu.x[0], view) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+}
+
 template <typename State>
 BiwaNsoResult NvnFrame::StateDefaults(BiwaCpu& cpu, BiwaNsoContext& context) {
-    return WriteGuest(context, cpu.x[0], State{}) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+    State state{};
+    if constexpr (requires { State::Defaults(); }) {
+        state = State::Defaults();
+    }
+    return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
 }
 
 template <typename State, unsigned wide_arguments, auto... fields>
@@ -941,10 +1155,92 @@ BiwaNsoResult NvnFrame::SetStateFields(BiwaCpu& cpu, BiwaNsoContext& context) {
     const auto argument = [&](unsigned index) { return (wide_arguments & (1u << index)) ? cpu.x[index] : W(cpu, index); };
     unsigned reg = 1;
     if (((argument(reg++) > std::numeric_limits<std::remove_reference_t<decltype(state.*fields)>>::max()) || ...)) {
-        return Stop("NVN vertex state", "value exceeds the supported range");
+        return Stop("NVN state", "value exceeds the supported range");
     }
     reg = 1;
     ((state.*fields = static_cast<std::remove_reference_t<decltype(state.*fields)>>(argument(reg++))), ...);
+    return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+}
+
+template <typename State, State NvnFrame::CommandBuffer::*field>
+BiwaNsoResult NvnFrame::BindState(BiwaCpu& cpu, BiwaNsoContext& context) {
+    auto* commands = ActiveCommands(cpu.x[0]);
+    if (!commands) {
+        return Stop("NVN state binding", "command buffer is not recording");
+    }
+    State state;
+    if (!ReadGuest(context, cpu.x[1], state)) {
+        return MemoryFault(context, cpu.x[1]);
+    }
+    commands->*field = state;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::BindBlendState(BiwaCpu& cpu, BiwaNsoContext& context) {
+    auto* commands = ActiveCommands(cpu.x[0]);
+    if (!commands) {
+        return Stop("nvnCommandBufferBindBlendState", "command buffer is not recording");
+    }
+    BlendState state;
+    if (!ReadGuest(context, cpu.x[1], state)) {
+        return MemoryFault(context, cpu.x[1]);
+    }
+    if (state.target >= commands->blends.size()) {
+        return Stop("nvnCommandBufferBindBlendState", "invalid color target index");
+    }
+    commands->blends[state.target] = state;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::SetChannelMask(BiwaCpu& cpu, BiwaNsoContext& context) {
+    const auto target = W(cpu, 1);
+    if (target >= 8) {
+        return Stop("nvnChannelMaskStateSetChannelMask", "invalid color target index");
+    }
+    ChannelMaskState state;
+    if (!ReadGuest(context, cpu.x[0], state)) {
+        return MemoryFault(context, cpu.x[0]);
+    }
+    std::uint32_t channels = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        channels |= static_cast<std::uint32_t>(W(cpu, i + 2) != 0) << i;
+    }
+    const auto shift = target * 4;
+    state.rgba = (state.rgba & ~(0xfu << shift)) | (channels << shift);
+    return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+}
+
+template <bool ops>
+BiwaNsoResult NvnFrame::SetStencil(BiwaCpu& cpu, BiwaNsoContext& context) {
+    const auto faces = W(cpu, 1);
+    const auto first = W(cpu, 2);
+    if (faces > 3 || first < 1 || first > 8 ||
+        (ops && (W(cpu, 3) < 1 || W(cpu, 3) > 8 || W(cpu, 4) < 1 || W(cpu, 4) > 8))) {
+        return Stop("NVN stencil state", "invalid face, compare function, or stencil operation");
+    }
+    DepthStencilState state;
+    if (!ReadGuest(context, cpu.x[0], state)) {
+        return MemoryFault(context, cpu.x[0]);
+    }
+    for (std::size_t i = 0; i < state.stencil.size(); ++i) {
+        if (faces & (1u << i)) {
+            if constexpr (ops) {
+                state.stencil[i] = (state.stencil[i] & 0xf) | (first << 4) | (W(cpu, 3) << 8) | (W(cpu, 4) << 12);
+            } else {
+                state.stencil[i] = (state.stencil[i] & 0xfff0) | first;
+            }
+        }
+    }
+    return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
+}
+
+template <std::uint32_t bit>
+BiwaNsoResult NvnFrame::SetMultisampleEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
+    MultisampleState state;
+    if (!ReadGuest(context, cpu.x[0], state)) {
+        return MemoryFault(context, cpu.x[0]);
+    }
+    state.enables = W(cpu, 1) ? state.enables | bit : state.enables & ~bit;
     return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
 }
 
@@ -1190,6 +1486,7 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnCommandBufferBeginRecording", "command buffer unavailable");
     }
     auto& state = std::get<CommandBuffer>(object->state);
+    state.blends.fill(BlendState::Defaults());
     state.recording.emplace(Recording{.device = object->builder.device});
     return BIWA_NSO_OK;
 }
@@ -1243,13 +1540,15 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
     if (cpu.x[3] && !ReadGuest(context, cpu.x[3], view_address)) {
         return MemoryFault(context, cpu.x[3]);
     }
-    TextureView view{};
+    auto view = TextureView::Defaults();
     if (view_address && !ReadGuest(context, view_address, view)) {
         return MemoryFault(context, view_address);
     }
     const auto* image = FindObject(Object::kTexture, texture);
-    if (!image || image->builder.device != state->recording->device || view.first_level || view.levels > 1 ||
+    if (!image || image->builder.device != state->recording->device || !IsRgba8(image->builder.format) ||
+        view.first_level || view.levels > 1 ||
         view.first_layer || view.layers > 1 || (view.format && view.format != image->builder.format) ||
+        view.swizzle != TextureView::kIdentitySwizzle || view.depth_stencil_mode ||
         (view.target != UINT32_MAX && view.target != kTexture2D)) {
         return Stop("nvnCommandBufferSetRenderTargets", "unknown texture or unsupported view");
     }
@@ -1296,23 +1595,62 @@ BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
+template <std::optional<FrameRect> NvnFrame::CommandBuffer::*field>
+BiwaNsoResult NvnFrame::SetRasterRect(BiwaCpu& cpu, BiwaNsoContext&) {
+    auto* state = ActiveCommands(cpu.x[0]);
+    if (!state || W(cpu, 3) > INT32_MAX || W(cpu, 4) > INT32_MAX) {
+        return Stop("NVN raster rectangle", "invalid extent or command buffer is not recording");
+    }
+    state->*field = FrameRect{std::bit_cast<std::int32_t>(W(cpu, 1)), std::bit_cast<std::int32_t>(W(cpu, 2)),
+                              W(cpu, 3), W(cpu, 4)};
+    return BIWA_NSO_OK;
+}
+
 template <bool instanced>
 BiwaNsoResult NvnFrame::DrawArrays(BiwaCpu& cpu, BiwaNsoContext&) {
     auto* state = ActiveCommands(cpu.x[0]);
+    const auto primitive = W(cpu, 1);
     const auto first = W(cpu, 2);
     const auto count = W(cpu, 3);
     const auto base_instance = instanced ? W(cpu, 4) : 0;
     const auto instance_count = instanced ? W(cpu, 5) : 1;
-    if (!state || !state->texture || !state->vertex_buffer || W(cpu, 1) != kTriangles ||
-        first > INT32_MAX || count > INT32_MAX || count % 3 != 0 ||
+    if (!state || !state->texture || !state->vertex_buffer || primitive < kTriangles || primitive > kTriangleFan ||
+        first > INT32_MAX || count > INT32_MAX || (primitive == kTriangles && count % 3 != 0) ||
         base_instance > INT32_MAX || instance_count > INT32_MAX) {
-        return Stop("nvnCommandBufferDrawArrays", "expected valid vertex and instance ranges for a triangle list");
+        return Stop("nvnCommandBufferDrawArrays", "expected valid vertex and instance ranges for triangles");
     }
     if (count == 0 || instance_count == 0) {
         return BIWA_NSO_OK;
     }
     FrameDraw draw{.shaders = state->shaders, .vertex_count = count,
                    .base_instance = base_instance, .instance_count = instance_count};
+    const auto& polygon = state->polygon;
+    const auto& depth_stencil = state->depth_stencil;
+    const auto& multisample = state->multisample;
+    if (polygon.mode != 2 || polygon.cull_face > 3 || polygon.front_face > 1 || polygon.offset_enables ||
+        state->color.logic_op != 3 || state->color.alpha_test != 8 || multisample.samples > 1 ||
+        multisample.raster_samples > 1 || (multisample.enables & ~1u)) {
+        return Stop("nvnCommandBufferDrawArrays", "unsupported polygon, color, or multisample state");
+    }
+    if (depth_stencil.depth_test || depth_stencil.stencil_test) {
+        return Stop("nvnCommandBufferDrawArrays", "depth and stencil tests require a depth-stencil attachment");
+    }
+    draw.raster = {.viewport = state->viewport, .scissor = state->scissor, .cull_face = polygon.cull_face,
+                   .counter_clockwise = polygon.front_face == 1, .primitive = static_cast<std::uint8_t>(primitive),
+                   .depth_test = depth_stencil.depth_test != 0, .depth_write = depth_stencil.depth_write != 0,
+                   .depth_compare = depth_stencil.depth_func, .stencil_test = depth_stencil.stencil_test != 0,
+                   .stencil = depth_stencil.stencil};
+    draw.color.write_mask = state->channels.rgba & kRgbaMask;
+    draw.color.blend_enable = (state->color.blend_enable & 1) != 0;
+    if (draw.color.blend_enable) {
+        const auto& blend = state->blends[0];
+        draw.color.factors = {blend.src_color, blend.dst_color, blend.src_alpha, blend.dst_alpha};
+        draw.color.equations = {blend.color_op, blend.alpha_op};
+        if (!std::ranges::all_of(draw.color.factors, [](auto f) { return f >= 1 && f <= 11; }) ||
+            !std::ranges::all_of(draw.color.equations, [](auto op) { return op >= 1 && op <= 5; })) {
+            return Stop("nvnCommandBufferDrawArrays", "unsupported blend factor or equation");
+        }
+    }
     std::uint32_t last_bytes = sizeof(DrawVertex);
     if (state->shaders[0] || state->shaders[1]) {
         const auto& attrib = state->attrib;
@@ -1525,9 +1863,10 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     auto& target = mode_ == FrameMode::kWindow ? window.swapchain : offscreen_;
     const auto extent = image.extent;
+    const auto format = image.format == kRgba8SrgbFormat ? FrameColorFormat::kRgba8Srgb : FrameColorFormat::kRgba8;
     if (!target) {
         auto opened = VulkanFrame::Create(mode_, extent, FramePipeline::kProgrammable,
-                                          static_cast<std::uint32_t>(window.textures.size()), image.format);
+                                          static_cast<std::uint32_t>(window.textures.size()), format);
         if (!opened) {
             failure_ = std::move(opened).error();
             return BIWA_NSO_HOST_CALLBACK_FAILED;
@@ -1535,7 +1874,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
         target.emplace(std::move(*opened));
     }
     auto result = target->RenderTexture(image.id, extent, image.contents.color,
-                                       image.contents.vertices, image.contents.draws, image.format);
+                                       image.contents.vertices, image.contents.draws, format);
     if (!result) {
         failure_ = std::move(result).error();
         return BIWA_NSO_HOST_CALLBACK_FAILED;

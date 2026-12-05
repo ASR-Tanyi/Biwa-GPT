@@ -1057,6 +1057,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
                 return IpcReply{.payload = {language_code_[0], language_code_[1]}, .payload_words = 2};
             case 40:  // NotifyRunning
                 return IpcReply{.payload = {1}, .payload_words = 1};
+            case 210: {  // Operation mode change event.
+                const auto event = Open(IpcService::kIdleEvent);
+                return IpcReply{.result = event.result, .copy_handle = event.handle};
+            }
         }
     }
     return IpcReply{.result = kUnknownCommand};

@@ -100,6 +100,11 @@ struct RegisterBackend {
         return Call(Semantic<Fn>{exact, {}}, cpu->fpcr, &cpu->fpsr, args...);
     }
 
+    template <class F>
+    Value Select(Value condition, F when_true, Value when_false) {
+        return condition.bits ? when_true() : when_false;
+    }
+
     void WriteX(unsigned d, Value value) const { sem_set_x(cpu, d, value.bits); }
     void WriteXsp(unsigned d, Value value) const { sem_set_xsp(cpu, d, value.bits); }
     void WriteV(unsigned d, Vector value) const { sem_write_v(cpu, d, value); }
@@ -206,6 +211,13 @@ struct CallWriter {
     template <class Fn, class... Args>
     Value FpCall(Semantic<Fn> fast, Fn, const Args&... args) {
         return Call(fast, ReadFpRegister(false), Value{"&c->fpsr", "uint32_t*"}, args...);
+    }
+
+    template <class F>
+    Value Select(Value condition, F when_true, Value when_false) {
+        const auto selected = when_true();
+        return {std::format("({} ? {} : {})", condition.text, selected.text, when_false.text),
+                when_false.type, condition.reads | selected.reads | when_false.reads};
     }
 
     void WriteX(unsigned d, Value value) {
@@ -1065,6 +1077,19 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
         const auto rhs = (word & 8) != 0 ? zero() : b.ReadV(m);
         b.WriteFlags(b.FpCall(BIWA_SEM(biwa_fp_compare_fast), biwa_fp_compare_exact, dbl, op == Op::FCMPE_float,
                               b.ReadV(n), rhs));
+        return Lowered::kDone;
+    }
+    if (op == Op::FCCMP_float || op == Op::FCCMPE_float) {
+        if (type > 1) {
+            return Lowered::kUndefined;
+        }
+        const auto condition = b.Call(BIWA_SEM(sem_condition_holds), b.ReadFlags(), (word >> 12) & 15);
+        const auto compare = [&] {
+            return b.FpCall(BIWA_SEM(biwa_fp_compare_fast), biwa_fp_compare_exact, dbl, op == Op::FCCMPE_float,
+                            b.ReadV(n), b.ReadV(m));
+        };
+        // A failed predicate writes the immediate NZCV without evaluating either FP operand.
+        b.WriteFlags(b.Select(condition, compare, b.Const((word & 15) << 28)));
         return Lowered::kDone;
     }
     const auto kind = FpBinaryKind(op);

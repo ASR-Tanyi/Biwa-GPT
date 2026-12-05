@@ -111,6 +111,14 @@ struct VulkanLibrary {
     F(CmdBindDescriptorSets)     \
     F(CmdSetViewport)            \
     F(CmdSetScissor)             \
+    F(CmdSetCullMode)            \
+    F(CmdSetFrontFace)           \
+    F(CmdSetPrimitiveTopology)  \
+    F(CmdSetDepthTestEnable)     \
+    F(CmdSetDepthWriteEnable)    \
+    F(CmdSetDepthCompareOp)      \
+    F(CmdSetStencilTestEnable)   \
+    F(CmdSetStencilOp)           \
     F(CmdBindVertexBuffers)      \
     F(CmdDraw)
 

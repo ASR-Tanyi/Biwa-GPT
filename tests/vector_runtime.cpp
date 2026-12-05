@@ -96,6 +96,13 @@ void EdgeInputs(BiwaCpu& cpu, std::uint32_t word, unsigned sample) {
     const std::array double_a{UINT64_C(0x380fffffffffffff), UINT64_C(0x8000000000000000)};
     const std::array double_b{UINT64_C(0x0000000000000001), UINT64_C(0x7ff0000000000001)};
     const bool dbl = (word & (1u << 22)) != 0;
+    if ((word & 0xff200c00u) == 0x1e200400u) {
+        // For FCCMP/FCCMPE EQ and NE, exercise both branches with a signaling NaN.
+        cpu.nzcv = (sample & 1) ? (1u << 30) : 0;
+        const auto signaling_nan = dbl ? UINT64_C(0x7ff0000000000001) : UINT64_C(0x7f800001);
+        sem_write_v(&cpu, n, sem_vector_halves(signaling_nan, 0));
+        return;
+    }
     const bool reverse = (sample & 1) != 0;
     const auto* a = dbl ? static_cast<const void*>((reverse ? double_b : double_a).data())
                         : static_cast<const void*>((reverse ? single_b : single_a).data());
@@ -134,8 +141,9 @@ bool Compare(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_
     sem_fp_fold(&reference);
     biwa_fp_restore(&host_fp);
     const bool scalar_integer_conversion = (word & UINT32_C(0x7f20fc00)) == UINT32_C(0x1e200000);
+    const bool conditional_fp_compare = (word & 0xff200c00u) == 0x1e200400u;
     if (!ran || !SameCpu(compiled, reference) || arena.bytes != output ||
-        (scalar_integer_conversion && compiled.fpsr != reference.fpsr)) {
+        ((scalar_integer_conversion || conditional_fp_compare) && compiled.fpsr != reference.fpsr)) {
         return false;
     }
     if (memory) {

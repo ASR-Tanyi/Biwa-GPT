@@ -272,6 +272,19 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         std::cerr << "Resource identity and texture handles must survive a second initialization\n";
         return false;
     }
+    constexpr std::pair<std::string_view, std::size_t> state_sizes[]{
+        {"nvnChannelMaskStateSetDefaults", 4}, {"nvnColorStateSetDefaults", 4},
+        {"nvnPolygonStateSetDefaults", 4}, {"nvnBlendStateSetDefaults", 8},
+        {"nvnDepthStencilStateSetDefaults", 8}, {"nvnMultisampleStateSetDefaults", 24},
+        {"nvnVertexAttribStateSetDefaults", 4}, {"nvnVertexStreamStateSetDefaults", 8},
+    };
+    const auto end = kSecondStorage + kSecondSize;
+    for (const auto& [name, bytes] : state_sizes) {
+        if (!call(name, {end - bytes}) || call(name, {end - bytes + 1})) {
+            std::cerr << "NVN state must fit exactly in its Switch ABI allocation: " << name << '\n';
+            return false;
+        }
+    }
     if (!call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
         !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x38}) ||
@@ -407,6 +420,68 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
             std::cerr << "A multi-texture window must rotate and present the corresponding pixels\n";
             return false;
         }
+    }
+    constexpr std::uint64_t channels = data + 0x60;
+    constexpr std::uint64_t color = data + 0x64;
+    constexpr std::uint64_t polygon = data + 0x68;
+    constexpr std::uint64_t blend = data + 0x70;
+    constexpr std::uint64_t depth = data + 0x78;
+    constexpr std::uint64_t samples = data + 0x80;
+    constexpr biwa::graphics::DrawTriangle triangle{{
+        {-1, -1, {255, 0, 255, 128}}, {3, -1, {255, 0, 255, 128}}, {-1, 3, {255, 0, 255, 128}},
+    }};
+    constexpr std::array<float, 4> black{0.f, 0.f, 0.f, 1.f};
+    if (!call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, sizeof(triangle)}) ||
+        !call("nvnBufferInitialize", {buffer, buffer_builder}) || cpu.x[0] != 1 ||
+        !Write(&memory, uniform, &triangle, sizeof(triangle)) ||
+        !call("nvnQueueAcquireTexture", {kQueue, window, data}) || cpu.x[0] != 0 ||
+        !Write(&memory, data, &textures[0], sizeof(textures[0])) ||
+        !Write(&memory, data + 8, black.data(), sizeof(black)) ||
+        !call("nvnCommandBufferBeginRecording", {command}) ||
+        !call("nvnCommandBufferSetRenderTargets", {command, 1, data}) ||
+        !call("nvnCommandBufferClearColor", {command, 0, data + 8, 15}) ||
+        !call("nvnCommandBufferBindVertexBuffer", {command, 0, uniform, sizeof(triangle)}) ||
+        !call("nvnPolygonStateSetDefaults", {polygon}) ||
+        !call("nvnPolygonStateSetCullFace", {polygon, 2}) ||
+        !call("nvnPolygonStateSetFrontFace", {polygon, 0}) ||
+        !call("nvnCommandBufferBindPolygonState", {command, polygon}) ||
+        !call("nvnPolygonStateSetDefaults", {polygon}) ||
+        !call("nvnCommandBufferDrawArrays", {command, 4, 0, 3}) ||
+        !call("nvnPolygonStateSetCullFace", {polygon, 2}) ||
+        !call("nvnCommandBufferBindPolygonState", {command, polygon}) ||
+        !call("nvnChannelMaskStateSetDefaults", {channels}) ||
+        !call("nvnChannelMaskStateSetChannelMask", {channels, 0, 1, 0, 0, 0}) ||
+        !call("nvnCommandBufferBindChannelMaskState", {command, channels}) ||
+        !call("nvnChannelMaskStateSetDefaults", {channels}) ||
+        !call("nvnColorStateSetDefaults", {color}) ||
+        !call("nvnColorStateSetBlendEnable", {color, 0, 1}) ||
+        !call("nvnCommandBufferBindColorState", {command, color}) ||
+        !call("nvnColorStateSetDefaults", {color}) ||
+        !call("nvnBlendStateSetDefaults", {blend}) ||
+        !call("nvnBlendStateSetBlendFunc", {blend, 5, 1, 2, 1}) ||
+        !call("nvnCommandBufferBindBlendState", {command, blend}) ||
+        !call("nvnBlendStateSetDefaults", {blend}) ||
+        !call("nvnDepthStencilStateSetDefaults", {depth}) ||
+        !call("nvnDepthStencilStateSetDepthWriteEnable", {depth, 0}) ||
+        !call("nvnCommandBufferBindDepthStencilState", {command, depth}) ||
+        !call("nvnMultisampleStateSetDefaults", {samples}) ||
+        !call("nvnCommandBufferBindMultisampleState", {command, samples}) ||
+        !call("nvnCommandBufferSetViewport", {command, 0, 0, 48, 32}) ||
+        !call("nvnCommandBufferSetScissor", {command, 20, 12, 8, 8}) ||
+        !call("nvnCommandBufferDrawArrays", {command, 5, 0, 3}) ||
+        !call("nvnCommandBufferEndRecording", {command})) {
+        std::cerr << "NVN command recording must accept copied pipeline state\n";
+        return false;
+    }
+    const auto raster_recording = cpu.x[0];
+    if (!Write(&memory, data, &raster_recording, sizeof(raster_recording)) ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{188, 0, 0, 255} ||
+        nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, 0, 255} ||
+        !call("nvnDeviceFinalizeCommandHandle", {kDevice, raster_recording})) {
+        std::cerr << "Culling, blend, channel mask, and scissor must survive guest state overwrites\n";
+        return false;
     }
     return true;
 }

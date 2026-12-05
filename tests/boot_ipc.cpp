@@ -343,9 +343,23 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("GetAccumulatedSuspendedTickChangedEvent must return a copied handle");
     }
     open_controller[10] = 20;  // GetApplicationFunctions.
-    if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0 ||
-        !read_event(reply[12], 130) || !with_handle(kCloseHandle, reply[3], 0)) {
+    if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
+        return Failure("The application proxy must open its application functions");
+    }
+    const auto applet_functions = reply[12];
+    if (!read_event(applet_functions, 130) || !with_handle(kCloseHandle, reply[3], 0)) {
         return Failure("GetGpuErrorDetectedSystemEvent must return a copied handle");
+    }
+    if (!read_event(applet_functions, 210)) {
+        return Failure("Operation mode changes must use a copied readable event");
+    }
+    const auto operation_event = reply[3];
+    cpu->x[1] = cpu->sp - 16;
+    cpu->x[2] = 1;
+    cpu->x[3] = 0;
+    if (!context->write(context->state, cpu->x[1], &operation_event, sizeof(operation_event)) ||
+        !invoke(0x18, 0xea01) || !with_handle(kCloseHandle, operation_event, 0)) {
+        return Failure("The handheld operation mode event must remain idle");
     }
     const std::array<std::uint32_t, 15> pop_launch_parameter{
         6, 13, 0, 0, 0x00140001, applet_event[5], 0, 0, kSfci, 1, 1, 0, 2, 0, 0,

@@ -168,6 +168,12 @@ def fp_words(rng):
             for zero in range(2):
                 m = 0 if zero else rng.randrange(32)
                 yield 0x1E202000 | (dbl << 22) | (m << 16) | (rng.randrange(32) << 5) | (signal << 4) | (zero << 3)
+            for condition in (0, 1, 8, 14):
+                for sample in range(2):
+                    n = rng.randrange(32)
+                    m = n if sample else rng.randrange(32)
+                    yield (0x1E200400 | (dbl << 22) | (m << 16) | (condition << 12) | (n << 5)
+                           | (signal << 4) | rng.randrange(16))
     for source, dest in ((0, 1), (1, 0), (0, 3), (3, 0), (1, 3), (3, 1)):
         for sample in range(4):
             d, n = code_registers(rng, sample)

@@ -41,7 +41,7 @@ class NvnFrame {
 
     enum class Object : std::size_t {
         kDevice, kQueue, kPool, kTexture, kWindow, kCommandBuffer, kBuffer, kProgram, kSync,
-        kTexturePool, kSamplerPool, kCount
+        kTexturePool, kSamplerPool, kSampler, kCount
     };
     struct ObjectLayout {
         std::size_t size;
@@ -91,15 +91,19 @@ class NvnFrame {
     static std::optional<TextureLayout> GuestTextureLayout(const TextureBuilder& texture);
 
     struct TextureView {
+        static constexpr std::uint32_t kIdentitySwizzle = 2 | (3 << 3) | (4 << 6) | (5 << 9);
         std::uint32_t first_level;
         std::uint32_t levels;
         std::uint32_t first_layer;
         std::uint32_t layers;
         std::uint32_t format;
-        std::uint32_t target = UINT32_MAX;
-        std::array<std::uint32_t, 4> reserved;
+        std::uint32_t target;
+        std::uint32_t swizzle;
+        std::uint32_t depth_stencil_mode;
+        std::array<std::uint32_t, 2> reserved;
+        static constexpr TextureView Defaults() { return {.target = UINT32_MAX, .swizzle = kIdentitySwizzle}; }
     };
-    static_assert(sizeof(TextureView) == 0x28);
+    static_assert(sizeof(TextureView) == 0x28 && std::is_trivial_v<TextureView>);
 
     struct QueueBuilder {
         std::uint64_t tag;
@@ -122,8 +126,80 @@ class NvnFrame {
     static_assert(sizeof(WindowBuilder) == sizeof(Builder));
     static_assert(std::is_trivial_v<Builder> && std::is_trivial_v<WindowBuilder>);
 
+    struct SamplerState {
+        std::array<float, 4> border;
+        float lod_min;
+        float lod_max;
+        float lod_bias;
+        float max_anisotropy;
+        std::uint8_t min_filter;
+        std::uint8_t mag_filter;
+        std::uint8_t wrap_s;
+        std::uint8_t wrap_t;
+        std::uint8_t wrap_r;
+        std::uint8_t compare_mode;
+        std::uint8_t compare_func;
+        std::uint8_t reduction;
+        std::array<std::uint8_t, 8> reserved;
+    };
+    struct SamplerBuilder {
+        std::uint64_t tag;
+        std::uint64_t device;
+        SamplerState state;
+    };
+    static_assert(sizeof(SamplerState) == 0x30 && sizeof(SamplerBuilder) == sizeof(Builder));
+    static_assert(std::is_trivial_v<SamplerBuilder>);
+
+    // These opaque NVN objects are copied by guest code before binding. Their entire
+    // mutable state therefore lives in the guest allocation, within the Switch byte size.
+    struct ChannelMaskState {
+        std::uint32_t rgba;
+        static constexpr ChannelMaskState Defaults() { return {UINT32_MAX}; }
+    };
     struct ColorState {
-        std::uint32_t blend_enable;
+        std::uint8_t blend_enable;
+        std::uint8_t logic_op;
+        std::uint8_t alpha_test;
+        std::uint8_t reserved;
+        static constexpr ColorState Defaults() { return {.logic_op = 3, .alpha_test = 8}; }
+    };
+    struct PolygonState {
+        std::uint8_t cull_face;
+        std::uint8_t front_face;
+        std::uint8_t mode;
+        std::uint8_t offset_enables;
+        static constexpr PolygonState Defaults() { return {.front_face = 1, .mode = 2}; }
+    };
+    struct BlendState {
+        std::uint8_t target;
+        std::uint8_t src_color;
+        std::uint8_t dst_color;
+        std::uint8_t src_alpha;
+        std::uint8_t dst_alpha;
+        std::uint8_t color_op;
+        std::uint8_t alpha_op;
+        std::uint8_t reserved;
+        static constexpr BlendState Defaults() { return {0, 2, 1, 2, 1, 1, 1, 0}; }
+    };
+    struct DepthStencilState {
+        std::uint8_t depth_test;
+        std::uint8_t depth_write;
+        std::uint8_t depth_func;
+        std::uint8_t stencil_test;
+        // Each face packs compare, fail, depth fail and pass into four nibbles.
+        std::array<std::uint16_t, 2> stencil;
+        static constexpr DepthStencilState Defaults() {
+            return {.depth_write = 1, .depth_func = 2, .stencil = {0x1118, 0x1118}};
+        }
+    };
+    struct MultisampleState {
+        std::uint32_t enables;
+        std::uint8_t samples;
+        std::uint8_t raster_samples;
+        std::uint8_t coverage_mode;
+        std::uint8_t coverage_output;
+        std::array<std::uint8_t, 16> locations;
+        static constexpr MultisampleState Defaults() { return {.enables = 1}; }
     };
     struct VertexAttribState {
         std::uint8_t format;
@@ -134,7 +210,12 @@ class NvnFrame {
         std::uint32_t stride;
         std::uint32_t divisor;
     };
+    static_assert(sizeof(ChannelMaskState) == 4 && std::is_trivial_v<ChannelMaskState>);
     static_assert(sizeof(ColorState) == 4 && std::is_trivial_v<ColorState>);
+    static_assert(sizeof(PolygonState) == 4 && std::is_trivial_v<PolygonState>);
+    static_assert(sizeof(BlendState) == 8 && std::is_trivial_v<BlendState>);
+    static_assert(sizeof(DepthStencilState) == 8 && std::is_trivial_v<DepthStencilState>);
+    static_assert(sizeof(MultisampleState) == 24 && std::is_trivial_v<MultisampleState>);
     static_assert(sizeof(VertexAttribState) == 4 && std::is_trivial_v<VertexAttribState>);
     static_assert(sizeof(VertexStreamState) == 8 && std::is_trivial_v<VertexStreamState>);
 
@@ -181,10 +262,17 @@ class NvnFrame {
     struct Texture {
         std::uint64_t id;
         FrameExtent extent;
-        FrameColorFormat format;
+        std::uint32_t format;
         FrameContents contents;
         std::uint64_t submission = 0;
     };
+
+    struct TextureDescriptor {
+        std::weak_ptr<Texture> texture;
+        TextureView view;
+    };
+    using TextureDescriptorPool = std::map<std::uint32_t, TextureDescriptor>;
+    using SamplerDescriptorPool = std::map<std::uint32_t, SamplerState>;
 
     struct Window {
         std::vector<std::uint64_t> textures;
@@ -210,13 +298,22 @@ class NvnFrame {
         std::uint64_t vertex_size = 0;
         VertexAttribState attrib{};
         VertexStreamState stream{};
+        ChannelMaskState channels = ChannelMaskState::Defaults();
+        ColorState color = ColorState::Defaults();
+        PolygonState polygon = PolygonState::Defaults();
+        std::array<BlendState, 8> blends{};
+        DepthStencilState depth_stencil = DepthStencilState::Defaults();
+        MultisampleState multisample = MultisampleState::Defaults();
+        std::optional<FrameRect> viewport;
+        std::optional<FrameRect> scissor;
         GraphicsShaders shaders{};
     };
 
     struct Resource {
         Object kind;
         Builder builder;
-        std::variant<std::monostate, std::shared_ptr<Texture>, Window, CommandBuffer, GraphicsShaders, Sync> state;
+        std::variant<std::monostate, std::shared_ptr<Texture>, Window, CommandBuffer, GraphicsShaders, Sync,
+                     TextureDescriptorPool, SamplerDescriptorPool, SamplerState> state;
         std::string debug_label{};
     };
 
@@ -227,6 +324,8 @@ class NvnFrame {
     template <Object kind> BiwaNsoResult SetDevice(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind, auto... fields> BiwaNsoResult SetBuilderFields(BiwaCpu& cpu, BiwaNsoContext& context);
     template <auto field, bool wide = false> BiwaNsoResult SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <auto... fields> BiwaNsoResult SetSamplerFields(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetSamplerBorder(BiwaCpu& cpu, BiwaNsoContext& context);
     template <std::uint64_t QueueBuilder::*field> BiwaNsoResult SetQueueSize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Initialize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Finalize(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -235,6 +334,12 @@ class NvnFrame {
     BiwaNsoResult SetStateFields(BiwaCpu& cpu, BiwaNsoContext& context);
     template <typename State, State CommandBuffer::*field>
     BiwaNsoResult BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <typename State, State CommandBuffer::*field>
+    BiwaNsoResult BindState(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult BindBlendState(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetChannelMask(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool ops> BiwaNsoResult SetStencil(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <std::uint32_t bit> BiwaNsoResult SetMultisampleEnable(BiwaCpu& cpu, BiwaNsoContext& context);
 
     static std::uint64_t BuilderTag(Object kind);
     static Builder DefaultBuilder(Object kind);
@@ -258,15 +363,20 @@ class NvnFrame {
     BiwaNsoResult GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult MapPool(BiwaCpu& cpu, BiwaNsoContext& context);
-    BiwaNsoResult LabelPool(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <Object kind> BiwaNsoResult LabelObject(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PoolAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PoolSize(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult PoolFlags(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BufferAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowNativeWindow(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureHandle(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult RegisterTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult RegisterSampler(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult TextureBuilderFlags(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool alignment> BiwaNsoResult TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetTextureViewSwizzle(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -280,6 +390,8 @@ class NvnFrame {
     template <std::uint64_t CommandBuffer::*field>
     BiwaNsoResult SetCommandBufferField(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool command> BiwaNsoResult AddCommandBufferMemory(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <std::optional<FrameRect> CommandBuffer::*field>
+    BiwaNsoResult SetRasterRect(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult ClearColor(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
