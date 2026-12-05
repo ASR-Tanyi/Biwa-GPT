@@ -42,6 +42,12 @@
       "takeovers": [
         {
           "module": "sdk",
+          "symbol": "nvnBootstrapLoader",
+          "callback": "biwa_port_nvn_bootstrap",
+          "with_context": true
+        },
+        {
+          "module": "sdk",
           "offset": "0x468550",
           "callback": "biwa_port_initialize_graphics",
           "with_context": true

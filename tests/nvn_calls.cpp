@@ -87,6 +87,8 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
     constexpr std::uint64_t target_pointer = kMemory + 0x2c0;
     constexpr std::uint64_t buffer_builder = kMemory + 0x300;
     constexpr std::uint64_t short_builder = kPoolStorage + kPoolSize - 56;
+    constexpr auto label_address = kMemory + 0x390;
+    constexpr char pool_label[] = "render targets";
 
     if (call("nvnDeviceBuilderSetDefaults", {short_builder}) != BIWA_NSO_MEMORY_FAULT ||
         context.fault_address != short_builder ||
@@ -101,8 +103,20 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
     }
 
     std::array<std::byte, 0x40> queue_bytes{};
+    std::uint32_t min_max_filtering = UINT32_MAX;
+    const auto capability = kMemory + 0x380;
+    if (!Write(&memory, capability, &min_max_filtering, sizeof(min_max_filtering)) ||
+        call("nvnDeviceGetInteger", {kDevice, 0x28, capability}) != BIWA_NSO_OK ||
+        !Read(&memory, capability, &min_max_filtering, sizeof(min_max_filtering)) || min_max_filtering != 0 ||
+        call("nvnDeviceGetInteger", {kDevice, 0x28, kReadOnly}) != BIWA_NSO_MEMORY_FAULT) {
+        std::cerr << "NVN capability queries must report unsupported features and validate the output pointer\n";
+        return false;
+    }
     if (call("nvnQueueBuilderSetDevice", {queue_builder, kDevice}) != BIWA_NSO_OK ||
         call("nvnQueueBuilderSetDefaults", {queue_builder}) != BIWA_NSO_OK ||
+        call("nvnQueueBuilderSetCommandMemorySize", {queue_builder, 0x100000}) != BIWA_NSO_OK ||
+        call("nvnQueueBuilderSetControlMemorySize", {queue_builder, 0x4000}) != BIWA_NSO_OK ||
+        call("nvnQueueBuilderSetCommandFlushThreshold", {queue_builder, 0x100000}) != BIWA_NSO_OK ||
         !memory.Read(queue_builder, queue_bytes) || !memory.Write(copied_builder, queue_bytes) ||
         call("nvnQueueInitialize", {kDevice + 8, copied_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
         call("nvnQueueInitialize", {kQueue, copied_builder}) != BIWA_NSO_OK || cpu.x[0] != 1) {
@@ -112,22 +126,48 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
 
     if (call("nvnMemoryPoolBuilderSetDefaults", {pool_builder}) != BIWA_NSO_OK ||
         call("nvnMemoryPoolBuilderSetDevice", {pool_builder, kDevice}) != BIWA_NSO_OK ||
-        call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x24}) != BIWA_NSO_OK ||
+        call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0xa4}) != BIWA_NSO_OK ||
         call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kReadOnly, kPoolSize}) != BIWA_NSO_OK ||
         call("nvnMemoryPoolInitialize", {kPool, pool_builder}) != BIWA_NSO_MEMORY_FAULT ||
         context.fault_address != kReadOnly ||
         call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kPoolStorage, kPoolSize}) != BIWA_NSO_OK ||
         call("nvnMemoryPoolInitialize", {kPool, pool_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        !Write(&memory, label_address, pool_label, sizeof(pool_label)) ||
+        call("nvnMemoryPoolSetDebugLabel", {kPool, label_address}) != BIWA_NSO_OK ||
         call("nvnMemoryPoolMap", {kPool}) != BIWA_NSO_OK || cpu.x[0] != kPoolStorage ||
         call("nvnMemoryPoolGetSize", {kPool}) != BIWA_NSO_OK || cpu.x[0] != kPoolSize) {
         std::cerr << "A cached pool must validate guest storage and return its guest address and size\n";
         return false;
     }
 
+    constexpr auto texture_pool = kBuffer + 0x40;
+    constexpr auto sampler_pool = texture_pool + 0x20;
+    constexpr auto descriptors = 256;
+    if (call("nvnTexturePoolInitialize", {texture_pool, kPool, 1, descriptors}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnTexturePoolInitialize", {texture_pool, kPool, 0x3000, descriptors}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnTexturePoolInitialize", {texture_pool, kPool, 0, descriptors}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnSamplerPoolInitialize", {sampler_pool, kPool, 0x2000, descriptors}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnMemoryPoolFinalize", {kPool}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnSamplerPoolFinalize", {sampler_pool}) != BIWA_NSO_OK ||
+        call("nvnTexturePoolFinalize", {texture_pool}) != BIWA_NSO_OK) {
+        std::cerr << "Descriptor pools must fit aligned backing storage and retain it until finalization\n";
+        return false;
+    }
+
     if (call("nvnTextureBuilderSetDefaults", {texture_builder}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) != BIWA_NSO_OK ||
-        call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 32}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetWidth", {texture_builder, 48}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetHeight", {texture_builder, 32}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetDepth", {texture_builder, 1}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 2}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
+        call("nvnTextureBuilderSetFlags", {texture_builder, 0x40}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 128 ||
+        call("nvnTextureBuilderSetFlags", {texture_builder, 0}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x1000}) != BIWA_NSO_OK ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - 4}) != BIWA_NSO_OK ||
         call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
         call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x1000}) != BIWA_NSO_OK ||

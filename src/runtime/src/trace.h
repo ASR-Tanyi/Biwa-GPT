@@ -61,7 +61,8 @@ class GuestTrace {
     [[nodiscard]] Location Locate(std::uint64_t pc) const;
     [[nodiscard]] std::vector<Location> Backtrace(const BiwaCpu& cpu, const Location& site) const;
     [[nodiscard]] std::uint32_t ThreadHandle(const BiwaCpu& cpu) const;
-    void Record(const BiwaCpu& cpu, std::uint64_t pc, nlohmann::json event, std::string_view diagnostic);
+    void Record(const BiwaCpu& cpu, std::uint64_t pc, nlohmann::json event, std::string_view diagnostic,
+                bool print_diagnostic = true);
 
     std::ostream* const output_;
     std::ostream* const diagnostics_;

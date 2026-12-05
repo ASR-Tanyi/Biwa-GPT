@@ -95,7 +95,9 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 ./eow-play/echoes-of-wisdom --offscreen --strict-ipc --trace eow-boot.jsonl
 ```
 
-With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port takes over the driver's bootstrap after `nv::InitializeGraphics` records its guest workspace. It enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 256 MiB so later allocations can commit pages from the same guest budget. With the startup capture covering RomFS metadata reads, the game opens the preselected local user, initializes Npad, and reaches the first vibration data read in a worker thread. Use the raw RomFS or a startup capture for the matching revision.
+With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 256 MiB. `GetInfo` reports a 1.5 GiB heap region, and `SetHeapSize` can grow the initial heap within that region using the backing budget it shares with committed SDK alias pages.
+
+With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. The replay initializes an NVN device, queue, and descriptor pools, then reaches `nvnTextureBuilderGetStorageSize` at `main+0x32f5a4`. A retail frame still requires texture storage and rendering support. Use the raw RomFS or a startup capture for the matching revision.
 
 ### Share a RomFS startup capture
 

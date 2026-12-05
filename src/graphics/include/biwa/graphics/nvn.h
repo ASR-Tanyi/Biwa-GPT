@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <variant>
@@ -39,7 +40,8 @@ class NvnFrame {
     static std::span<const Procedure> Procedures();
 
     enum class Object : std::size_t {
-        kDevice, kQueue, kPool, kTexture, kWindow, kCommandBuffer, kBuffer, kProgram, kCount
+        kDevice, kQueue, kPool, kTexture, kWindow, kCommandBuffer, kBuffer, kProgram, kSync,
+        kTexturePool, kSamplerPool, kCount
     };
     struct ObjectLayout {
         std::size_t size;
@@ -64,6 +66,32 @@ class NvnFrame {
         std::uint64_t byte_count;
     };
     static_assert(sizeof(Builder) == 64);
+
+    struct TextureBuilder {
+        std::uint64_t tag;
+        std::uint64_t device;
+        std::uint64_t storage;
+        std::uint64_t offset;
+        std::uint32_t flags;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t target;
+        std::uint32_t format;
+        std::uint32_t depth;
+        std::uint32_t levels;
+        std::uint32_t samples;
+    };
+    static_assert(sizeof(TextureBuilder) == sizeof(Builder) && std::is_trivial_v<TextureBuilder>);
+
+    struct QueueBuilder {
+        std::uint64_t tag;
+        std::uint64_t device;
+        std::uint64_t command_memory_size;
+        std::uint64_t control_memory_size;
+        std::uint64_t flush_threshold;
+        std::array<std::uint64_t, 3> reserved;
+    };
+    static_assert(sizeof(QueueBuilder) == sizeof(Builder) && std::is_trivial_v<QueueBuilder>);
 
     struct WindowBuilder {
         std::uint64_t tag;
@@ -159,6 +187,7 @@ class NvnFrame {
         Object kind;
         Builder builder;
         std::variant<std::monostate, Texture, Window, CommandBuffer, GraphicsShaders> state;
+        std::string debug_label{};
     };
 
     using Handler = BiwaNsoResult (NvnFrame::*)(BiwaCpu&, BiwaNsoContext&);
@@ -167,6 +196,8 @@ class NvnFrame {
     template <Object kind> BiwaNsoResult SetDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult SetDevice(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind, auto... fields> BiwaNsoResult SetBuilderFields(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <std::uint32_t TextureBuilder::*field> BiwaNsoResult SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <std::uint64_t QueueBuilder::*field> BiwaNsoResult SetQueueSize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Initialize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult Finalize(BiwaCpu& cpu, BiwaNsoContext& context);
     template <typename State> BiwaNsoResult StateDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -194,12 +225,15 @@ class NvnFrame {
 
     BiwaNsoResult Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap);
     BiwaNsoResult GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult MapPool(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult LabelPool(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PoolAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PoolSize(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BufferAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureHandle(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult TextureStorageAlignment(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);

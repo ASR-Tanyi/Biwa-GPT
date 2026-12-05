@@ -182,7 +182,8 @@ std::uint32_t GuestTrace::ThreadHandle(const BiwaCpu& cpu) const {
     return handle;
 }
 
-void GuestTrace::Record(const BiwaCpu& cpu, std::uint64_t pc, Json event, std::string_view diagnostic) {
+void GuestTrace::Record(const BiwaCpu& cpu, std::uint64_t pc, Json event, std::string_view diagnostic,
+                        bool print_diagnostic) {
     const auto site = Locate(pc);
     const auto thread = ThreadHandle(cpu);
     const auto frames = diagnostic.empty() ? std::vector<Location>{} : Backtrace(cpu, site);
@@ -199,7 +200,7 @@ void GuestTrace::Record(const BiwaCpu& cpu, std::uint64_t pc, Json event, std::s
         *output_ << event.dump(-1, ' ', false, Json::error_handler_t::replace) << '\n';
         output_->flush();
     }
-    if (diagnostics_ && !diagnostic.empty()) {
+    if (diagnostics_ && print_diagnostic && !diagnostic.empty()) {
         auto message = std::format("Biwa at {} (thread {:#x}): {}\n", site.Format(), thread, diagnostic);
         message += "Guest backtrace\n";
         for (std::size_t i = 0; i < frames.size(); ++i) {
@@ -355,9 +356,11 @@ void GuestTrace::Nvn(const BiwaCpu& cpu, const BiwaNsoContext& context, std::str
     }
     const auto lr = CallSite(cpu.x[30]);
     const auto site = ModuleAt(lr) ? lr : pc;
+    // NVN loaders probe many optional names at startup. Keep those results in the trace and reserve
+    // backtraces on stderr for calls that fail.
     const auto diagnostic = reason ?
         std::format("NVN {} ({})", Json(procedure).dump(-1, ' ', true, Json::error_handler_t::replace), reason) : std::string{};
-    Record(cpu, site, std::move(event), diagnostic);
+    Record(cpu, site, std::move(event), diagnostic, !lookup || !output_);
 }
 
 void GuestTrace::Stop(const BiwaCpu& cpu, BiwaNsoResult result, std::uint64_t fault_address) {

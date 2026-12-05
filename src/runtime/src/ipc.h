@@ -29,6 +29,7 @@ enum class IpcService {
     kViRoot, kViApplication, kBinder,
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
+    kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -87,6 +88,13 @@ class Ipc {
         IpcService service = IpcService::kManager;
     };
 
+    struct Layer {
+        bool allocated = false;
+        bool open = false;
+        bool connected = false;
+        std::array<std::uint32_t, 2> references{};
+    };
+
     [[nodiscard]] Session* Find(std::uint32_t handle);
     [[nodiscard]] bool HasHandle(std::uint32_t handle, IpcService service) const;
     [[nodiscard]] bool CloseLocked(std::uint32_t handle);
@@ -94,6 +102,7 @@ class Ipc {
     [[nodiscard]] Connection Open(IpcService service, bool registered = false);
     [[nodiscard]] Connection Open(SessionObject& object);
     [[nodiscard]] DomainObject* FindDomainObject(std::uint32_t owner, std::uint32_t id);
+    [[nodiscard]] Layer* FindLayer(std::uint64_t id);
     [[nodiscard]] IpcReply StageDomainObject(IpcService service) const;
     void CloseDomainObjects(std::uint32_t owner);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(
@@ -130,10 +139,7 @@ class Ipc {
     bool initial_focus_pending_ = true;
     bool preselected_user_pending_ = true;
     bool display_open_ = false;
-    bool managed_layer_ = false;
-    bool layer_open_ = false;
-    bool producer_connected_ = false;
-    std::array<std::uint32_t, 2> producer_references_{};
+    std::array<Layer, 2> layers_{};
 };
 
 }  // namespace biwa::runtime

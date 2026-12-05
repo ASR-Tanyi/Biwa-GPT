@@ -22,6 +22,10 @@ namespace {
 constexpr std::uint32_t kRgbaMask = 0xf;
 constexpr std::uint32_t kTexture2D = 1;
 constexpr std::uint32_t kRgba8Format = 0x25;
+constexpr std::uint32_t kTextureBuffer = 10;
+constexpr std::uint32_t kTextureLinear = 0x10;
+constexpr std::uint32_t kTextureLinearRenderTarget = 0x40;
+constexpr std::uint32_t kTextureSparse = 0x20;
 constexpr std::uint32_t kRg32fFormat = 0x16;
 constexpr std::uint32_t kTriangles = 4;
 constexpr std::uint32_t kCpuNoAccess = 0x01;
@@ -29,8 +33,13 @@ constexpr std::uint32_t kGpuNoAccess = 0x08;
 constexpr std::uint32_t kCpuAccessMask = 0x07;
 constexpr std::uint32_t kGpuAccessMask = 0x38;
 constexpr std::uint32_t kShaderCodePool = 0x40;
+constexpr std::uint32_t kCompressiblePool = 0x80;  // Vulkan chooses the compression of backend images.
 constexpr std::uint32_t kTextureIdBits = 20;
 constexpr std::uint32_t kSamplerIdBits = 12;
+constexpr std::uint32_t kMaxTextureDescriptors = 1u << kTextureIdBits;
+constexpr std::uint32_t kMaxSamplerDescriptors = 1u << kSamplerIdBits;
+constexpr std::uint32_t kDescriptorSize = 32;
+constexpr std::uint32_t kReservedDescriptors = 256;
 constexpr std::uint64_t kPoolPage = 4096;
 
 bool Overlaps(std::uint64_t left, std::uint64_t left_size, std::uint64_t right, std::uint64_t right_size) {
@@ -109,22 +118,33 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnDeviceBuilderSetFlags", Invoke<&NvnFrame::SetBuilderFields<Object::kDevice, &Builder::flags>>},
         {"nvnDeviceInitialize", Invoke<&NvnFrame::Initialize<Object::kDevice>>},
         {"nvnDeviceFinalize", Invoke<&NvnFrame::Finalize<Object::kDevice>>},
+        {"nvnDeviceGetInteger", Invoke<&NvnFrame::GetDeviceInteger>},
         {"nvnDeviceGetTextureHandle", Invoke<&NvnFrame::TextureHandle>},
         {"nvnDeviceFinalizeCommandHandle", Invoke<&NvnFrame::FinalizeHandle>},
         {"nvnQueueBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kQueue>>},
         {"nvnQueueBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kQueue>>},
+        {"nvnQueueBuilderSetCommandMemorySize", Invoke<&NvnFrame::SetQueueSize<&QueueBuilder::command_memory_size>>},
+        {"nvnQueueBuilderSetControlMemorySize", Invoke<&NvnFrame::SetQueueSize<&QueueBuilder::control_memory_size>>},
+        {"nvnQueueBuilderSetCommandFlushThreshold", Invoke<&NvnFrame::SetQueueSize<&QueueBuilder::flush_threshold>>},
         {"nvnQueueInitialize", Invoke<&NvnFrame::Initialize<Object::kQueue>>},
         {"nvnQueueFinalize", Invoke<&NvnFrame::Finalize<Object::kQueue>>},
+        {"nvnSyncInitialize", Invoke<&NvnFrame::Initialize<Object::kSync>>},
+        {"nvnSyncFinalize", Invoke<&NvnFrame::Finalize<Object::kSync>>},
         {"nvnMemoryPoolBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kPool>>},
         {"nvnMemoryPoolBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kPool>>},
         {"nvnMemoryPoolBuilderSetStorage",
          Invoke<&NvnFrame::SetBuilderFields<Object::kPool, &Builder::storage, &Builder::byte_count_or_offset>>},
         {"nvnMemoryPoolBuilderSetFlags", Invoke<&NvnFrame::SetBuilderFields<Object::kPool, &Builder::flags>>},
         {"nvnMemoryPoolInitialize", Invoke<&NvnFrame::Initialize<Object::kPool>>},
+        {"nvnMemoryPoolSetDebugLabel", Invoke<&NvnFrame::LabelPool>},
         {"nvnMemoryPoolMap", Invoke<&NvnFrame::MapPool>},
         {"nvnMemoryPoolGetBufferAddress", Invoke<&NvnFrame::PoolAddress>},
         {"nvnMemoryPoolGetSize", Invoke<&NvnFrame::PoolSize>},
         {"nvnMemoryPoolFinalize", Invoke<&NvnFrame::Finalize<Object::kPool>>},
+        {"nvnTexturePoolInitialize", Invoke<&NvnFrame::Initialize<Object::kTexturePool>>},
+        {"nvnTexturePoolFinalize", Invoke<&NvnFrame::Finalize<Object::kTexturePool>>},
+        {"nvnSamplerPoolInitialize", Invoke<&NvnFrame::Initialize<Object::kSamplerPool>>},
+        {"nvnSamplerPoolFinalize", Invoke<&NvnFrame::Finalize<Object::kSamplerPool>>},
         {"nvnBufferBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kBuffer>>},
         {"nvnBufferBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kBuffer>>},
         {"nvnBufferBuilderSetStorage",
@@ -136,11 +156,18 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnTextureBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kTexture>>},
         {"nvnTextureBuilderSetDevice", Invoke<&NvnFrame::SetDevice<Object::kTexture>>},
         {"nvnTextureBuilderSetTarget", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::target>>},
+        {"nvnTextureBuilderSetFlags", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::flags>>},
         {"nvnTextureBuilderSetFormat", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::format>>},
+        {"nvnTextureBuilderSetWidth", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::width>>},
+        {"nvnTextureBuilderSetHeight", Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::height>>},
+        {"nvnTextureBuilderSetDepth", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::depth>>},
+        {"nvnTextureBuilderSetLevels", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::levels>>},
+        {"nvnTextureBuilderSetSamples", Invoke<&NvnFrame::SetTextureField<&TextureBuilder::samples>>},
         {"nvnTextureBuilderSetSize2D",
          Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::width, &Builder::height>>},
         {"nvnTextureBuilderSetStorage",
          Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::storage, &Builder::byte_count_or_offset>>},
+        {"nvnTextureBuilderGetStorageAlignment", Invoke<&NvnFrame::TextureStorageAlignment>},
         {"nvnTextureInitialize", Invoke<&NvnFrame::Initialize<Object::kTexture>>},
         {"nvnTextureFinalize", Invoke<&NvnFrame::Finalize<Object::kTexture>>},
         {"nvnWindowBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kWindow>>},
@@ -245,6 +272,52 @@ BiwaNsoResult NvnFrame::GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context) {
     return Lookup(cpu, context, cpu.x[1], false);
 }
 
+BiwaNsoResult NvnFrame::GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context) {
+    if (cpu.x[0] != 0 && !IsObject(Object::kDevice, cpu.x[0])) {
+        return Stop("nvnDeviceGetInteger", "unknown device");
+    }
+    const auto property = W(cpu, 1);
+    std::uint32_t value = 0;
+    switch (property) {
+        case 0xf:   // Texture descriptor size
+        case 0x10:  // Sampler descriptor size
+            value = kDescriptorSize;
+            break;
+        case 0x11:  // Reserved texture descriptors
+        case 0x12:  // Reserved sampler descriptors
+            value = kReservedDescriptors;
+            break;
+        case 0x24:  // Maximum texture pool entries
+            value = kMaxTextureDescriptors;
+            break;
+        case 0x25:  // Maximum sampler pool entries
+            value = kMaxSamplerDescriptors;
+            break;
+        // Optional features queried together by the retail startup code. The backend leaves them disabled.
+        case 0x28:  // Min/max filtering
+        case 0x29:  // Standalone stencil format
+        case 0x2a:  // ASTC formats
+        case 0x32:  // Conservative rasterization
+        case 0x3b:  // Zero-filled unmapped virtual pool pages
+        case 0x42:  // Pass-through geometry shaders
+        case 0x43:  // Viewport swizzle
+        case 0x44:  // Sparse tiled packaged textures
+        case 0x45:  // Advanced blend modes
+        case 0x47:  // DrawTexture
+        case 0x48:  // Target-independent rasterization
+        case 0x49:  // Fragment coverage to color
+        case 0x4a:  // Post-depth coverage
+        case 0x4b:  // Images using texture handles
+        case 0x4c:  // Sample locations
+        case 0x57:  // Fragment shader interlock
+        case 0x5a:  // Debug layer
+            break;
+        default:
+            return Stop("nvnDeviceGetInteger", std::format("unsupported property {:#x}", property));
+    }
+    return WriteGuest(context, cpu.x[2], value) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[2]);
+}
+
 const NvnFrame::ObjectLayout& NvnFrame::Layout(Object kind) {
     // Opaque guest storage sizes for the Switch ABI covered by this renderer.
     static constexpr ObjectLayout layouts[] = {
@@ -256,6 +329,9 @@ const NvnFrame::ObjectLayout& NvnFrame::Layout(Object kind) {
         {0xa0, 0, "command buffer"},
         {0x30, 0x40, "buffer"},
         {0xc0, 0, "program"},
+        {0x40, 0, "sync"},
+        {0x20, 0, "texture pool"},
+        {0x20, 0, "sampler pool"},
     };
     static_assert(std::size(layouts) == static_cast<std::size_t>(Object::kCount));
     return layouts[static_cast<std::size_t>(kind)];
@@ -266,7 +342,11 @@ std::uint64_t NvnFrame::BuilderTag(Object kind) {
 }
 
 NvnFrame::Builder NvnFrame::DefaultBuilder(Object kind) {
-    return {.tag = BuilderTag(kind), .target = kind == Object::kTexture ? kTexture2D : 0};
+    if (kind == Object::kTexture) {
+        const TextureBuilder texture{.tag = BuilderTag(kind), .target = kTexture2D, .depth = 1, .levels = 1};
+        return std::bit_cast<Builder>(texture);
+    }
+    return {.tag = BuilderTag(kind)};
 }
 
 const NvnFrame::Resource* NvnFrame::FindObject(Object kind, std::uint64_t address) const {
@@ -369,6 +449,30 @@ BiwaNsoResult NvnFrame::SetBuilderFields(BiwaCpu& cpu, BiwaNsoContext& context) 
     return WriteBuilder(context, kind, cpu.x[0], builder);
 }
 
+template <std::uint64_t NvnFrame::QueueBuilder::*field>
+BiwaNsoResult NvnFrame::SetQueueSize(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto read = ReadBuilder(context, Object::kQueue, cpu.x[0], builder);
+    if (read != BIWA_NSO_OK) {
+        return read;
+    }
+    auto queue = std::bit_cast<QueueBuilder>(builder);
+    queue.*field = cpu.x[1];
+    return WriteBuilder(context, Object::kQueue, cpu.x[0], std::bit_cast<Builder>(queue));
+}
+
+template <std::uint32_t NvnFrame::TextureBuilder::*field>
+BiwaNsoResult NvnFrame::SetTextureField(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto read = ReadBuilder(context, Object::kTexture, cpu.x[0], builder);
+    if (read != BIWA_NSO_OK) {
+        return read;
+    }
+    auto texture = std::bit_cast<TextureBuilder>(builder);
+    texture.*field = W(cpu, 1);
+    return WriteBuilder(context, Object::kTexture, cpu.x[0], std::bit_cast<Builder>(texture));
+}
+
 template <NvnFrame::Object kind>
 BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     const auto address = cpu.x[0];
@@ -384,9 +488,24 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
         return reject();
     }
 
+    constexpr bool descriptor_pool = kind == Object::kTexturePool || kind == Object::kSamplerPool;
     Builder builder{};
-    if constexpr (kind == Object::kCommandBuffer || kind == Object::kProgram) {
+    if constexpr (kind == Object::kCommandBuffer || kind == Object::kProgram || kind == Object::kSync) {
         builder.device = cpu.x[1];
+    } else if constexpr (descriptor_pool) {
+        const auto* pool = FindObject(Object::kPool, cpu.x[1]);
+        const auto offset = cpu.x[2];
+        const auto count = W(cpu, 3);
+        constexpr auto max_count = kind == Object::kTexturePool ? kMaxTextureDescriptors : kMaxSamplerDescriptors;
+        if (!pool || (pool->builder.flags & kGpuNoAccess) || offset % kDescriptorSize != 0 ||
+            offset > pool->builder.byte_count_or_offset || count == 0 || count > max_count ||
+            count > (pool->builder.byte_count_or_offset - offset) / kDescriptorSize) {
+            return reject();
+        }
+        builder.device = pool->builder.device;
+        builder.storage = cpu.x[1];
+        builder.byte_count_or_offset = offset;
+        builder.byte_count = count;
     } else {
         if (Overlaps(address, layout.size, cpu.x[1], layout.builder_size)) {
             return reject();
@@ -409,7 +528,7 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     Resource object{kind, builder, {}};
     if constexpr (kind == Object::kPool) {
         const auto size = builder.byte_count_or_offset;
-        if ((builder.flags & ~(kCpuAccessMask | kGpuAccessMask | kShaderCodePool)) != 0 ||
+        if ((builder.flags & ~(kCpuAccessMask | kGpuAccessMask | kShaderCodePool | kCompressiblePool)) != 0 ||
             !std::has_single_bit(builder.flags & kCpuAccessMask) ||
             !std::has_single_bit(builder.flags & kGpuAccessMask) ||
             builder.storage == 0 || builder.storage % kPoolPage != 0 || size > UINT64_MAX - builder.storage ||
@@ -436,8 +555,10 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
                 return reject();
             }
         } else {
+            const auto texture = std::bit_cast<TextureBuilder>(builder);
             const auto pixels = std::uint64_t{builder.width} * builder.height;
             if (builder.target != kTexture2D || builder.format != kRgba8Format ||
+                texture.depth != 1 || texture.levels != 1 || texture.samples > 1 || builder.flags != 0 ||
                 builder.width == 0 || builder.width > INT32_MAX ||
                 builder.height == 0 || builder.height > INT32_MAX || pixels > available / 4) {
                 return reject();
@@ -500,7 +621,8 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
 bool NvnFrame::InUse(Object kind, std::uint64_t address) const {
     for (const auto& [other, resource] : objects_) {
         if ((kind == Object::kDevice && resource.builder.device == address) ||
-            (kind == Object::kPool && (resource.kind == Object::kBuffer || resource.kind == Object::kTexture) &&
+            (kind == Object::kPool && (resource.kind == Object::kBuffer || resource.kind == Object::kTexture ||
+                                     resource.kind == Object::kTexturePool || resource.kind == Object::kSamplerPool) &&
              resource.builder.storage == address)) {
             return true;
         }
@@ -528,6 +650,9 @@ BiwaNsoResult NvnFrame::Finalize(BiwaCpu& cpu, BiwaNsoContext&) {
     const auto address = cpu.x[0];
     auto* object = FindObject(kind, address);
     if (!object || InUse(kind, address)) {
+        if (object && !object->debug_label.empty()) {
+            return Stop(Layout(kind).name, std::format("cannot finalize referenced object '{}'", object->debug_label));
+        }
         return Stop(Layout(kind).name, "cannot finalize an unknown or referenced object");
     }
     if constexpr (kind == Object::kWindow) {
@@ -551,6 +676,29 @@ BiwaNsoResult NvnFrame::Finalize(BiwaCpu& cpu, BiwaNsoContext&) {
         }
     }
     objects_.erase(address);
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::LabelPool(BiwaCpu& cpu, BiwaNsoContext& context) {
+    auto* pool = FindObject(Object::kPool, cpu.x[0]);
+    if (!pool) {
+        return Stop("nvnMemoryPoolSetDebugLabel", "unknown memory pool");
+    }
+    std::string label;
+    const auto address = cpu.x[1];
+    if (address != 0) {
+        for (std::uint64_t i = 0; i < 255; ++i) {
+            char byte;
+            if (i > UINT64_MAX - address || !ReadGuest(context, address + i, byte)) {
+                return MemoryFault(context, i > UINT64_MAX - address ? UINT64_MAX : address + i);
+            }
+            if (byte == '\0') {
+                break;
+            }
+            label.push_back(byte);
+        }
+    }
+    pool->debug_label = std::move(label);
     return BIWA_NSO_OK;
 }
 
@@ -611,10 +759,34 @@ BiwaNsoResult NvnFrame::WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context) {
 BiwaNsoResult NvnFrame::TextureHandle(BiwaCpu& cpu, BiwaNsoContext&) {
     const auto texture = W(cpu, 1);
     const auto sampler = W(cpu, 2);
-    if (!IsObject(Object::kDevice, cpu.x[0]) || texture >= (1u << kTextureIdBits) || sampler >= (1u << kSamplerIdBits)) {
+    if (!IsObject(Object::kDevice, cpu.x[0]) || texture >= kMaxTextureDescriptors || sampler >= kMaxSamplerDescriptors) {
         return Stop("nvnDeviceGetTextureHandle", "invalid device or descriptor index");
     }
     cpu.x[0] = (std::uint64_t{sampler} << kTextureIdBits) | texture;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::TextureStorageAlignment(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto read = ReadBuilder(context, Object::kTexture, cpu.x[0], builder);
+    if (read != BIWA_NSO_OK) {
+        return read;
+    }
+    if (builder.target >= kTextureBuffer) {
+        return Stop("nvnTextureBuilderGetStorageAlignment",
+                    std::format("unsupported target {:#x}, format {:#x}, flags {:#x}",
+                                builder.target, builder.format, builder.flags));
+    }
+    // These are guest storage constraints. Vulkan images have their own layout and alignment.
+    if (builder.flags & kTextureLinearRenderTarget) {
+        cpu.x[0] = 128;
+    } else if (builder.flags & kTextureLinear) {
+        cpu.x[0] = 32;
+    } else if (builder.flags & kTextureSparse) {
+        cpu.x[0] = 65536;
+    } else {
+        cpu.x[0] = 512;
+    }
     return BIWA_NSO_OK;
 }
 

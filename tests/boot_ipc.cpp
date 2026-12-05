@@ -396,6 +396,36 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(applet, applet_event) || !domain_response(0x1ba0a)) {
         return Failure("An unknown controller command must return a CMIF domain error");
     }
+    auto create_layers = kDomainGetLanguage;
+    create_layers[5] = applet_self;
+    create_layers[10] = 44;
+    if (!send(applet, create_layers) || !domain_response(0, 14) || reply[12] == 0 ||
+        reply[14] == 0 || reply[12] == reply[14] || reply[13] != 0 || reply[15] != 0) {
+        return Failure("The applet must return distinct display and recording layer IDs");
+    }
+    auto manager_display = kGetLanguage;
+    manager_display[6] = 102;
+    for (std::uint32_t root_command = 0; root_command < 3; ++root_command) {
+        constexpr std::array root_names{0x753a6976u, 0x733a6976u, 0x6d3a6976u};
+        auto get_vi = kGetSet;
+        get_vi[8] = root_names[root_command];
+        if (!send(manager, get_vi) || !moved()) {
+            return Failure("SM must open the user, system, and manager VI roots");
+        }
+        const auto root = reply[3];
+        auto get_application_display = kMakeLanguage;
+        get_application_display[6] = root_command;
+        get_application_display[8] = root_command != 0;
+        if (!send(root, get_application_display) || !moved()) {
+            return Failure("Each VI root must accept its own GetDisplayService request");
+        }
+        const auto display = reply[3];
+        if (!send(display, manager_display) ||
+            (root_command == 2 ? (!moved() || !with_handle(kCloseHandle, reply[3], 0)) : !response(0x1ba0a)) ||
+            !with_handle(kCloseHandle, display, 0) || !with_handle(kCloseHandle, root, 0)) {
+            return Failure("Only the manager root may open IManagerDisplayService");
+        }
+    }
     const auto poll_event = [&](std::uint32_t result) {
         cpu->x[1] = cpu->sp - 16;
         cpu->x[2] = 1;

@@ -60,7 +60,7 @@ struct IpcReply {
     std::uint32_t result = 0;
     std::uint32_t move_handle = 0;
     std::uint32_t copy_handle = 0;
-    std::array<std::uint32_t, 2> payload{};
+    std::array<std::uint32_t, 4> payload{};
     std::size_t payload_words = 0;
     std::optional<bool> registration{};
     std::optional<NewDomainObject> new_object{};
@@ -156,6 +156,7 @@ constexpr std::uint32_t kMapAliasInvalid = 2;
 constexpr std::size_t kFsPathSize = 0x301;
 constexpr std::uint32_t kDefaultDisplayId = 1;
 constexpr std::uint32_t kManagedLayerId = 1;
+constexpr std::uint32_t kRecordingLayerId = 2;
 constexpr std::array<std::uint64_t, 2> kLocalUserId{1, 0};
 struct PreselectedUserParameter {
     std::uint32_t magic = 0xc79497ca;
@@ -165,7 +166,6 @@ struct PreselectedUserParameter {
 };
 static_assert(sizeof(PreselectedUserParameter) == 0x88);
 constexpr PreselectedUserParameter kPreselectedUser;
-constexpr std::uint32_t kProducerBinderId = 1;
 constexpr unsigned kHandheldWidth = 1280;
 constexpr unsigned kHandheldHeight = 720;
 constexpr std::uint32_t kBinderConnect = 10;
@@ -193,8 +193,10 @@ std::string_view ServiceName(IpcService service) {
         "vi:u/IHOSBinderDriver",
         "lm", "lm/ILogger", "aoc:u", "ectx:aw", "pctl", "pctl/IParentalControlService", "time:u/KSharedMemory",
         "acc:u0", "appletOE/IStorage", "appletOE/IStorageAccessor", "acc:u0/IManagerForApplication",
+        "vi:m", "vi:m/IApplicationDisplayService", "vi:s", "vi:s/IApplicationDisplayService",
+        "vi:m/IManagerDisplayService", "vi/ISystemDisplayService",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kAccountManager) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kViSystemDisplay) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -203,6 +205,15 @@ bool IsSharedMemory(IpcService service) {
 }
 
 bool IsNpadId(std::uint32_t id) { return id <= 7 || id == 0x10 || id == 0x20; }
+
+bool IsViApplication(IpcService service) {
+    return service == IpcService::kViApplication || service == IpcService::kViManagerApplication ||
+           service == IpcService::kViSystemApplication;
+}
+
+constexpr std::array<std::uint32_t, 15> NativeWindowParcel(std::uint32_t producer_id) {
+    return {0x28, 0x10, 4, 0x38, 2, 0, producer_id, 0, 0, 0, 0x70736964, 0x00767264, 0, 0, 0};
+}
 
 MapAliasBuffer DecodeMapAlias(std::span<const std::uint32_t, kMapAliasWords> words) {
     const auto upper = words[2];
@@ -720,7 +731,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchSettings(const IpcRequest& r
             if (!valid_input(0)) {
                 return std::unexpected(kInvalidArgument);
             }
-            return IpcReply{.payload = language_code_, .payload_words = language_code_.size()};
+            return IpcReply{.payload = {language_code_[0], language_code_[1]}, .payload_words = 2};
         case kMakeLanguageCode: {
             if (!valid_input(1)) {
                 return std::unexpected(kInvalidArgument);
@@ -729,7 +740,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchSettings(const IpcRequest& r
             if (index >= codes.size()) {
                 return IpcReply{.result = kInvalidLanguage};
             }
-            return IpcReply{.payload = std::bit_cast<decltype(language_code_)>(codes[index]), .payload_words = 2};
+            const auto code = std::bit_cast<decltype(language_code_)>(codes[index]);
+            return IpcReply{.payload = {code[0], code[1]}, .payload_words = 2};
         }
         case kGetAvailableLanguageCodes2: {
             if (!valid_input(0) || !request.receive_buffer) {
@@ -964,12 +976,15 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         const auto event = Open(IpcService::kIdleEvent);
         return IpcReply{.result = event.result, .copy_handle = event.handle};
     }
-    if (service == IpcService::kAppletSelf && request.command == 40) {  // CreateManagedDisplayLayer
-        if (managed_layer_) {
+    if (service == IpcService::kAppletSelf && (request.command == 40 || request.command == 44)) {
+        if (std::ranges::any_of(layers_, &Layer::allocated)) {
             return IpcReply{.result = kPreconditionViolation};
         }
-        managed_layer_ = true;
-        return IpcReply{.payload = {kManagedLayerId}, .payload_words = 2};
+        const bool separable = request.command == 44;  // CreateManagedDisplaySeparableLayer
+        layers_[kManagedLayerId - 1].allocated = true;
+        layers_[kRecordingLayerId - 1].allocated = separable;
+        return IpcReply{.payload = {kManagedLayerId, 0, separable ? kRecordingLayerId : 0, 0},
+                        .payload_words = separable ? 4u : 2u};
     }
     if (service == IpcService::kAppletProxy) {
         constexpr std::pair<std::uint32_t, IpcService> controllers[] = {
@@ -1014,12 +1029,16 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
     if (service == IpcService::kAppletFunctions) {
         switch (request.command) {
             case 21:  // GetDesiredLanguage
-                return IpcReply{.payload = language_code_, .payload_words = language_code_.size()};
+                return IpcReply{.payload = {language_code_[0], language_code_[1]}, .payload_words = 2};
             case 40:  // NotifyRunning
                 return IpcReply{.payload = {1}, .payload_words = 1};
         }
     }
     return IpcReply{.result = kUnknownCommand};
+}
+
+Ipc::Layer* Ipc::FindLayer(std::uint64_t id) {
+    return id > 0 && id <= layers_.size() && layers_[id - 1].allocated ? &layers_[id - 1] : nullptr;
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, const IpcRequest& request) {
@@ -1031,18 +1050,21 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, 
         const auto handle = Open(kind);
         return IpcReply{.result = handle.result, .move_handle = handle.handle};
     };
-    const bool open_layer = service == IpcService::kViApplication && request.command == 2020;
+    const bool open_layer = IsViApplication(service) && request.command == 2020;
     if (request.sends_pid != open_layer) {
         return std::unexpected(kInvalidArgument);
     }
-    if (service == IpcService::kViRoot) {
-        if (request.command != 0) {  // GetDisplayService
+    if (!IsViApplication(service)) {
+        const bool manager = service == IpcService::kViManagerRoot;
+        const bool system = service == IpcService::kViSystemRoot;
+        if (request.command != (manager ? 2u : system ? 1u : 0u)) {  // GetDisplayService
             return IpcReply{.result = kUnknownCommand};
         }
-        if (in.size() != 1 || in[0] != 0) {
+        if (in.size() != 1 || in[0] > (manager || system ? 1u : 0u)) {
             return std::unexpected(kInvalidArgument);
         }
-        return open(IpcService::kViApplication);
+        return open(manager ? IpcService::kViManagerApplication
+                            : system ? IpcService::kViSystemApplication : IpcService::kViApplication);
     }
     switch (request.command) {
         case 100:  // GetRelayService
@@ -1050,6 +1072,16 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, 
                 return std::unexpected(kInvalidArgument);
             }
             return open(IpcService::kBinder);
+        case 101:  // GetSystemDisplayService
+        case 102:  // GetManagerDisplayService
+            if (service == IpcService::kViApplication ||
+                (request.command == 102 && service != IpcService::kViManagerApplication)) {
+                return IpcReply{.result = kUnknownCommand};
+            }
+            if (!in.empty()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return open(request.command == 101 ? IpcService::kViSystemDisplay : IpcService::kViManagerDisplay);
         case 1010:  // OpenDisplay
             if (in.size() != 16 || !IsDefaultDisplay(in)) {
                 return IpcReply{.result = kTargetNotFound};
@@ -1057,37 +1089,43 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, 
             display_open_ = true;
             return IpcReply{.payload = {kDefaultDisplayId}, .payload_words = 2};
         case 1020:  // CloseDisplay
-            if (!display_open_ || layer_open_ || in.size() != 2 || ReadU64(in, 0) != kDefaultDisplayId) {
+            if (!display_open_ || std::ranges::any_of(layers_, &Layer::open) || in.size() != 2 ||
+                ReadU64(in, 0) != kDefaultDisplayId) {
                 return std::unexpected(kInvalidArgument);
             }
             display_open_ = false;
             return IpcReply{};
         case 2020: {  // OpenLayer
-            static constexpr std::array<std::uint32_t, 15> native_window{
-                0x28, 0x10, 4, 0x38, 2, 0, kProducerBinderId, 0, 0, 0, 0x70736964, 0x00767264, 0, 0, 0,
-            };
-            if (!display_open_ || !managed_layer_ || layer_open_ || in.size() != 20 || !IsDefaultDisplay(in.first(16)) ||
-                ReadU64(in, 16) != kManagedLayerId || ReadU64(in, 18) != process_id_ || !request.receive_buffer ||
-                request.receive_buffer->size < sizeof(native_window)) {
+            static constexpr std::array native_windows{NativeWindowParcel(kManagedLayerId), NativeWindowParcel(kRecordingLayerId)};
+            if (!display_open_ || in.size() != 20 || !IsDefaultDisplay(in.first(16)) || ReadU64(in, 18) != process_id_ ||
+                !request.receive_buffer || request.receive_buffer->size < sizeof(native_windows.front())) {
                 return std::unexpected(kInvalidArgument);
             }
-            layer_open_ = true;
+            const auto id = ReadU64(in, 16);
+            auto* layer = FindLayer(id);
+            if (!layer || layer->open) {
+                return std::unexpected(kInvalidArgument);
+            }
+            layer->open = true;
+            const auto& native_window = native_windows[id - 1];
             return IpcReply{.payload = {sizeof(native_window)}, .payload_words = 2,
                             .output = std::as_bytes(std::span(native_window))};
         }
-        case 2021:  // CloseLayer
-            if (!layer_open_ || in.size() != 2 || ReadU64(in, 0) != kManagedLayerId || producer_connected_ ||
-                producer_references_ != std::array<std::uint32_t, 2>{}) {
+        case 2021: {  // CloseLayer
+            auto* layer = in.size() == 2 ? FindLayer(ReadU64(in, 0)) : nullptr;
+            if (!layer || !layer->open || layer->connected || layer->references != decltype(layer->references){}) {
                 return std::unexpected(kInvalidArgument);
             }
-            layer_open_ = false;
-            managed_layer_ = false;
+            *layer = {};
             return IpcReply{};
-        case 2101:  // SetLayerScalingMode
-            if (!layer_open_ || in.size() != 4 || in[0] > 4 || ReadU64(in, 2) != kManagedLayerId) {
+        }
+        case 2101: {  // SetLayerScalingMode
+            const auto* layer = in.size() == 4 ? FindLayer(ReadU64(in, 2)) : nullptr;
+            if (!layer || !layer->open || in[0] > 4) {
                 return std::unexpected(kInvalidArgument);
             }
             return IpcReply{};
+        }
         default:
             return IpcReply{.result = kUnknownCommand};
     }
@@ -1095,14 +1133,15 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, 
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& request, const GuestMemory& memory) {
     const auto in = request.payload;
-    if (request.sends_pid || !layer_open_ || in.empty() || in[0] != kProducerBinderId) {
+    auto* layer = in.empty() ? nullptr : FindLayer(in[0]);
+    if (request.sends_pid || !layer || !layer->open) {
         return std::unexpected(kInvalidArgument);
     }
     if (request.command == 1) {  // AdjustRefcount
-        if (in.size() != 3 || in[2] >= producer_references_.size()) {
+        if (in.size() != 3 || in[2] >= layer->references.size()) {
             return std::unexpected(kInvalidArgument);
         }
-        auto& count = producer_references_[in[2]];
+        auto& count = layer->references[in[2]];
         if (in[1] == 1 && count != UINT32_MAX) {
             ++count;
         } else if (in[1] == UINT32_MAX && count != 0) {
@@ -1135,7 +1174,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
     static constexpr std::array<std::uint32_t, 5> disconnected{4, 16, 0, 20, 0};
     const auto output = connect ? std::as_bytes(std::span<const std::uint32_t>(connected))
                                 : std::as_bytes(std::span<const std::uint32_t>(disconnected));
-    if (producer_connected_ == connect || input.mode != kMapAliasNormal || request.receive_buffer->size < output.size()) {
+    if (layer->connected == connect || input.mode != kMapAliasNormal || request.receive_buffer->size < output.size()) {
         return std::unexpected(kInvalidArgument);
     }
     const auto arguments = ReadProducerArguments(memory, input, connect ? 3 : 1);
@@ -1143,7 +1182,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
                               : (*arguments)[0] != kNativeWindowCpuApi)) {
         return std::unexpected(kInvalidArgument);
     }
-    producer_connected_ = connect;
+    layer->connected = connect;
     return IpcReply{.output = output};
 }
 
@@ -1310,7 +1349,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         const bool storage_receive = service == IpcService::kStorage && request.command == kStorageRead;
         const bool applet_receive = service == IpcService::kAppletStorageAccessor && request.command == 11 &&
                                     output->mode == kMapAliasNormal;
-        const bool display_receive = ((service == IpcService::kViApplication && request.command == 2020) ||
+        const bool display_receive = ((IsViApplication(service) && request.command == 2020) ||
                                       (service == IpcService::kBinder && request.command == 0)) &&
                                      output->mode == kMapAliasNormal;
         if (!settings_receive && !storage_receive && !applet_receive && !display_receive) {
@@ -1405,8 +1444,15 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kAppletMessageEvent:
             return std::unexpected(kResultInvalidHandle);
         case IpcService::kViRoot:
+        case IpcService::kViManagerRoot:
+        case IpcService::kViSystemRoot:
         case IpcService::kViApplication:
+        case IpcService::kViManagerApplication:
+        case IpcService::kViSystemApplication:
             return DispatchDisplay(service, request);
+        case IpcService::kViManagerDisplay:
+        case IpcService::kViSystemDisplay:
+            return IpcReply{.result = kUnknownCommand};
         case IpcService::kBinder:
             return DispatchBinder(request, memory);
         case IpcService::kLogService: {
@@ -1515,6 +1561,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             constexpr auto kAppletName = UINT64_C(0x454f74656c707061);  // "appletOE"
             constexpr std::uint64_t kHidName = 0x00646968;  // "hid"
             constexpr std::uint64_t kViName = 0x753a6976;  // "vi:u"
+            constexpr std::uint64_t kViManagerName = 0x6d3a6976;  // "vi:m"
+            constexpr std::uint64_t kViSystemName = 0x733a6976;  // "vi:s"
             constexpr std::uint64_t kLmName = 0x6d6c;  // "lm"
             constexpr auto kAocName = UINT64_C(0x753a636f61);  // "aoc:u"
             constexpr auto kEctxName = UINT64_C(0x77613a78746365);  // "ectx:aw"
@@ -1542,6 +1590,12 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                     break;
                 case kViName:
                     connection = Open(IpcService::kViRoot);
+                    break;
+                case kViManagerName:
+                    connection = Open(IpcService::kViManagerRoot);
+                    break;
+                case kViSystemName:
+                    connection = Open(IpcService::kViSystemRoot);
                     break;
                 case kLmName:
                     connection = Open(IpcService::kLogService);
