@@ -82,7 +82,7 @@ __attribute__((noinline, cold)) SemVector biwa_fp_from_integer_exact(uint32_t fp
                                                                    uint64_t value, unsigned bits, bool is_unsigned);
 __attribute__((noinline, cold)) uint64_t biwa_fp_to_integer_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl,
                                                                 SemVector value, unsigned rounding, unsigned bits,
-                                                                bool is_unsigned);
+                                                                bool is_unsigned, unsigned fractional_bits);
 
 #ifdef __cplusplus
 }

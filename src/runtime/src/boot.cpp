@@ -460,11 +460,16 @@ std::uint32_t MapSharedMemory(const BiwaCpu& cpu, Execution& execution, bool unm
         return kResultInvalidAddress;
     }
     const auto is_time = *service == IpcService::kTimeSharedMemory;
-    if (size != (is_time ? kTimeSharedMemorySize : kHidSharedMemorySize)) {
+    const auto is_font = *service == IpcService::kFontSharedMemory;
+    const auto expected_size = is_font ? kFontSharedMemorySize : is_time ? kTimeSharedMemorySize : kHidSharedMemorySize;
+    if (size != expected_size) {
         return kResultInvalidSize;
     }
     if (!unmap && static_cast<std::uint32_t>(cpu.x[3]) != static_cast<std::uint32_t>(GuestAccess::kRead)) {
         return kResultInvalidNewMemoryPermission;
+    }
+    if (is_font) {
+        return execution.ipc.MapFontMemory(execution.memory, address, unmap);
     }
     if (!is_time) {
         return execution.ipc.MapHidMemory(execution.memory, address, unmap);
@@ -1086,6 +1091,10 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         return Fail(Errc::kInvalidArgument, "settings language code must contain one to seven non-NUL bytes");
     }
     std::ranges::copy(options.settings_language_code, language_code.begin());
+    auto fonts = ReadSharedFontOverrides(options.shared_fonts_directory);
+    if (!fonts) {
+        return std::unexpected(std::move(fonts).error().WithContext("loading shared fonts"));
+    }
     auto process = LoadImages(path, program, options, kAddressSpaceSize);
     if (!process) {
         return std::unexpected(std::move(process).error());
@@ -1120,7 +1129,8 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     Execution execution{
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
-        .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs), options.identity.process_id),
+        .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs), options.identity.process_id,
+                   std::move(*fonts)),
         .trace = GuestTrace(options, process->memory, process->trace_modules),
         .control = {.remaining = options.max_blocks, .limited = options.max_blocks != 0},
         .coverage = {},

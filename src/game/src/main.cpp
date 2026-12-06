@@ -42,6 +42,7 @@ struct LaunchOptions {
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
     std::filesystem::path replay_romfs;
+    std::filesystem::path shared_fonts;
     std::vector<std::string_view> include_prefixes;
 };
 
@@ -126,6 +127,7 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
     options.romfs_storage = std::move(*romfs);
+    options.shared_fonts_directory = launch.shared_fonts.empty() ? data / "fonts" : launch.shared_fonts;
     options.debug_output = &std::cerr;
     options.diagnostic_output = &std::cerr;
     options.strict_ipc = launch.strict_ipc || options.strict_ipc;
@@ -188,6 +190,7 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
+                      << "       [--shared-fonts <directory>]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--include-prefix <RomFS path>]...]\n"
                       << "         | --replay-romfs <file> ]\n";
             return 2;
@@ -195,6 +198,7 @@ int main(int argc, char** argv) {
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
             {"--replay-romfs", &options.replay_romfs},
+            {"--shared-fonts", &options.shared_fonts},
         };
         for (int i = 1; i < argc; ++i) {
             const std::string_view option = argv[i];

@@ -169,6 +169,13 @@ def fp_words(rng):
                 for sample in range(4):
                     d, n = code_registers(rng, sample)
                     yield 0x1E200000 | (opc << 16) | (sf << 31) | (dbl << 22) | (n << 5) | d
+    for sf in range(2):
+        for dbl in range(2):
+            for unsigned_conv in range(2):
+                for sample, fractional_bits in enumerate((1, 16, 32 << sf)):
+                    d, n = code_registers(rng, sample)
+                    yield (0x1E180000 | (sf << 31) | (dbl << 22) | (unsigned_conv << 16)
+                           | ((64 - fractional_bits) << 10) | (n << 5) | d)
     # Arithmetic, then register compares.
     scalar = (0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800,
               0x1E204800, 0x1E205800, 0x1E206800, 0x1E207800,

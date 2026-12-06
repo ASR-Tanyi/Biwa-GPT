@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "biwa/nx/storage.h"
+#include "shared_fonts.h"
 
 namespace biwa::runtime {
 
@@ -31,7 +32,7 @@ enum class IpcService {
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
-    kDisplayVsyncEvent,
+    kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory,
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -61,7 +62,7 @@ class Ipc {
     };
 
     Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs,
-        std::uint64_t process_id);
+        std::uint64_t process_id, std::unique_ptr<const SharedFonts> font_overrides = {});
 
     [[nodiscard]] Connection ConnectToNamedPort(const GuestMemory& memory, std::uint64_t name_address);
     [[nodiscard]] std::uint32_t SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t buffer,
@@ -72,6 +73,7 @@ class Ipc {
     [[nodiscard]] std::uint32_t ClearVsyncEvent(std::uint32_t handle, bool reset);
     [[nodiscard]] std::optional<IpcService> SharedMemory(std::uint32_t handle) const;
     [[nodiscard]] std::uint32_t MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
+    [[nodiscard]] std::uint32_t MapFontMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
 
    private:
     struct SessionObject {
@@ -123,6 +125,8 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchApplet(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchDisplay(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchHid(const IpcRequest& request, GuestMemory& memory);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFonts(const IpcRequest& request, GuestMemory& memory);
+    [[nodiscard]] const SharedFonts& Fonts() const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 
     mutable std::mutex mutex_;
@@ -132,6 +136,7 @@ class Ipc {
     std::array<DomainObject, 128> objects_{};
     std::array<std::uint32_t, 2> language_code_{};
     nx::StoragePtr romfs_;
+    std::unique_ptr<const SharedFonts> font_overrides_;
     std::uint64_t process_id_;
     std::uint32_t bootstrap_thread_handle_;
     std::uint32_t next_handle_ = 0x10000;
@@ -140,6 +145,7 @@ class Ipc {
     std::uint32_t npad_styles_ = 0;
     std::uint32_t npad_hold_type_ = 0;
     std::set<std::uint64_t> hid_mappings_;
+    std::set<std::uint64_t> font_mappings_;
     bool initial_focus_pending_ = true;
     bool preselected_user_pending_ = true;
     bool display_open_ = false;

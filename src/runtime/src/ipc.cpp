@@ -43,7 +43,9 @@ struct IpcRequest {
     bool sends_pid = false;
     std::span<const std::uint32_t> payload{};
     std::optional<std::uint32_t> domain_object{};
-    std::optional<MapAliasBuffer> receive_buffer{};
+    std::array<MapAliasBuffer, 3> receive_buffers{};
+    std::size_t receive_count = 0;
+    const MapAliasBuffer* Output() const { return receive_count ? receive_buffers.data() : nullptr; }
     std::span<const std::uint32_t> send_pointer_words{};
     std::span<const std::uint32_t> send_alias_words{};
     std::span<const std::uint32_t> copied_handles{};
@@ -198,13 +200,15 @@ std::string_view ServiceName(IpcService service) {
         "vi:m", "vi:m/IApplicationDisplayService", "vi:s", "vi:s/IApplicationDisplayService",
         "vi:m/IManagerDisplayService", "vi/ISystemDisplayService",
         "vi/KDisplayVsyncEvent",
+        "pl:u", "pl:u/KSharedMemory",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kDisplayVsyncEvent) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kFontSharedMemory) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
 bool IsSharedMemory(IpcService service) {
-    return service == IpcService::kHidSharedMemory || service == IpcService::kTimeSharedMemory;
+    return service == IpcService::kHidSharedMemory || service == IpcService::kTimeSharedMemory ||
+           service == IpcService::kFontSharedMemory;
 }
 
 bool IsNpadId(std::uint32_t id) { return id <= 7 || id == 0x10 || id == 0x20; }
@@ -304,7 +308,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         ObserveRequest(*call, tag, is_domain, cmif);
     }
     if (exchange_count || (flags & ~(kHasSpecialHeader | kRawWordCountMask | kReceiveStaticModeMask)) != 0 ||
-        receive_count > 1 || ((receive_count || pointer_count || alias_count) && !is_request) ||
+        receive_count > 3 || ((receive_count || pointer_count || alias_count) && !is_request) ||
         (special & ~(kSendPid | kCopyHandleMask)) != 0 || (has_special && special == 0)) {
         return std::unexpected(kUnsupported);
     }
@@ -327,13 +331,14 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
     }
     const auto pointers = std::span(buffer).subspan(pointer_start, alias_start - pointer_start);
     const auto aliases = std::span(buffer).subspan(alias_start, receive_start - alias_start);
-    std::optional<MapAliasBuffer> receive_buffer;
-    if (receive_count != 0) {
-        const auto descriptor = DecodeMapAlias(std::span(buffer).subspan(receive_start).first<kMapAliasWords>());
+    std::array<MapAliasBuffer, 3> receive_buffers{};
+    for (std::size_t i = 0; i < receive_count; ++i) {
+        const auto words = std::span(buffer).subspan(receive_start + i * kMapAliasWords).first<kMapAliasWords>();
+        const auto descriptor = DecodeMapAlias(words);
         if (descriptor.mode != kMapAliasNormal && descriptor.mode != kMapAliasNonSecure) {
             return std::unexpected(kUnsupported);
         }
-        receive_buffer = descriptor;
+        receive_buffers[i] = descriptor;
     }
     if (tag == kCmifClose || tag == kTipcClose) {
         if (has_special || raw_words != 0) {
@@ -380,7 +385,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
             return std::unexpected(kInvalidArgument);
         }
         data_bytes = data_size;
-        if (operation == kDomainCloseObject && !sends_pid && !receive_buffer && pointers.empty() && aliases.empty() &&
+        if (operation == kDomainCloseObject && !sends_pid && receive_count == 0 && pointers.empty() && aliases.empty() &&
             copy_count == 0 && cmif.empty()) {
             return IpcRequest{.protocol = IpcProtocol::kCmif, .type = IpcRequestType::kCloseObject,
                               .domain_object = domain_object};
@@ -397,7 +402,8 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         .protocol = IpcProtocol::kCmif, .type = is_request ? IpcRequestType::kRequest : IpcRequestType::kControl,
         .command = cmif[2], .sends_pid = sends_pid,
         .payload = cmif.subspan(kCmifHeaderWords), .domain_object = domain_object,
-        .receive_buffer = receive_buffer, .send_pointer_words = pointers, .send_alias_words = aliases,
+        .receive_buffers = receive_buffers, .receive_count = receive_count,
+        .send_pointer_words = pointers, .send_alias_words = aliases,
         .copied_handles = std::span(buffer).subspan(copy_start, copy_count),
         .payload_bytes = data_bytes - kCmifHeaderWords * sizeof(std::uint32_t),
     };
@@ -520,8 +526,8 @@ bool WriteReply(GuestMemory& memory, std::uint64_t address, const IpcRequest& re
     const auto output = reply.output;
     // Both mappings have been checked, and neither changes during a synchronous call.
     if (!output.empty() &&
-        (!request.receive_buffer || output.size() > request.receive_buffer->size ||
-         !memory.Write(request.receive_buffer->address, output))) {
+        (!request.Output() || output.size() > request.Output()->size ||
+         !memory.Write(request.Output()->address, output))) {
         return false;
     }
     return memory.Write(address, std::as_bytes(std::span(buffer).first(end)));
@@ -553,9 +559,10 @@ std::string_view IpcCall::Issue(std::uint32_t transport) const {
 }
 
 Ipc::Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs,
-         std::uint64_t process_id)
+         std::uint64_t process_id, std::unique_ptr<const SharedFonts> font_overrides)
     : language_code_(std::bit_cast<decltype(language_code_)>(language_code)),
       romfs_(std::move(romfs)),
+      font_overrides_(std::move(font_overrides)),
       process_id_(process_id),
       bootstrap_thread_handle_(bootstrap_thread_handle) {}
 
@@ -769,11 +776,11 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchSettings(const IpcRequest& r
             return IpcReply{.payload = {code[0], code[1]}, .payload_words = 2};
         }
         case kGetAvailableLanguageCodes2: {
-            if (!valid_input(0) || !request.receive_buffer) {
+            if (!valid_input(0) || !request.Output()) {
                 return std::unexpected(kInvalidArgument);
             }
             const auto count = static_cast<std::size_t>(
-                std::min<std::uint64_t>(request.receive_buffer->size / sizeof(kLanguageCodes[0]), codes.size()));
+                std::min<std::uint64_t>(request.Output()->size / sizeof(kLanguageCodes[0]), codes.size()));
             return IpcReply{
                 .payload = {static_cast<std::uint32_t>(count)}, .payload_words = 1,
                 .output = std::as_bytes(codes.first(count)),
@@ -855,7 +862,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
             };
         }
         case kStorageRead: {
-            if (request.sends_pid || !request.receive_buffer || request.payload.size() != 4) {
+            if (request.sends_pid || !request.Output() || request.payload.size() != 4) {
                 return std::unexpected(kInvalidArgument);
             }
             const auto offset = request.payload[0] | (std::uint64_t{request.payload[1]} << 32);
@@ -866,7 +873,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
             if (offset > INT64_MAX) {
                 return IpcReply{.result = kFsInvalidOffset};
             }
-            if (size > request.receive_buffer->size) {
+            if (size > request.Output()->size) {
                 return IpcReply{.result = kFsInvalidSize};
             }
             if (!nx::RangeFits(offset, size, romfs_->Size())) {
@@ -889,7 +896,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchStorage(const IpcRequest& re
                 if (const auto status = romfs_->Read(offset + copied, bytes); !status) {
                     return failed(status.error());
                 }
-                if (!memory.Write(request.receive_buffer->address + copied, bytes)) {
+                if (!memory.Write(request.Output()->address + copied, bytes)) {
                     return std::unexpected(kInvalidCurrentMemory);
                 }
                 copied += bytes.size();
@@ -971,12 +978,12 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
                                                                   : IpcReply{.result = HorizonResult(128, 2)};
     }
     if (service == IpcService::kAppletStorageAccessor && request.command == 11) {  // Read
-        if (request.payload_bytes != sizeof(std::uint64_t) || !request.receive_buffer) {
+        if (request.payload_bytes != sizeof(std::uint64_t) || !request.Output()) {
             return std::unexpected(kInvalidArgument);
         }
         const auto input = std::as_bytes(std::span(&kPreselectedUser, 1));
         const auto offset = ReadU64(request.payload, 0);
-        const auto size = request.receive_buffer->size;
+        const auto size = request.Output()->size;
         if (!nx::RangeFits(offset, size, input.size())) {
             return IpcReply{.result = kOutOfRange};
         }
@@ -1127,7 +1134,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchDisplay(IpcService service, 
         case 2020: {  // OpenLayer
             static constexpr std::array native_windows{NativeWindowParcel(kManagedLayerId), NativeWindowParcel(kRecordingLayerId)};
             if (!display_open_ || in.size() != 20 || !IsDefaultDisplay(in.first(16)) || ReadU64(in, 18) != process_id_ ||
-                !request.receive_buffer || request.receive_buffer->size < sizeof(native_windows.front())) {
+                !request.Output() || request.Output()->size < sizeof(native_windows.front())) {
                 return std::unexpected(kInvalidArgument);
             }
             const auto id = ReadU64(in, 16);
@@ -1200,7 +1207,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
     if (request.command != 0) {  // TransactParcel
         return IpcReply{.result = kUnknownCommand};
     }
-    if (in.size() != 3 || in[2] != 0 || !request.receive_buffer || !request.send_pointer_words.empty() ||
+    if (in.size() != 3 || in[2] != 0 || !request.Output() || !request.send_pointer_words.empty() ||
         request.send_alias_words.size() != kMapAliasWords) {
         return std::unexpected(kInvalidArgument);
     }
@@ -1213,7 +1220,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
     static constexpr std::array<std::uint32_t, 5> disconnected{4, 16, 0, 20, 0};
     const auto output = connect ? std::as_bytes(std::span<const std::uint32_t>(connected))
                                 : std::as_bytes(std::span<const std::uint32_t>(disconnected));
-    if (layer->connected == connect || input.mode != kMapAliasNormal || request.receive_buffer->size < output.size()) {
+    if (layer->connected == connect || input.mode != kMapAliasNormal || request.Output()->size < output.size()) {
         return std::unexpected(kInvalidArgument);
     }
     const auto arguments = ReadProducerArguments(memory, input, connect ? 3 : 1);
@@ -1250,6 +1257,95 @@ std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool
         return kOutOfMemory;
     }
     return 0;
+}
+
+const SharedFonts& Ipc::Fonts() const {
+    return font_overrides_ ? *font_overrides_ : DefaultSharedFonts();
+}
+
+std::uint32_t Ipc::MapFontMemory(GuestMemory& memory, std::uint64_t address, bool unmap) {
+    const std::lock_guard lock(mutex_);
+    if (unmap) {
+        if (!font_mappings_.contains(address) || !memory.Unmap(address, kFontSharedMemorySize, GuestMemoryType::kShared)) {
+            return kInvalidCurrentMemory;
+        }
+        font_mappings_.erase(address);
+        return 0;
+    }
+    try {
+        const auto& fonts = Fonts();
+        const auto [entry, inserted] = font_mappings_.insert(address);
+        if (!inserted) {
+            return kInvalidCurrentMemory;
+        }
+        if (!memory.Map(address, kFontSharedMemorySize, GuestAccess::kRead, fonts.image, GuestMemoryType::kShared)) {
+            font_mappings_.erase(entry);
+            return kInvalidCurrentMemory;
+        }
+    } catch (const std::bad_alloc&) {
+        return kOutOfMemory;
+    }
+    return 0;
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchFonts(const IpcRequest& request, GuestMemory& memory) {
+    const auto command = request.command;
+    if (command > 5) {
+        return IpcReply{.result = kUnknownCommand};
+    }
+    if (request.sends_pid) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (command == 4) {  // GetSharedMemoryNativeHandle
+        if (!request.payload.empty()) {
+            return std::unexpected(kInvalidArgument);
+        }
+        const auto shared = Open(IpcService::kFontSharedMemory);
+        return IpcReply{.result = shared.result, .copy_handle = shared.handle};
+    }
+    if (command == 5) {  // GetSharedFontInOrderOfPriority
+        if (request.payload_bytes != sizeof(std::uint64_t) || request.receive_count != 3) {
+            return std::unexpected(kInvalidArgument);
+        }
+        const auto& fonts = Fonts();
+        const auto language = std::bit_cast<std::array<char, 8>>(ReadU64(request.payload, 0));
+        const std::string_view code(language.data(), std::ranges::find(language, '\0'));
+        std::array<std::uint32_t, kSharedFontCount> order{0, 1, 2, 3, 4, 5};
+        if (code == "zh-CN" || code == "zh-Hans") {
+            std::rotate(order.begin(), order.begin() + 1, order.begin() + 3);
+        } else if (code == "zh-TW" || code == "zh-Hant") {
+            std::rotate(order.begin(), order.begin() + 3, order.begin() + 4);
+        } else if (code == "ko") {
+            std::rotate(order.begin(), order.begin() + 4, order.begin() + 5);
+        }
+        auto count = static_cast<std::uint64_t>(order.size());
+        for (const auto& buffer : request.receive_buffers) {
+            count = std::min(count, buffer.size / sizeof(std::uint32_t));
+        }
+        std::array<std::uint32_t, kSharedFontCount> offsets{}, sizes{};
+        for (std::size_t i = 0; i < count; ++i) {
+            offsets[i] = fonts.entries[order[i]].offset;
+            sizes[i] = fonts.entries[order[i]].size;
+        }
+        const std::array outputs{std::span(order), std::span(offsets), std::span(sizes)};
+        for (std::size_t i = 0; i < outputs.size() && count != 0; ++i) {
+            if (!memory.Write(request.receive_buffers[i].address, std::as_bytes(outputs[i].first(count)))) {
+                return std::unexpected(kInvalidCurrentMemory);
+            }
+        }
+        return IpcReply{.payload = {1, static_cast<std::uint32_t>(count)}, .payload_words = 2};
+    }
+    if (request.payload_bytes != sizeof(std::uint32_t) || request.payload[0] >= kSharedFontCount) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (command == 0) {  // RequestLoad
+        return IpcReply{};
+    }
+    if (command == 1) {  // GetLoadState
+        return IpcReply{.payload = {1}, .payload_words = 1};
+    }
+    const auto& entry = Fonts().entries[request.payload[0]];
+    return IpcReply{.payload = {command == 2 ? entry.size : entry.offset}, .payload_words = 1};
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& request, GuestMemory& memory) {
@@ -1381,7 +1477,12 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         !(service == IpcService::kBinder && request.command == 0)) {
         return std::unexpected(kUnsupported);
     }
-    if (const auto& output = request.receive_buffer) {
+    const bool font_list = service == IpcService::kPlatformFonts && request.command == 5;
+    if (request.receive_count > 1 && !font_list) {
+        return std::unexpected(kUnsupported);
+    }
+    for (std::size_t i = 0; i < request.receive_count; ++i) {
+        const auto* output = &request.receive_buffers[i];
         const bool settings_receive = service == IpcService::kSettings &&
                                       request.command == kGetAvailableLanguageCodes2 &&
                                       output->mode == kMapAliasNormal;
@@ -1391,7 +1492,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         const bool display_receive = ((IsViApplication(service) && request.command == 2020) ||
                                       (service == IpcService::kBinder && request.command == 0)) &&
                                      output->mode == kMapAliasNormal;
-        if (!settings_receive && !storage_receive && !applet_receive && !display_receive) {
+        const bool font_receive = font_list && output->mode == kMapAliasNormal;
+        if (!settings_receive && !storage_receive && !applet_receive && !display_receive && !font_receive) {
             return std::unexpected(kUnsupported);
         }
         if (output->size != 0 &&
@@ -1399,6 +1501,12 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
              !memory.CanAccess(output->address, static_cast<std::size_t>(output->size), GuestAccess::kWrite) ||
              (output->address < address + sizeof(CommandBuffer) && address < output->address + output->size))) {
             return std::unexpected(kInvalidCurrentMemory);
+        }
+        for (const auto& prior : std::span(request.receive_buffers).first(i)) {
+            if (output->size && prior.size && prior.address < output->address + output->size &&
+                output->address < prior.address + prior.size) {
+                return std::unexpected(kInvalidArgument);
+            }
         }
     }
     switch (service) {
@@ -1467,6 +1575,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             return DispatchApplet(service, request);
         case IpcService::kHid:
             return DispatchHid(request, memory);
+        case IpcService::kPlatformFonts:
+            return DispatchFonts(request, memory);
         case IpcService::kHidResource: {
             if (request.command != 0) {  // GetSharedMemoryHandle
                 return IpcReply{.result = kUnknownCommand};
@@ -1479,6 +1589,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         }
         case IpcService::kHidSharedMemory:
         case IpcService::kTimeSharedMemory:
+        case IpcService::kFontSharedMemory:
         case IpcService::kIdleEvent:
         case IpcService::kAppletMessageEvent:
         case IpcService::kDisplayVsyncEvent:
@@ -1608,6 +1719,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             constexpr auto kEctxName = UINT64_C(0x77613a78746365);  // "ectx:aw"
             constexpr std::uint64_t kPctlName = 0x6c746370;  // "pctl"
             constexpr std::uint64_t kAccountName = 0x30753a636361;  // "acc:u0"
+            constexpr std::uint64_t kPlatformFontsName = 0x753a6c70;  // "pl:u"
             Connection connection;
             switch (name) {
                 case kSettingsName:
@@ -1651,6 +1763,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                     break;
                 case kAccountName:
                     connection = Open(IpcService::kAccount);
+                    break;
+                case kPlatformFontsName:
+                    connection = Open(IpcService::kPlatformFonts);
                     break;
                 case UINT64_C(0x733a6c746370):  // "pctl:s"
                 case UINT64_C(0x613a6c746370):  // "pctl:a"

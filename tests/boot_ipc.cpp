@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <span>
@@ -15,6 +17,7 @@
 #include "biwa/core/file.h"
 #include "biwa/nx/romfs_capture.h"
 #include "biwa/runtime/boot.h"
+#include "shared_fonts.h"
 #include "support/romfs_builder.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
@@ -78,6 +81,54 @@ auto BindReceive(std::array<std::uint32_t, N> packet, std::uint64_t address, std
 BiwaNsoResult Failure(std::string_view message) {
     std::cerr << message << '\n';
     return BIWA_NSO_HOST_CALLBACK_FAILED;
+}
+
+bool CheckFontOverrides(const std::filesystem::path& directory) {
+    using namespace biwa::runtime;
+    const auto& defaults = DefaultSharedFonts();
+    const auto& symbol = defaults.entries.back();
+    const auto ttf = std::span(defaults.image).subspan(symbol.offset, symbol.size);
+    if (ttf.size() % 4 != 0) {
+        return false;
+    }
+    const auto raw_path = directory / "standard.ttf";
+    const auto wrapped_path = directory / "korean.bfttf";
+    const auto absent = ReadSharedFontOverrides(directory);
+    if (!absent || *absent || !biwa::WriteFileAtomic(raw_path, ttf)) {
+        return false;
+    }
+    std::vector<std::uint32_t> wrapped(2 + ttf.size() / 4);
+    constexpr std::uint32_t key = 0x06186249;
+    wrapped[0] = 0x18029a7f;
+    wrapped[1] = std::byteswap(symbol.size) ^ key;
+    std::memcpy(wrapped.data() + 2, ttf.data(), ttf.size());
+    for (auto& word : wrapped) {
+        word ^= key;
+    }
+    if (!biwa::WriteFileAtomic(wrapped_path, std::as_bytes(std::span(wrapped)))) {
+        return false;
+    }
+    const auto fonts = ReadSharedFontOverrides(directory);
+    if (!fonts || !*fonts) {
+        return false;
+    }
+    for (const auto type : {0, 4}) {
+        const auto& entry = (*fonts)->entries[type];
+        if (!std::ranges::equal(std::span((*fonts)->image).subspan(entry.offset, entry.size), ttf)) {
+            return false;
+        }
+    }
+    const auto& original = defaults.entries[3];
+    const auto& retained = (*fonts)->entries[3];
+    if (!std::ranges::equal(std::span((*fonts)->image).subspan(retained.offset, retained.size),
+                            std::span(defaults.image).subspan(original.offset, original.size))) {
+        return false;
+    }
+    if (!biwa::WriteFileAtomic(wrapped_path, std::as_bytes(std::span(wrapped).first(3)))) {
+        return false;
+    }
+    const auto invalid = ReadSharedFontOverrides(directory);
+    return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
 }
 
 BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
@@ -270,6 +321,91 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !map_shared(0x14, clock_memory, 0x1000, 0, 0) || !with_handle(kCloseHandle, clock_memory, 0) ||
         !with_handle(kCloseHandle, time_service, 0)) {
         return Failure("The shared time page must expose consistent source IDs and a read-only wall clock");
+    }
+
+    auto get_fonts = kGetSet;
+    get_fonts[8] = 0x753a6c70;  // "pl:u"
+    if (!send(manager, get_fonts) || !moved()) {
+        return Failure("SM must open the platform font service");
+    }
+    const auto fonts = reply[3];
+    auto font = kMakeLanguage;
+    std::array<std::uint32_t, 6> offsets{}, sizes{};
+    for (std::uint32_t type = 0; type < sizes.size(); ++type) {
+        font[8] = type;
+        font[6] = 0;
+        if (!send(fonts, font) || !response(0)) {
+            return Failure("pl:u must accept RequestLoad for all six types");
+        }
+        font[6] = 1;
+        if (!send(fonts, font) || !response(0, 7) || reply[8] != 1) {
+            return Failure("pl:u must report loaded fonts");
+        }
+        font[6] = 2;
+        if (!send(fonts, font) || !response(0, 7) || reply[8] < 12) {
+            return Failure("pl:u must report a nonempty TrueType font");
+        }
+        sizes[type] = reply[8];
+        font[6] = 3;
+        if (!send(fonts, font) || !response(0, 7) || reply[8] < 8 || reply[8] + sizes[type] > 0x1100000 ||
+            (type > 0 && reply[8] - 8 < offsets[type - 1] + sizes[type - 1])) {
+            return Failure("pl:u font offsets must follow separate eight-byte headers");
+        }
+        offsets[type] = reply[8];
+    }
+    font[8] = 6;
+    if (!rejected(fonts, font, 0x1c01)) {
+        return Failure("pl:u must reject an out-of-range font type");
+    }
+    auto get_font_memory = kGetLanguage;
+    get_font_memory[6] = 4;
+    if (!send(fonts, get_font_memory) || !response(0, 0x80000004) || reply[2] != 2 || reply[3] == 0) {
+        return Failure("pl:u must copy a shared-memory handle");
+    }
+    const auto font_memory = reply[3];
+    if (!map_shared(0x13, font_memory, 0x1000, 1, 0xca01) ||
+        !map_shared(0x13, font_memory, 0x1100000, 3, 0xd801) ||
+        !map_shared(0x13, font_memory, 0x1100000, 1, 0)) {
+        return Failure("The font mapping must be 17 MiB and read-only");
+    }
+    for (std::size_t type = 0; type < sizes.size(); ++type) {
+        std::array<std::uint32_t, 3> header{};
+        const auto address = mapped_address + offsets[type] - 8;
+        if (!context->read(context->state, address, header.data(), sizeof(header)) ||
+            header != std::array{0x18029a7fu, std::byteswap(sizes[type] ^ 0x49621806u), 0x100u} ||
+            context->write(context->state, address, header.data(), sizeof(header))) {
+            return Failure("Shared font offsets must point at raw TrueType bytes in read-only memory");
+        }
+    }
+    std::array<std::uint32_t, 21> list{0x03000004, 10};
+    constexpr auto output_bytes = sizeof(sizes);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto address = cpu->sp - 0x100 + i * output_bytes;
+        const auto descriptor = BindReceive(std::array<std::uint32_t, 5>{}, address, output_bytes);
+        std::ranges::copy(std::span(descriptor).subspan(2), list.begin() + 2 + i * 3);
+    }
+    list[12] = kSfci;
+    list[14] = 5;
+    list[16] = 0x482d687a;  // "zh-Hans"
+    list[17] = 0x00736e61;
+    constexpr std::array<std::uint32_t, 6> priority{1, 2, 0, 3, 4, 5};
+    std::array<std::array<std::uint32_t, 6>, 3> metadata{};
+    if (!send(fonts, list) || !response(0, 8) || reply[8] != 1 || reply[9] != priority.size() ||
+        !context->read(context->state, cpu->sp - 0x100, metadata.data(), sizeof(metadata)) ||
+        metadata[0] != priority) {
+        return Failure("pl:u must write all three receive arrays and prioritize Simplified Chinese");
+    }
+    for (std::size_t i = 0; i < priority.size(); ++i) {
+        if (metadata[1][i] != offsets[priority[i]] || metadata[2][i] != sizes[priority[i]]) {
+            return Failure("pl:u priority offsets and sizes must agree with the per-font queries");
+        }
+    }
+    const auto bad_output = BindReceive(std::array<std::uint32_t, 5>{}, buffer, output_bytes);
+    std::ranges::copy(std::span(bad_output).subspan(2), list.begin() + 8);
+    if (!rejected(fonts, list, 0xd401) || !map_shared(0x14, font_memory, 0x1100000, 0, 0) ||
+        context->read(context->state, mapped_address, metadata.data(), sizeof(metadata)) ||
+        !with_handle(kCloseHandle, font_memory, 0) || !with_handle(kCloseHandle, fonts, 0)) {
+        return Failure("pl:u must reject an overlapping IPC output and remove the mapping on unmap");
     }
 
     auto get_account = kGetSet;
@@ -1063,6 +1199,18 @@ int main(int argc, char** argv) {
     if (argc != 3) {
         return 2;
     }
+    const std::filesystem::path font_dir = std::string(argv[2]) + ".fonts";
+    std::filesystem::create_directory(font_dir);
+    std::filesystem::remove(font_dir / "standard.ttf");
+    std::filesystem::remove(font_dir / "korean.bfttf");
+    const bool valid_fonts = CheckFontOverrides(font_dir);
+    std::filesystem::remove(font_dir / "standard.ttf");
+    std::filesystem::remove(font_dir / "korean.bfttf");
+    std::filesystem::remove(font_dir);
+    if (!valid_fonts) {
+        std::cerr << "Shared font overrides must load raw TTF and BFTTF, preserving unspecified faces\n";
+        return 1;
+    }
     const BiwaNsoBlock entry{0, ExerciseIpc};
     auto program = biwa_nso_program;
     program.blocks = &entry;
@@ -1074,12 +1222,14 @@ int main(int argc, char** argv) {
     std::ostringstream trace;
     for (int run = 0; run < 2; ++run) {
         options.trace_output = run == 0 ? &trace : nullptr;
+        options.fastmem = run == 1;
         const auto boot = biwa::runtime::BootNso(argv[1], program, options);
         if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
             std::cerr << "The IPC sequence must reach ExitProcess\n";
             return 1;
         }
     }
+    options.fastmem = false;
     if (!CheckIpcTrace(trace.str())) {
         std::cerr << "The IPC trace must identify missing services and domain commands\n";
         return 1;

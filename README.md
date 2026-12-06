@@ -96,7 +96,7 @@ The boot fixture exercises checked AArch64 stack pairs, signed literal loads, re
 
 ## Build and test
 
-Use CMake 3.28 or newer, Python 3, and Clang with a C++23 standard library. On first configure, CMake fetches pinned LZ4, Mbed TLS, nlohmann/json, and Vulkan headers. On Windows, put Ninja and the x64 UCRT [llvm-mingw toolchain](https://github.com/mstorsjo/llvm-mingw) on PATH.
+Use CMake 3.28 or newer, Python 3, and Clang 19 or newer with a C++23 standard library. On first configure, CMake fetches pinned LZ4, Mbed TLS, nlohmann/json, and Vulkan headers. On Windows, put Ninja and the x64 UCRT [llvm-mingw toolchain](https://github.com/mstorsjo/llvm-mingw) on PATH.
 
 ```powershell
 cmake -S . -B build/win -G Ninja -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++

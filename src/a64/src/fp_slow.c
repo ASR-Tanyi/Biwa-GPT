@@ -123,9 +123,9 @@ SemVector biwa_fp_from_integer_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, ui
 }
 
 uint64_t biwa_fp_to_integer_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, SemVector value, unsigned rounding,
-                                 unsigned bits, bool is_unsigned) {
+                                 unsigned bits, bool is_unsigned, unsigned fractional_bits) {
     BiwaCpu fp = {.fpcr = fpcr};
-    const uint64_t result = sem_fp_to_int(&fp, dbl, sem_vector_extract(value, dbl ? 3 : 2, 0), 0,
+    const uint64_t result = sem_fp_to_int(&fp, dbl, sem_vector_extract(value, dbl ? 3 : 2, 0), fractional_bits,
                                           rounding, bits, is_unsigned);
     *fpsr |= fp.fpsr;
     return result;

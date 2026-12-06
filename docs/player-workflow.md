@@ -97,7 +97,22 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 
 With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 768 MiB. `GetInfo` reports a 1.5 GiB heap region, and `SetHeapSize` can grow the initial heap within that region using the backing budget it shares with committed SDK alias pages.
 
-With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. With the shader directory captured, the replay initializes the display textures, clears and blits a 1280×720 R11G11B10 float target, and submits an indexed draw using the title's translated vertex and fragment shaders. It presents three startup images and uploads a 32×32×32 RGBA8 texture. Boot currently stops when the SDK opens `pl:u` for system shared fonts. Use the raw RomFS or a startup capture for the matching revision.
+With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. With the shader directory captured, the replay initializes the display textures, clears and blits a 1280×720 R11G11B10 float target, and submits an indexed draw using the title's translated vertex and fragment shaders. It presents three black startup images, uploads a 32×32×32 RGBA8 texture, and initializes its fonts. Boot currently stops when the SDK opens `audren:u` to query the audio renderer work-buffer size. Use the raw RomFS or a startup capture for the matching revision.
+
+### Override the shared fonts
+
+The executable embeds open-source shared fonts. Install your own dumped font files in the play folder's `data/fonts/` directory or pass `--shared-fonts <directory>`. Each slot accepts a TrueType file or a BFTTF from a decrypted firmware archive. Biwa tries `.ttf` before `.bfttf` and uses its bundled substitution for any missing slot.
+
+| Font type | Filename without extension |
+| --- | --- |
+| 0 Standard | `standard` |
+| 1 Chinese Simplified | `chinese-simplified` |
+| 2 Extended Chinese Simplified | `chinese-simplified-extended` |
+| 3 Chinese Traditional | `chinese-traditional` |
+| 4 Korean | `korean` |
+| 5 Nintendo Extended | `nintendo-extended` |
+
+To use the Switch controller glyphs while keeping the bundled text face, place `nintendo-extended.ttf` or `nintendo-extended.bfttf` in the selected directory. The six faces together must fit inside the 17 MiB shared-memory region.
 
 ### Share a RomFS startup capture
 

@@ -29,7 +29,8 @@ add_executable(biwa_boot_runtime_test boot_runtime.cpp)
 target_link_libraries(biwa_boot_runtime_test PRIVATE biwa_boot_fixture biwa_peer_fixture biwa_boot)
 
 add_executable(biwa_boot_ipc_test boot_ipc.cpp)
-target_include_directories(biwa_boot_ipc_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(biwa_boot_ipc_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/src/runtime/src")
 target_link_libraries(biwa_boot_ipc_test PRIVATE biwa_boot_fixture biwa_boot biwa_nx)
 
 add_executable(biwa_fastmem_test fastmem.cpp)

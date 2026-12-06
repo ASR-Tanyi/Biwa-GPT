@@ -1126,13 +1126,18 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
         case Op::FCVTMS_float:
         case Op::FCVTMU_float:
         case Op::FCVTZS_float_int:
-        case Op::FCVTZU_float_int: {
-            if (type > 1) {
+        case Op::FCVTZU_float_int:
+        case Op::FCVTZS_float_fix:
+        case Op::FCVTZU_float_fix: {
+            const unsigned bits = (word >> 31) ? 64u : 32u;
+            const bool fixed = op == Op::FCVTZS_float_fix || op == Op::FCVTZU_float_fix;
+            const unsigned fractional_bits = fixed ? 64 - ((word >> 10) & 63u) : 0;
+            if (type > 1 || fractional_bits > bits) {
                 return Lowered::kUndefined;
             }
             const unsigned rounding = (word & (1u << 18)) ? SEM_ROUND_AWAY : (word >> 19) & 3;
             const auto value = b.FpCall(BIWA_SEM(biwa_fp_to_integer_exact), biwa_fp_to_integer_exact, dbl, b.ReadV(n),
-                                        rounding, (word >> 31) ? 64u : 32u, ((word >> 16) & 1) != 0);
+                                        rounding, bits, ((word >> 16) & 1) != 0, fractional_bits);
             if (d == 31) {
                 b.Discard(value);
             } else {
