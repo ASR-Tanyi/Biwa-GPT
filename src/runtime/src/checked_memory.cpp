@@ -85,6 +85,24 @@ struct CheckedMemoryBackend : RegisterBackend {
         Write(address.bits, data.data(), 2 * bytes);
     }
 
+    std::array<Vector, 4> LoadVectors(Value address, unsigned bytes, unsigned count) {
+        std::array<std::byte, 64> data{};
+        Read(address.bits, data.data(), count * bytes);
+        std::array<Vector, 4> values{};
+        for (unsigned i = 0; i < count; ++i) {
+            values[i] = sem_vector_from_bytes(data.data() + i * bytes, bytes);
+        }
+        return values;
+    }
+
+    void StoreVectors(Value address, unsigned bytes, unsigned count, const std::array<Vector, 4>& values) {
+        std::array<std::byte, 64> data;
+        for (unsigned i = 0; i < count; ++i) {
+            std::memcpy(data.data() + i * bytes, &values[i], bytes);
+        }
+        Write(address.bits, data.data(), count * bytes);
+    }
+
     void Zero(Value address, unsigned bytes) {
         const std::array<std::byte, SEM_DC_ZVA_BYTES> zeros{};
         Write(address.bits, zeros.data(), bytes);

@@ -58,7 +58,7 @@
           "module": "main",
           "offset": "0x360ad8",
           "expected": ["0x926ba900"],
-          "replacement": ["0xd2a20000"]
+          "replacement": ["0xd2a60000"]
         }
       ],
       "runtime": {

@@ -1760,71 +1760,75 @@ static inline void sem_ins(BiwaCpu* cpu, unsigned esize, unsigned d, unsigned in
 }
 
 /* EXT: bytes `index` onwards of Vm:Vn (Vn low), 8 or 16 of them. */
-static inline void sem_ext(BiwaCpu* cpu, bool q, unsigned d, unsigned n, unsigned m, unsigned index) {
-    const SemVec lo = sem_vread(cpu, n);
-    const SemVec hi = sem_vread(cpu, m);
+static inline SemVector sem_vector_ext(bool q, unsigned index, SemVector lo, SemVector hi) {
     const unsigned bytes = q ? 16 : 8;
-    SemVec r = {{0}};
+    SemVector result = {0, 0};
     for (unsigned i = 0; i < bytes; ++i) {
         const unsigned k = index + i;
-        r.b[i] = k < bytes ? lo.b[k] : hi.b[k - bytes];
+        const uint64_t value = k < bytes ? sem_vector_extract(lo, 0, k) : sem_vector_extract(hi, 0, k - bytes);
+        result = sem_vector_insert(result, 0, i, value);
     }
-    sem_vwrite(cpu, d, &r, q);
+    return result;
 }
 
-/* TBL and TBX: bytes of the table Vn.. (`regs` registers, wrapping at 31) picked by the bytes of Vm;
-   an index past the table gives 0 (TBL) or keeps Vd's byte (TBX). */
-static inline void sem_tbl(BiwaCpu* cpu, bool q, bool tbx, unsigned d, unsigned n, unsigned regs, unsigned m) {
-    uint8_t table[64];
-    for (unsigned r = 0; r < regs; ++r) {
-        for (unsigned i = 0; i < 16; ++i) {
-            table[r * 16 + i] = cpu->v[(n + r) % 32][i];
-        }
-    }
-    const SemVec indices = sem_vread(cpu, m);
-    SemVec r = sem_vread(cpu, d);
+/* TBL and TBX use zero or the old destination for bytes outside the selected table. */
+static inline SemVector sem_vector_table(bool q, unsigned regs, SemVector indices, SemVector fallback,
+                                         SemVector a, SemVector b, SemVector c, SemVector d) {
+    const SemVector table[] = {a, b, c, d};
+    SemVector result = {0, 0};
     for (unsigned i = 0; i < (q ? 16u : 8u); ++i) {
-        const unsigned k = indices.b[i];
-        if (k < regs * 16) {
-            r.b[i] = table[k];
-        } else if (!tbx) {
-            r.b[i] = 0;
-        }
+        const unsigned k = (unsigned)sem_vector_extract(indices, 0, i);
+        const uint64_t value = k < regs * 16 ? sem_vector_extract(table[k / 16], 0, k % 16)
+                                             : sem_vector_extract(fallback, 0, i);
+        result = sem_vector_insert(result, 0, i, value);
     }
-    sem_vwrite(cpu, d, &r, q);
+    return result;
 }
 
 enum { SEM_UZP1, SEM_UZP2, SEM_TRN1, SEM_TRN2, SEM_ZIP1, SEM_ZIP2 };
 
 /* UZP1/2, TRN1/2, ZIP1/2. */
-static inline void sem_permute(BiwaCpu* cpu, unsigned op, bool q, unsigned esize, unsigned d, unsigned n, unsigned m) {
-    const SemVec a = sem_vread(cpu, n);
-    const SemVec b = sem_vread(cpu, m);
-    const unsigned lanes = (q ? 16 : 8) / esize;
+static inline SemVector sem_vector_permute(unsigned op, bool q, unsigned size, SemVector a, SemVector b) {
+    const unsigned lanes = (q ? 16u : 8u) >> size;
     const unsigned part = op == SEM_UZP2 || op == SEM_TRN2 || op == SEM_ZIP2 ? 1 : 0;
-    SemVec r = {{0}};
+    SemVector r = {0, 0};
     for (unsigned i = 0; i < lanes; ++i) {
         uint64_t x = 0;
         switch (op) {
             case SEM_UZP1:
             case SEM_UZP2: {
                 const unsigned k = 2 * i + part; /* of the concatenation Vm:Vn */
-                x = k < lanes ? sem_lane(&a, k, esize) : sem_lane(&b, k - lanes, esize);
+                x = k < lanes ? sem_vector_extract(a, size, k) : sem_vector_extract(b, size, k - lanes);
                 break;
             }
             case SEM_TRN1:
             case SEM_TRN2:
-                x = (i & 1) == 0 ? sem_lane(&a, (i & ~1u) + part, esize) : sem_lane(&b, (i & ~1u) + part, esize);
+                x = (i & 1) == 0 ? sem_vector_extract(a, size, (i & ~1u) + part) : sem_vector_extract(b, size, (i & ~1u) + part);
                 break;
             default: {
                 const unsigned k = part * lanes / 2 + i / 2;
-                x = (i & 1) == 0 ? sem_lane(&a, k, esize) : sem_lane(&b, k, esize);
+                x = (i & 1) == 0 ? sem_vector_extract(a, size, k) : sem_vector_extract(b, size, k);
                 break;
             }
         }
-        sem_set_lane(&r, i, esize, x);
+        r = sem_vector_insert(r, size, i, x);
     }
-    sem_vwrite(cpu, d, &r, q);
+    return r;
+}
+
+/* The output register in an LD4 / ST4 transpose of four vectors. */
+static inline SemVector sem_vector_structure4(bool load, bool q, unsigned size, unsigned output,
+                                               SemVector a, SemVector b, SemVector c, SemVector d) {
+    const SemVector input[] = {a, b, c, d};
+    const unsigned lanes = (q ? 16u : 8u) >> size;
+    SemVector value = {0, 0};
+    for (unsigned lane = 0; lane < lanes; ++lane) {
+        const unsigned index = load ? lane * 4 + output : output * lanes + lane;
+        const unsigned source = load ? index / lanes : index % 4;
+        const unsigned element = load ? index % lanes : index / 4;
+        value = sem_vector_insert(value, size, lane, sem_vector_extract(input[source], size, element));
+    }
+    return value;
 }
 
 /* AdvSIMDExpandImm: the 64-bit pattern of MOVI, MVNI, ORR, BIC and FMOV (vector, immediate). */

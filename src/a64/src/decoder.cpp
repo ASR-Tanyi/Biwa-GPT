@@ -199,6 +199,16 @@ VectorMemoryForm ClassifyVectorMemory(Op op) {
         case Op::STNP_LDNP_fpsimd:
         case Op::STP_LDP_fpsimd:
             return VectorMemoryForm::kPair;
+        case Op::LDx_mult_1:
+        case Op::LDx_mult_2:
+        case Op::STx_mult_1:
+        case Op::STx_mult_2:
+            return VectorMemoryForm::kStructures;
+        case Op::LD1_sngl_1:
+        case Op::LD1_sngl_2:
+        case Op::ST1_sngl_1:
+        case Op::ST1_sngl_2:
+            return VectorMemoryForm::kLane;
         default:
             return VectorMemoryForm::kOther;
     }

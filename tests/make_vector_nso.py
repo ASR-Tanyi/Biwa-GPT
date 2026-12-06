@@ -78,6 +78,14 @@ def vector_words(rng):
                        | (cmode << 12) | ((imm & 31) << 5) | rng.randrange(32))
 
 
+    for q in range(2):
+        for index in range(8 << q):
+            yield 0x2E000000 | (q << 30) | (4 << 16) | (index << 11) | (4 << 5) | 4
+        for last in range(4):
+            for extend in range(2):
+                yield (0x0E000000 | (q << 30) | (31 << 16) | (last << 13)
+                       | (extend << 12) | (31 << 5) | 31)
+
 def code_registers(rng, sample):
     d = rng.choice([reg for reg in range(32) if reg != 27])
     n = rng.randrange(32)
@@ -122,6 +130,24 @@ def memory_words(rng):
         yield 0xD50B7420 | reg  # DC ZVA
     yield 0xD53B00E7            # MRS X7, DCZID_EL0
 
+    for size in range(4):
+        for lane in range(16 >> size):
+            index = lane << size
+            form = 0x0D000000 | ((index & 8) << 27) | ((index & 7) << 10)
+            form |= (min(size, 2) << 14) | ((size == 3) << 10)
+            for load in range(2):
+                yield form | (load << 22) | rng.choice((0, 0x9f0000, 0x850000)) | (1 << 5) | 31
+
+    for q in range(2):
+        for size in range(3 + q):
+            for load in range(2):
+                for post in (0, 0x9f0000, 0x850000):
+                    for opcode in (0, 8):
+                        yield (0x0C000000 | (q << 30) | (load << 22) | post | (opcode << 12)
+                               | (size << 10) | (1 << 5) | 31)
+            for form in (0x0e001800, 0x0e005800, 0x0e002800, 0x0e006800, 0x0e003800, 0x0e007800):
+                yield form | (q << 30) | (size << 22) | (4 << 16) | (3 << 5) | 4
+
 
 def fp_words(rng):
     for dbl in range(2):
@@ -143,10 +169,10 @@ def fp_words(rng):
                 for sample in range(4):
                     d, n = code_registers(rng, sample)
                     yield 0x1E200000 | (opc << 16) | (sf << 31) | (dbl << 22) | (n << 5) | d
-    # FADD, FSUB, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, FABD, then register compares.
+    # Arithmetic, then register compares.
     scalar = (0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800,
               0x1E204800, 0x1E205800, 0x1E206800, 0x1E207800,
-              0x7EA0D400, 0x5E20E400, 0x7E20E400, 0x7EA0E400)
+              0x1E208800, 0x7EA0D400, 0x5E20E400, 0x7E20E400, 0x7EA0E400)
     packed = (0x0E20D400, 0x0EA0D400, 0x2E20DC00, 0x2E20FC00,
               0x0E20F400, 0x0EA0F400, 0x0E20C400, 0x0EA0C400,
               0x2EA0D400, 0x0E20E400, 0x2E20E400, 0x2EA0E400)
@@ -183,6 +209,31 @@ def fp_words(rng):
             for sample in range(4):
                 d, n = code_registers(rng, sample)
                 yield 0x0E216800 | (q << 30) | (dbl << 22) | (n << 5) | d
+    for form in (0x5E21D800, 0x7E21D800):  # Scalar SIMD SCVTF/UCVTF.
+        for dbl in range(2):
+            for sample in range(5):
+                d, n = code_registers(rng, sample)
+                yield form | (dbl << 22) | (n << 5) | d
+    for dbl in range(2):
+        for sample, predicate in enumerate((0, 1, 10, 12, 14)):
+            d, n = code_registers(rng, sample)
+            m = d if sample % 2 else n
+            yield 0x1E21C000 | (dbl << 22) | (n << 5) | d
+            yield 0x1E214000 | (dbl << 22) | (n << 5) | d
+            yield 0x1E20C000 | (dbl << 22) | (n << 5) | d
+            yield 0x1E200C00 | (dbl << 22) | (m << 16) | (predicate << 12) | (n << 5) | d
+    for dbl in range(2):
+        for mode in (0, 1, 2, 3, 4, 6, 7):
+            for sample in range(3):
+                d, n = code_registers(rng, sample)
+                yield 0x1E244000 | (dbl << 22) | (mode << 15) | (n << 5) | d
+    for q, dbl in ((0, 0), (1, 0), (1, 1)):
+        for sample in range(5):
+            d, n = code_registers(rng, sample)
+            m = d if sample % 2 else n
+            for form in (0x0E20CC00, 0x0EA0CC00, 0x2E20D400, 0x0EA0FC00):
+                yield form | (q << 30) | (dbl << 22) | (m << 16) | (n << 5) | d
+            yield 0x2EA1D800 | (q << 30) | (dbl << 22) | (n << 5) | d
     yield from (0xD53B4402, 0xD53B4422, 0xD51B4402, 0xD51B4422)  # MRS/MSR FPCR and FPSR.
 
 

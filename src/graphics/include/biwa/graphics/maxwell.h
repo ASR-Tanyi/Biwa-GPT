@@ -18,14 +18,25 @@ struct MaxwellShader {
     ShaderStage stage;
     std::vector<std::uint32_t> spirv;
     bool reads_base_instance;
+    bool reads_frame_height;
 };
+
+struct DriverConstants {
+    std::uint32_t base_instance;
+    std::uint32_t frame_height;
+};
+static_assert(sizeof(DriverConstants) == 8);
 
 inline constexpr std::size_t kMaxwellHeaderSize = 0x50;
 inline constexpr std::uint32_t kDriverBaseInstanceOffset = 0x644;
 inline constexpr std::uint32_t kMaxwellZeroToOneDepthSpecId = 0;
 
+// Identifies a supported graphics stage from its header without translating its code.
+Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image);
+
 // Accepts a Maxwell Shader Program Header followed by scheduled instructions.
 // Reports unsupported stages, instructions, and resource accesses at translation time.
-Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image);
+Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
+                                       std::span<const std::byte> constants = {});
 
 }  // namespace biwa::graphics

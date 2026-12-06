@@ -50,18 +50,47 @@ struct FrameRect {
     std::uint32_t height;
 };
 
+struct FrameViewport {
+    float x;
+    float y;
+    float width;
+    float height;
+};
+
+struct FrameStencilValues {
+    std::uint32_t compare_mask = 0xff;
+    std::uint32_t write_mask = 0xff;
+    std::uint32_t reference = 0;
+};
+
+struct FrameDepthBias {
+    float factor = 0.f;
+    float units = 0.f;
+    float clamp = 0.f;
+};
+
 struct FrameRasterState {
-    std::optional<FrameRect> viewport;
+    std::optional<FrameViewport> viewport;
     std::optional<FrameRect> scissor;
+    std::array<float, 2> depth_range{0.f, 1.f};
     std::uint8_t cull_face = 0;
     bool counter_clockwise = true;
     std::uint8_t primitive = 4;
+    std::optional<FrameDepthBias> depth_bias;
+    bool depth_clamp = false;
+    bool rasterizer_discard = false;
+    bool sample_enabled = true;
     bool depth_test = false;
     bool depth_write = true;
     std::uint8_t depth_compare = 2;
     bool stencil_test = false;
     std::array<std::uint16_t, 2> stencil{0x1118, 0x1118};
+    std::array<FrameStencilValues, 2> stencil_values{};
 };
+
+constexpr bool IsSupportedBlendFactor(std::uint8_t value) {
+    return (value >= 1 && value <= 11) || (value >= 0x61 && value <= 0x64);
+}
 
 struct FrameColorState {
     // Factors and equations retain their NVN enum values.
@@ -70,6 +99,13 @@ struct FrameColorState {
     std::array<std::uint8_t, 4> factors{2, 1, 2, 1};
     std::array<std::uint8_t, 2> equations{1, 1};
     bool operator==(const FrameColorState&) const = default;
+};
+
+struct FrameIndices {
+    std::size_t offset;
+    std::uint32_t count;
+    std::int32_t base_vertex;
+    std::uint8_t index_size;
 };
 
 struct FrameDraw {
@@ -81,12 +117,27 @@ struct FrameDraw {
     std::uint32_t instance_count = 1;
     FrameRasterState raster{};
     FrameColorState color{};
+    FrameClearColor blend_constants{};
+    std::optional<FrameIndices> indices;
     bool zero_to_one_depth = false;
 };
 
 struct FramePixels {
     Rgba8 center;
     Rgba8 corner;
+};
+
+struct FrameDepthTarget {
+    std::uint64_t texture;
+    FrameExtent extent;
+    bool operator==(const FrameDepthTarget&) const = default;
+};
+
+struct FrameDepthClear {
+    FrameDepthTarget target;
+    std::optional<float> depth;
+    std::optional<std::uint8_t> stencil;
+    std::optional<FrameRect> scissor;
 };
 
 struct FramePass {
@@ -97,6 +148,7 @@ struct FramePass {
     std::optional<FrameClearColor> clear;
     std::size_t first_draw = 0;
     std::size_t draw_count = 0;
+    std::optional<FrameDepthTarget> depth;
 };
 
 struct FrameCopyRegion {
@@ -114,7 +166,7 @@ struct FrameCopy {
 };
 
 struct FrameBarrier {};
-using FrameCommand = std::variant<FramePass, FrameCopy, FrameBarrier>;
+using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier>;
 
 class VulkanFrame {
    public:
@@ -138,6 +190,8 @@ class VulkanFrame {
                                                     std::optional<FrameColorFormat> view_format = {});
     Status SubmitCommands(std::span<const FrameCommand> commands, std::span<const std::byte> vertices,
                            std::span<const FrameDraw> draws);
+    Status UploadVolume(std::uint64_t texture, FrameExtent extent, std::uint32_t depth,
+                        std::span<const std::byte> rgba8);
     Result<std::optional<FramePixels>> PresentTexture(std::uint64_t texture, std::uint64_t window = 0,
                                                       std::uint32_t preferred_images = 2);
     void ReleaseTexture(std::uint64_t texture);

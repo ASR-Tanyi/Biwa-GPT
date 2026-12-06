@@ -89,6 +89,7 @@ struct VulkanLibrary {
     F(CmdPipelineBarrier)        \
     F(CmdClearColorImage)        \
     F(CmdCopyImageToBuffer)       \
+    F(CmdCopyBufferToImage)       \
     F(CmdCopyImage)               \
     F(CmdBlitImage)               \
     F(CmdCopyBuffer)              \
@@ -108,19 +109,29 @@ struct VulkanLibrary {
     F(DestroyPipeline)           \
     F(CmdBeginRendering)         \
     F(CmdEndRendering)           \
+    F(CmdClearAttachments)       \
     F(CmdBindPipeline)           \
     F(CmdBindDescriptorSets)     \
     F(CmdSetViewport)            \
     F(CmdSetScissor)             \
+    F(CmdSetBlendConstants)      \
     F(CmdSetCullMode)            \
     F(CmdSetFrontFace)           \
     F(CmdSetPrimitiveTopology)  \
+    F(CmdSetRasterizerDiscardEnable) \
+    F(CmdSetDepthBiasEnable)     \
+    F(CmdSetDepthBias)           \
     F(CmdSetDepthTestEnable)     \
     F(CmdSetDepthWriteEnable)    \
     F(CmdSetDepthCompareOp)      \
     F(CmdSetStencilTestEnable)   \
     F(CmdSetStencilOp)           \
+    F(CmdSetStencilCompareMask)  \
+    F(CmdSetStencilWriteMask)    \
+    F(CmdSetStencilReference)    \
     F(CmdBindVertexBuffers)      \
+    F(CmdBindIndexBuffer)        \
+    F(CmdDrawIndexed)            \
     F(CmdDraw)
 
 #ifdef _WIN32

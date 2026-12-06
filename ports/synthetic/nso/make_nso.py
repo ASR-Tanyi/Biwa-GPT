@@ -373,7 +373,7 @@ def build_peer_nso():
     return pack_nso(text, rodata, data, rodata_base, base, 0, bytes(reversed(range(32))))
 
 
-def build_frame_nso(shaders=None):
+def build_frame_nso(shaders=None, shader_constants=None):
     rodata_base, data_base = 0x1000, 0x2000
     device_builder, queue_builder, pool_builder = 0x2100, 0x2140, 0x2180
     texture_builder, window_builder = 0x21C0, 0x2240
@@ -390,7 +390,7 @@ def build_frame_nso(shaders=None):
     vertex_bytes = len(positions) * stride
     bootstrap, fail = 0xF00, 0xEF0
     shader_pool, program, shader_storage = 0x8440, 0x8540, 0xD000
-    shader_data, control_base = 0x2340, 0xE000
+    shader_data, shader_data_ext, control_base = 0x2340, 0x2380, 0xE000
     attrib, attrib_copy, stream, stream_copy = 0x2360, 0x2364, 0x2368, 0x2370
 
     code = {0: 0x14000010, bootstrap: 0xD65F03C0, fail: 0xD41FFFE1, fail + 4: 0xD65F03C0}
@@ -490,16 +490,21 @@ def build_frame_nso(shaders=None):
         cbz(0, fail)
         for i in range(len(shaders)):
             if i:
-                emit(0x91040000)  # add x0, x0, #0x100
+                emit(0x91080000)  # add x0, x0, #0x200
             adr(2, shader_data + 16 * i)
             adr(3, control_base + 0x880 * i)
+            emit(0xA9000C40)  # stp x0, x3, [x2]
+            adr(2, shader_data_ext + 24 * i)
             emit(0xA9000C40)  # stp x0, x3, [x2]
         initialize("Program", program, device)
         call("nvnProgramSetShaders", ((0, program), (2, shader_data)), ((1, len(shaders)),))
         cbz(0, fail)
 
-        # The translator must own the code and control data when SetShaders returns.
-        for address in (shader_storage, shader_storage + 0x100, control_base, control_base + 0x880, shader_data):
+        call("nvnProgramSetShadersExt", ((0, program), (2, shader_data_ext)), ((1, len(shaders)),))
+        cbz(0, fail)
+
+        # The renderer retains the code and control data after SetShaders returns.
+        for address in (shader_storage, shader_storage + 0x200, control_base, control_base + 0x880, shader_data, shader_data_ext):
             adr(2, address)
             emit(0xF900005F)  # str xzr, [x2]
         call("nvnMemoryPoolFinalize", ((0, shader_pool),))
@@ -645,13 +650,17 @@ def build_frame_nso(shaders=None):
                          0, y, 224, 48, 16, 255)
     if shaders:
         for i, shader in enumerate(shaders):
-            code_start = shader_storage - extra_base + 0x100 * i
-            assert len(shader) <= 0x100
-            extra_data[code_start:code_start + len(shader)] = shader
+            code_start = shader_storage - extra_base + 0x200 * i
+            constants = shader_constants[i] if shader_constants else b""
+            image = shader + constants
+            assert len(image) <= 0x200
+            extra_data[code_start:code_start + len(image)] = image
             control = control_base - extra_base + 0x880 * i
             struct.pack_into("<I", extra_data, control, 0x98761234)
             struct.pack_into("<I", extra_data, control + 0x20, 0x880)
-            struct.pack_into("<I", extra_data, control + 0x704, len(shader))
+            if constants:
+                struct.pack_into("<I", extra_data, control + 0x700, len(shader))
+            struct.pack_into("<I", extra_data, control + 0x704, len(image))
     build_id = bytes([7 if shaders else 6]) + bytes(range(1, 32))
     return build_nso(code, bootstrap + 4, rodata, extra_data, rodata_base, data_base, build_id)
 

@@ -79,6 +79,26 @@ struct MemoryWriter : a64::CallWriter {
         Access("BIWA_MEM_STORE", address, "mem_value", 2 * bytes);
     }
 
+    std::array<Vector, 4> LoadVectors(const Value& address, unsigned bytes, unsigned count) {
+        text += std::format("uint8_t mem_value[{}];\n", count * bytes);
+        Access("BIWA_MEM_LOAD", address, "mem_value", count * bytes);
+        std::array<Vector, 4> values{};
+        for (unsigned i = 0; i < count; ++i) {
+            values[i] = {std::format("sem_vector_from_bytes(mem_value + {}, {})", i * bytes, bytes), "SemVector"};
+        }
+        return values;
+    }
+
+    void StoreVectors(const Value& address, unsigned bytes, unsigned count, const std::array<Vector, 4>& values) {
+        text += std::format("uint8_t mem_value[{}];\n", count * bytes);
+        for (unsigned i = 0; i < count; ++i) {
+            text += std::format("const SemVector mem_reg{} = {};\n"
+                                "__builtin_memcpy(mem_value + {}, &mem_reg{}, {});\n",
+                                i, values[i].text, i * bytes, i, bytes);
+        }
+        Access("BIWA_MEM_STORE", address, "mem_value", count * bytes);
+    }
+
     void Zero(const Value& address, unsigned bytes) {
         text += std::format("const uint8_t zeros[{}] = {{0}};\n", bytes);
         Access("BIWA_MEM_STORE", address, "zeros", bytes);

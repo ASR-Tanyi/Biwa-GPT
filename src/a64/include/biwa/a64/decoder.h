@@ -57,7 +57,7 @@ const OpInfo& Info(Op op);
 enum class GeneralMemoryForm { kOther, kHint, kLiteral, kImmediate, kRegisterOffset, kPair };
 GeneralMemoryForm ClassifyGeneralMemory(Op op);
 
-enum class VectorMemoryForm { kOther, kLiteral, kImmediate, kRegisterOffset, kPair };
+enum class VectorMemoryForm { kOther, kLiteral, kImmediate, kRegisterOffset, kPair, kStructures, kLane };
 VectorMemoryForm ClassifyVectorMemory(Op op);
 
 enum class OrderedMemoryForm {

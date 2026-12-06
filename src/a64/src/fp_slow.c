@@ -51,6 +51,53 @@ SemVector biwa_fp_convert_exact(uint32_t fpcr, uint32_t* fpsr, unsigned from, un
     return result;
 }
 
+SemVector biwa_fp_round_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned rounding, bool current,
+                              bool exact, SemVector a) {
+    BiwaCpu fp = {.fpcr = fpcr};
+    const uint64_t bits = sem_vector_extract(a, dbl ? 3 : 2, 0);
+    const uint64_t result = sem_fp_round_int(&fp, dbl, bits, current ? sem_fp_rounding(&fp) : rounding, exact);
+    *fpsr |= fp.fpsr;
+    return sem_vector_halves(result, 0);
+}
+
+SemVector biwa_fp_sqrt_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, SemVector a) {
+    const BiwaFpEnvironment caller = biwa_fp_save();
+    BiwaCpu fp = {.fpcr = fpcr};
+    sem_fp_enter(&fp);
+    const uint64_t result = sem_fp_sqrt(&fp, dbl, sem_vector_extract(a, dbl ? 3 : 2, 0));
+    finish_exact(&fp, fpsr, &caller);
+    return sem_vector_halves(result, 0);
+}
+
+SemVector biwa_fp_rsqrt_estimate_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned lanes, SemVector a) {
+    BiwaCpu fp = {.fpcr = fpcr};
+    const unsigned size = dbl ? 3 : 2;
+    SemVector result = {0, 0};
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t bits = sem_fp_rsqrt_estimate(&fp, dbl, sem_vector_extract(a, size, i));
+        result = sem_vector_insert(result, size, i, bits);
+    }
+    *fpsr |= fp.fpsr;
+    return result;
+}
+
+SemVector biwa_fp_accumulate_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned lanes, bool subtract,
+                                   SemVector a, SemVector b, SemVector accumulator) {
+    const BiwaFpEnvironment caller = biwa_fp_save();
+    BiwaCpu fp = {.fpcr = fpcr};
+    sem_fp_enter(&fp);
+    const unsigned size = dbl ? 3 : 2;
+    const unsigned op = subtract ? SEM_VF_MLS : SEM_VF_MLA;
+    SemVector result = {0, 0};
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t bits = sem_fp3_lane(&fp, op, dbl, sem_vector_extract(a, size, i),
+                                           sem_vector_extract(b, size, i), sem_vector_extract(accumulator, size, i));
+        result = sem_vector_insert(result, size, i, bits);
+    }
+    finish_exact(&fp, fpsr, &caller);
+    return result;
+}
+
 SemVector biwa_fp_fma_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, bool negate_product, bool negate_addend,
                            SemVector n, SemVector m, SemVector a) {
     const BiwaFpEnvironment caller = biwa_fp_save();

@@ -766,13 +766,19 @@ StepResult SimdPermute(BiwaCpu& cpu, Op op, std::uint32_t word) {
             if (!q && index > 7) {
                 return StepResult::kUndefined;
             }
-            sem_ext(&cpu, q, d, n, m, index);
+            sem_write_v(&cpu, d, sem_vector_ext(q, index, sem_read_v(&cpu, n), sem_read_v(&cpu, m)));
             return StepResult::kOk;
         }
         case Op::TBL:
-        case Op::TBX:
-            sem_tbl(&cpu, q, op == Op::TBX, d, n, ((word >> 13) & 3) + 1, m);
+        case Op::TBX: {
+            const SemVector zero{0, 0};
+            const auto count = ((word >> 13) & 3) + 1;
+            const auto fallback = op == Op::TBX ? sem_read_v(&cpu, d) : zero;
+            sem_write_v(&cpu, d, sem_vector_table(q, count, sem_read_v(&cpu, m), fallback,
+                                                 sem_read_v(&cpu, n), sem_read_v(&cpu, (n + 1) & 31),
+                                                 sem_read_v(&cpu, (n + 2) & 31), sem_read_v(&cpu, (n + 3) & 31)));
             return StepResult::kOk;
+        }
         default:
             break;
     }
@@ -785,7 +791,7 @@ StepResult SimdPermute(BiwaCpu& cpu, Op op, std::uint32_t word) {
                           : op == Op::TRN2 ? SEM_TRN2
                           : op == Op::ZIP1 ? SEM_ZIP1
                                            : SEM_ZIP2;
-    sem_permute(&cpu, kind, q, 1u << size, d, n, m);
+    sem_write_v(&cpu, d, sem_vector_permute(kind, q, size, sem_read_v(&cpu, n), sem_read_v(&cpu, m)));
     return StepResult::kOk;
 }
 
