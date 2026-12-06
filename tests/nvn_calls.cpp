@@ -358,6 +358,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         {"nvnPolygonStateSetDefaults", 4}, {"nvnBlendStateSetDefaults", 8},
         {"nvnDepthStencilStateSetDefaults", 8}, {"nvnMultisampleStateSetDefaults", 24},
         {"nvnVertexAttribStateSetDefaults", 4}, {"nvnVertexStreamStateSetDefaults", 8},
+        {"nvnTextureViewSetDefaults", 16},
     };
     const auto end = kSecondStorage + kSecondSize;
     for (const auto& [name, bytes] : state_sizes) {
@@ -474,12 +475,17 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
             !call("nvnQueueWaitSync", {kQueue, sync}) || cpu.x[0] != 1) {
             return false;
         }
-        if (frame == 0 && (!Write(&memory, data, &old_texture_recording, sizeof(old_texture_recording)) ||
-                       !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
-                       call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
-                       !call("nvnDeviceFinalizeCommandHandle", {kDevice, old_texture_recording}))) {
-            std::cerr << "A submission for the old texture must leave the reused address unchanged\n";
-            return false;
+        if (frame == 0) {
+            if (!Write(&memory, data, &old_texture_recording, sizeof(old_texture_recording)) ||
+                !call("nvnQueueSubmitCommands", {kQueue, 1, data})) {
+                // Headless hosts without a Vulkan device still exercise the object and command ABI.
+                return nvn.failure() && nvn.failure()->code() == biwa::Errc::kNotFound;
+            }
+            if (call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
+                !call("nvnDeviceFinalizeCommandHandle", {kDevice, old_texture_recording})) {
+                std::cerr << "A submission for the old texture must leave the reused address unchanged\n";
+                return false;
+            }
         }
         if (!call("nvnTextureViewSetFormat", {view, i == 0 ? 0x25u : 0x38u}) ||
             !Write(&memory, data + 24, &view, sizeof(view)) ||
@@ -521,16 +527,36 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr biwa::graphics::DrawTriangle triangle{{
         {-1, -1, {255, 0, 255, 128}}, {3, -1, {255, 0, 255, 128}}, {-1, 3, {255, 0, 255, 128}},
     }};
-    constexpr std::array<float, 4> black{0.f, 0.f, 0.f, 1.f};
-    if (!call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, sizeof(triangle)}) ||
+    constexpr std::array<float, 4> blue{0.f, 0.f, 0.5f, 1.f};
+    constexpr auto hdr_texture = kMemory + 0x6d00;
+    constexpr std::array<std::uint32_t, 6> hdr_region{0, 0, 0, 1, 1, 1};
+    if (!call("nvnTextureBuilderSetFormat", {texture_builder, 0x3f}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 1, 1}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x5000}) ||
+        !call("nvnTextureInitialize", {hdr_texture, texture_builder}) || cpu.x[0] != 1 ||
+        !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, sizeof(triangle)}) ||
         !call("nvnBufferInitialize", {buffer, buffer_builder}) || cpu.x[0] != 1 ||
         !Write(&memory, uniform, &triangle, sizeof(triangle)) ||
         !call("nvnQueueAcquireTexture", {kQueue, window, data}) || cpu.x[0] != 0 ||
         !Write(&memory, data, &textures[0], sizeof(textures[0])) ||
-        !Write(&memory, data + 8, black.data(), sizeof(black)) ||
+        !Write(&memory, data + 8, blue.data(), sizeof(blue)) ||
+        !Write(&memory, data + 0x30, hdr_region.data(), sizeof(hdr_region)) ||
+        !Write(&memory, data + 0x48, full_texture.data(), sizeof(full_texture)) ||
+        !call("nvnCommandBufferBeginRecording", {command}) ||
+        !call("nvnCommandBufferClearTexture", {command, hdr_texture, 0, data + 0x30, data + 8, 15}) ||
+        !call("nvnCommandBufferBarrier", {command, 1}) ||
+        !call("nvnCommandBufferCopyTextureToTexture", {command, hdr_texture, 0, data + 0x30,
+                                                      textures[0], 0, data + 0x48, 1}) ||
+        !call("nvnCommandBufferEndRecording", {command})) {
+        return false;
+    }
+    const auto background = cpu.x[0];
+    if (!call("nvnTextureFinalize", {hdr_texture}) ||
+        !Write(&memory, data + 24, &background, sizeof(background)) ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data + 24}) ||
+        !call("nvnDeviceFinalizeCommandHandle", {kDevice, background}) ||
         !call("nvnCommandBufferBeginRecording", {command}) ||
         !call("nvnCommandBufferSetRenderTargets", {command, 1, data}) ||
-        !call("nvnCommandBufferClearColor", {command, 0, data + 8, 15}) ||
         !call("nvnCommandBufferBindVertexBuffer", {command, 0, uniform, sizeof(triangle)}) ||
         !call("nvnPolygonStateSetDefaults", {polygon}) ||
         !call("nvnPolygonStateSetCullFace", {polygon, 2}) ||
@@ -568,10 +594,24 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     if (!Write(&memory, data, &raster_recording, sizeof(raster_recording)) ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
         !call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
-        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{188, 0, 0, 255} ||
-        nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, 0, 255} ||
         !call("nvnDeviceFinalizeCommandHandle", {kDevice, raster_recording})) {
-        std::cerr << "Culling, blend, channel mask, and scissor must survive guest state overwrites\n";
+        std::cerr << "The second submission must render and present successfully\n";
+        return false;
+    }
+    const std::uint8_t blitted_blue = nvn.pixels() ? nvn.pixels()->center[2] : 0;
+    // Vulkan's sRGB blit conversion can round linear 0.5 to either adjacent byte.
+    if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 ||
+        nvn.pixels()->center != biwa::graphics::Rgba8{188, 0, blitted_blue, 255} ||
+        nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, blitted_blue, 255}) {
+        std::cerr << "The second pass must preserve blitted HDR contents outside its scissor and write mask\n";
+        if (nvn.pixels()) {
+            for (const auto pixel : {nvn.pixels()->center, nvn.pixels()->corner}) {
+                for (auto channel : pixel) {
+                    std::cerr << static_cast<unsigned>(channel) << ' ';
+                }
+                std::cerr << '\n';
+            }
+        }
         return false;
     }
     return true;

@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <variant>
 
 #include "biwa/core/error.h"
 #include "biwa/graphics/maxwell.h"
@@ -16,13 +17,14 @@ namespace biwa::graphics {
 
 enum class FrameMode { kOffscreen, kWindow };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
-enum class FrameColorFormat { kRgba8, kRgba8Srgb };
+enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
     bool operator==(const FrameExtent&) const = default;
 };
 using Rgba8 = std::array<std::uint8_t, 4>;
+using FrameClearColor = std::array<float, 4>;
 
 struct DrawVertex {
     float x;
@@ -87,6 +89,33 @@ struct FramePixels {
     Rgba8 corner;
 };
 
+struct FramePass {
+    std::uint64_t texture;
+    FrameExtent extent;
+    FrameColorFormat format;
+    FrameColorFormat view_format;
+    std::optional<FrameClearColor> clear;
+    std::size_t first_draw = 0;
+    std::size_t draw_count = 0;
+};
+
+struct FrameCopyRegion {
+    std::uint64_t texture;
+    FrameExtent extent;
+    FrameColorFormat format;
+    std::uint32_t x, y;
+    FrameExtent size;
+};
+
+struct FrameCopy {
+    FrameCopyRegion source;
+    FrameCopyRegion destination;
+    bool linear = false;
+};
+
+struct FrameBarrier {};
+using FrameCommand = std::variant<FramePass, FrameCopy, FrameBarrier>;
+
 class VulkanFrame {
    public:
     static Result<VulkanFrame> Create(FrameMode mode, FrameExtent extent = {},
@@ -107,7 +136,12 @@ class VulkanFrame {
                                                     std::span<const std::byte> vertices, std::span<const FrameDraw> draws,
                                                     FrameColorFormat format = FrameColorFormat::kRgba8,
                                                     std::optional<FrameColorFormat> view_format = {});
+    Status SubmitCommands(std::span<const FrameCommand> commands, std::span<const std::byte> vertices,
+                           std::span<const FrameDraw> draws);
+    Result<std::optional<FramePixels>> PresentTexture(std::uint64_t texture, std::uint64_t window = 0,
+                                                      std::uint32_t preferred_images = 2);
     void ReleaseTexture(std::uint64_t texture);
+    void ReleaseWindow(std::uint64_t window);
     void WaitForClose();
 
    private:

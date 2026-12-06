@@ -89,6 +89,7 @@ struct VulkanLibrary {
     F(CmdPipelineBarrier)        \
     F(CmdClearColorImage)        \
     F(CmdCopyImageToBuffer)       \
+    F(CmdCopyImage)               \
     F(CmdBlitImage)               \
     F(CmdCopyBuffer)              \
     F(CreateImageView)            \
@@ -125,6 +126,7 @@ struct VulkanLibrary {
 #ifdef _WIN32
 #define BIWA_VK_SURFACE(F)                \
     F(CreateWin32SurfaceKHR)              \
+    F(GetPhysicalDeviceWin32PresentationSupportKHR) \
     F(DestroySurfaceKHR)                  \
     F(GetPhysicalDeviceSurfaceSupportKHR) \
     F(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
