@@ -79,6 +79,7 @@ struct FrameDraw {
     std::uint32_t instance_count = 1;
     FrameRasterState raster{};
     FrameColorState color{};
+    bool zero_to_one_depth = false;
 };
 
 struct FramePixels {

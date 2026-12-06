@@ -121,6 +121,7 @@ struct DrawPipeline {
     FrameColorState color;
     VkFormat format;
     bool programmable;
+    bool zero_to_one_depth;
     std::array<std::weak_ptr<const MaxwellShader>, 2> shaders;
 };
 
@@ -782,7 +783,8 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
             return pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.format == format &&
                    pipeline.programmable == programmable &&
                    (!programmable ||
-                    (pipeline.shaders[0].lock() == draw.shaders[0] && pipeline.shaders[1].lock() == draw.shaders[1]));
+                    (pipeline.zero_to_one_depth == draw.zero_to_one_depth &&
+                     pipeline.shaders[0].lock() == draw.shaders[0] && pipeline.shaders[1].lock() == draw.shaders[1]));
         });
         if (it != pipelines.end()) {
             prepared.push_back(it->handle);
@@ -795,7 +797,8 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
             pipelines.pop_back();
             return std::unexpected(pipeline.error());
         }
-        pipelines.back() = {*pipeline, draw.layout, draw.color, format, programmable, {draw.shaders[0], draw.shaders[1]}};
+        pipelines.back() = {*pipeline, draw.layout, draw.color, format, programmable, draw.zero_to_one_depth,
+                            {draw.shaders[0], draw.shaders[1]}};
         prepared.push_back(*pipeline);
     }
     return prepared;
@@ -820,6 +823,12 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     stages[1] = stages[0];
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = *frag;
+    const VkBool32 depth_mode = draw.zero_to_one_depth;
+    const VkSpecializationMapEntry depth_entry{kMaxwellZeroToOneDepthSpecId, 0, sizeof(depth_mode)};
+    const VkSpecializationInfo depth{1, &depth_entry, sizeof(depth_mode), &depth_mode};
+    if (programmable) {
+        stages[0].pSpecializationInfo = &depth;
+    }
 
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;

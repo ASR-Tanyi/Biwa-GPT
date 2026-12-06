@@ -3,6 +3,7 @@
 #include "biwa/nx/romfs_capture.h"
 
 #include <algorithm>
+#include <format>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -26,6 +27,204 @@ struct Record {
 };
 
 static_assert(sizeof(Header) == 48 && sizeof(Record) == 48);
+
+struct RomfsRange {
+    std::uint64_t offset;
+    std::uint64_t size;
+};
+
+struct RomfsHeader {
+    std::uint64_t size;
+    std::array<RomfsRange, 4> tables;
+    std::uint64_t data_offset;
+};
+static_assert(sizeof(RomfsHeader) == 0x50);
+
+struct DirectoryEntry {
+    std::uint32_t parent, sibling, first_dir, first_file, next_hash, name_size;
+};
+
+struct FileEntry {
+    std::uint32_t parent, sibling;
+    RomfsRange data;
+    std::uint32_t next_hash, name_size;
+};
+static_assert(sizeof(DirectoryEntry) == 0x18 && sizeof(FileEntry) == 0x20);
+
+constexpr std::uint32_t kNoEntry = 0xffffffff;
+constexpr std::size_t kMaxRomfsPath = 4096;
+
+bool IsPathComponent(std::string_view name) {
+    return !name.empty() && name != "." && name != ".." &&
+           name.find_first_of(std::string_view("/\\\0", 3)) == std::string_view::npos;
+}
+
+bool IsPathPrefix(std::string_view prefix) {
+    if (!prefix.starts_with('/') || prefix.size() > kMaxRomfsPath) {
+        return false;
+    }
+    prefix.remove_prefix(1);
+    while (!prefix.empty()) {
+        const auto slash = prefix.find('/');
+        if (!IsPathComponent(prefix.substr(0, slash))) {
+            return false;
+        }
+        prefix.remove_prefix(slash == std::string_view::npos ? prefix.size() : slash + 1);
+    }
+    return true;
+}
+
+template <class Entry>
+Result<std::pair<Entry, std::string_view>> ReadRomfsEntry(std::span<const std::byte> table, std::size_t offset) {
+    if (offset % 4 || !RangeFits(offset, sizeof(Entry), table.size())) {
+        return Failf(Errc::kCorrupt, "RomFS metadata entry {:#x} is outside its table", offset);
+    }
+    Entry entry;
+    std::memcpy(&entry, table.data() + offset, sizeof(entry));
+    if (entry.name_size > 0x300 || !RangeFits(offset + sizeof(Entry), entry.name_size, table.size())) {
+        return Failf(Errc::kCorrupt, "RomFS metadata entry {:#x} has an invalid name size", offset);
+    }
+    return std::pair{entry, std::string_view(reinterpret_cast<const char*>(table.data() + offset + sizeof(Entry)),
+                                             entry.name_size)};
+}
+
+struct CapturePlan {
+    RomfsCaptureSummary summary{.packed_bytes = sizeof(Header)};
+    std::vector<RomfsRange> ranges;
+};
+
+// Walk the directory/file sibling chains, as in the original Biwa RomFS reader. Keep the
+// hash tables too, so the guest filesystem can find the captured files by their original paths.
+Result<CapturePlan> PlanCapture(const Storage& source, std::span<const std::string_view> prefixes, std::uint64_t limit) {
+    for (const auto prefix : prefixes) {
+        if (!IsPathPrefix(prefix)) {
+            return Failf(Errc::kInvalidArgument, "invalid RomFS path prefix '{}'", prefix);
+        }
+    }
+    const auto header = ReadStruct<RomfsHeader>(source, 0);
+    if (!header) {
+        return std::unexpected(header.error());
+    }
+    if (header->size != sizeof(RomfsHeader) || header->data_offset < header->size || header->data_offset > source.Size()) {
+        return Fail(Errc::kCorrupt, "invalid RomFS header or data offset");
+    }
+    CapturePlan plan;
+    plan.ranges.push_back({0, sizeof(RomfsHeader)});
+    auto metadata_bytes = header->size;
+    for (const auto range : header->tables) {
+        if (!RangeFits(range.offset, range.size, source.Size())) {
+            return Fail(Errc::kCorrupt, "RomFS metadata table is outside the image");
+        }
+        if (!RangeFits(metadata_bytes, range.size, limit)) {
+            return Failf(Errc::kUnsupported, "RomFS metadata exceeds the {}-byte capture limit", limit);
+        }
+        metadata_bytes += range.size;
+        if (range.size) {
+            plan.ranges.push_back(range);
+        }
+    }
+    const auto& dir_table = header->tables[1];
+    const auto& file_table = header->tables[3];
+    std::vector<std::byte> dirs(dir_table.size), files(file_table.size);
+    BIWA_RETURN_IF_ERROR(source.Read(dir_table.offset, dirs));
+    BIWA_RETURN_IF_ERROR(source.Read(file_table.offset, files));
+    struct Pending {
+        std::uint32_t offset, parent;
+        std::size_t parent_length;
+    };
+    std::vector<Pending> pending{{0, 0, 0}};
+    std::string path;
+    std::vector<bool> matched(prefixes.size());
+    auto budget = dirs.size() / sizeof(DirectoryEntry) + files.size() / sizeof(FileEntry);
+    while (!pending.empty()) {
+        const auto [offset, parent, parent_length] = pending.back();
+        pending.pop_back();
+        const auto dir = ReadRomfsEntry<DirectoryEntry>(dirs, offset);
+        if (!dir) {
+            return std::unexpected(dir.error());
+        }
+        const auto& [directory, name] = *dir;
+        if (budget == 0 || directory.parent != parent ||
+            (offset == 0 ? !name.empty() || directory.sibling != kNoEntry : !IsPathComponent(name))) {
+            return Fail(Errc::kCorrupt, "invalid RomFS directory tree");
+        }
+        --budget;
+        path.resize(parent_length);
+        if (offset != 0) {
+            path.append("/").append(name);
+        }
+        if (path.size() > kMaxRomfsPath) {
+            return Fail(Errc::kCorrupt, "RomFS directory path is too long");
+        }
+        const auto directory_length = path.size();
+        for (auto at = directory.first_file; at != kNoEntry;) {
+            const auto file = ReadRomfsEntry<FileEntry>(files, at);
+            if (!file) {
+                return std::unexpected(file.error());
+            }
+            const auto& [entry, filename] = *file;
+            if (budget == 0 || entry.parent != offset || !IsPathComponent(filename) ||
+                !RangeFits(entry.data.offset, entry.data.size, source.Size() - header->data_offset)) {
+                return Fail(Errc::kCorrupt, "invalid RomFS file entry or data range");
+            }
+            --budget;
+            path.append("/").append(filename);
+            bool include = false;
+            for (std::size_t i = 0; i < prefixes.size(); ++i) {
+                const auto prefix = prefixes[i];
+                if (path.starts_with(prefix) &&
+                    (prefix.ends_with('/') || path.size() == prefix.size() || path[prefix.size()] == '/')) {
+                    matched[i] = include = true;
+                }
+            }
+            if (include) {
+                ++plan.summary.files;
+                if (!RangeFits(plan.summary.file_bytes, entry.data.size, UINT64_MAX)) {
+                    return Fail(Errc::kCorrupt, "RomFS selected file sizes overflow");
+                }
+                plan.summary.file_bytes += entry.data.size;
+                if (entry.data.size) {
+                    plan.ranges.push_back({header->data_offset + entry.data.offset, entry.data.size});
+                }
+            }
+            path.resize(directory_length);
+            at = entry.sibling;
+        }
+        if (directory.sibling != kNoEntry) {
+            pending.push_back({directory.sibling, parent, parent_length});
+        }
+        if (directory.first_dir != kNoEntry) {
+            pending.push_back({directory.first_dir, offset, directory_length});
+        }
+    }
+    for (std::size_t i = 0; i < prefixes.size(); ++i) {
+        if (!matched[i]) {
+            return Failf(Errc::kNotFound, "RomFS prefix '{}' matched no files", prefixes[i]);
+        }
+    }
+    std::ranges::sort(plan.ranges, {}, &RomfsRange::offset);
+    std::size_t merged = 0;
+    for (const auto range : plan.ranges) {
+        if (merged && range.offset <= plan.ranges[merged - 1].offset + plan.ranges[merged - 1].size) {
+            auto& last = plan.ranges[merged - 1];
+            last.size = std::max(last.size, range.offset + range.size - last.offset);
+        } else {
+            plan.ranges[merged++] = range;
+        }
+    }
+    plan.ranges.resize(merged);
+    for (const auto range : plan.ranges) {
+        const auto overhead = sizeof(Record) * ((range.size - 1) / kRecordBytes + 1);
+        auto& packed = plan.summary.packed_bytes;
+        if (!RangeFits(packed, range.size, limit) || !RangeFits(packed + range.size, overhead, limit)) {
+            return Failf(Errc::kUnsupported, "RomFS selection of {} files ({} bytes) exceeds the {}-byte capture limit "
+                         "with metadata and record overhead. Choose narrower prefixes.",
+                         plan.summary.files, plan.summary.file_bytes, limit);
+        }
+        packed += range.size + overhead;
+    }
+    return plan;
+}
 
 Sha256Digest Digest(std::uint64_t offset, std::span<const std::byte> bytes) {
     const std::array range{offset, std::uint64_t{bytes.size()}};
@@ -146,9 +345,18 @@ class Replay final : public Storage {
 }  // namespace
 
 Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& path, const Sha256Digest& manifest,
-                                std::uint64_t limit) {
+                                std::uint64_t limit, std::span<const std::string_view> include_prefixes,
+                                RomfsCaptureSummary* summary) {
     if (!source || limit < sizeof(Header) || limit > kRomfsCaptureLimit) {
         return Fail(Errc::kInvalidArgument, "RomFS capture needs a source and a valid byte limit");
+    }
+    CapturePlan plan;
+    if (!include_prefixes.empty()) {
+        auto planned = PlanCapture(*source, include_prefixes, limit);
+        if (!planned) {
+            return std::unexpected(std::move(planned).error());
+        }
+        plan = std::move(*planned);
     }
     auto file = OutputFile::Create(path, true);
     if (!file) {
@@ -156,7 +364,25 @@ Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& 
     }
     const Header header{kMagic, source->Size(), manifest};
     BIWA_RETURN_IF_ERROR(file->WriteAt(0, std::as_bytes(std::span(&header, 1))));
-    return std::make_shared<Capture>(std::move(source), std::move(*file), limit);
+    auto capture = std::make_shared<Capture>(std::move(source), std::move(*file), limit);
+    std::array<std::byte, kRecordBytes> buffer;
+    for (const auto range : plan.ranges) {
+        for (std::uint64_t copied = 0; copied < range.size;) {
+            const auto count = std::min<std::uint64_t>(range.size - copied, buffer.size());
+            auto result = capture->Read(range.offset + copied, std::span(buffer).first(count));
+            if (!result) {
+                capture.reset();
+                std::error_code error;
+                std::filesystem::remove(path, error);
+                return std::unexpected(std::move(result).error().WithContext("pre-packing RomFS"));
+            }
+            copied += count;
+        }
+    }
+    if (summary) {
+        *summary = plan.summary;
+    }
+    return capture;
 }
 
 Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest) {

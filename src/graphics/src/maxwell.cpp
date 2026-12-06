@@ -16,7 +16,7 @@ namespace {
 enum class Op : std::uint16_t {
     kMemoryModel = 14, kEntryPoint = 15, kExecutionMode = 16, kCapability = 17,
     kTypeVoid = 19, kTypeBool = 20, kTypeInt = 21, kTypeFloat = 22, kTypeVector = 23,
-    kTypeStruct = 30, kTypePointer = 32, kTypeFunction = 33, kConstant = 43,
+    kTypeStruct = 30, kTypePointer = 32, kTypeFunction = 33, kConstant = 43, kSpecConstantFalse = 49,
     kFunction = 54, kFunctionEnd = 56, kVariable = 59, kLoad = 61, kStore = 62,
     kAccessChain = 65, kDecorate = 71, kMemberDecorate = 72,
     kCompositeConstruct = 80, kCompositeExtract = 81,
@@ -29,6 +29,7 @@ using Words = std::vector<std::uint32_t>;
 constexpr std::uint32_t kInput = 1;
 constexpr std::uint32_t kUniform = 2;
 constexpr std::uint32_t kOutput = 3;
+constexpr std::uint32_t kSpecId = 1;
 constexpr std::uint32_t kBlock = 2;
 constexpr std::uint32_t kBuiltIn = 11;
 constexpr std::uint32_t kLocation = 30;
@@ -290,15 +291,25 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code) {
         component = Bitcast(float_, component);
     }
     if (stage_ == ShaderStage::kVertex) {
-        // NVN defaults to [-w, w] clip depth. Vulkan expects [0, w].
+        // NVN's default [-w, w] clip depth needs conversion to Vulkan's [0, w].
+        // Specialize the depth mode per draw so changing it does not retranslate the shader.
+        if (bool_ == 0) {
+            bool_ = NewId();
+            Emit(declarations_, Op::kTypeBool, {bool_});
+        }
+        const auto zero_to_one = NewId();
+        Emit(declarations_, Op::kSpecConstantFalse, {bool_, zero_to_one});
+        Emit(annotations_, Op::kDecorate, {zero_to_one, kSpecId, kMaxwellZeroToOneDepthSpecId});
         const auto half = Bitcast(float_, Constant(0x3f000000));
         const auto z = NewId();
         const auto w = NewId();
         const auto depth = NewId();
+        const auto selected = NewId();
         Emit(body_, Op::kFMul, {float_, z, output[2], half});
         Emit(body_, Op::kFMul, {float_, w, output[3], half});
         Emit(body_, Op::kFAdd, {float_, depth, z, w});
-        output[2] = depth;
+        Emit(body_, Op::kSelect, {float_, selected, zero_to_one, output[2], depth});
+        output[2] = selected;
     }
     const auto vector = NewId();
     Emit(body_, Op::kCompositeConstruct, {vec4_, vector, output[0], output[1], output[2], output[3]});

@@ -97,7 +97,7 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 
 With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 256 MiB. `GetInfo` reports a 1.5 GiB heap region, and `SetHeapSize` can grow the initial heap within that region using the backing budget it shares with committed SDK alias pages.
 
-With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. The replay initializes the two sRGB display textures, window, command buffers, and render-state objects. It registers the seven pool-backed textures from `PbrDefaultTextureSet.bntx` and the R8 UNORM texture from `DitherDefault.bntx`, then selects Vulkan's zero-to-one clip depth. The next read requests `/region_common/shader/postprocess.bfsha` at RomFS range `[0x17feadd20, 0x1801874c0)`. Use the raw RomFS or a startup capture for the matching revision.
+With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. The replay initializes the two sRGB display textures, window, command buffers, and render-state objects. A capture that includes `postprocess.bfsha` and the other shader-directory reads reaches command recording with zero-to-one clip depth, scratch memory, and descriptor pools. The current stop is a full 1280×720 clear of an offscreen R11G11B10 float image at `nvnCommandBufferClearTexture`. Use the raw RomFS or a startup capture for the matching revision.
 
 ### Share a RomFS startup capture
 
@@ -109,6 +109,14 @@ The game can read the original RomFS in place with `--romfs`. Reuse the ExeFS-on
 ```
 
 Share `eow-boot.jsonl` for the call trace and `eow-boot.brfs` to reproduce the game reads. The capture keeps the original offsets and logical image size, stores overlapping bytes once, and has a 64 MiB file limit. The output path must be new. Under `--strict-ipc`, hitting the limit stops at the first range that would exceed it. A run that stops on an unimplemented call still leaves a usable capture.
+
+Use `--include-prefix` with `--capture-romfs` to pack files before boot, even if the game stops before opening them. The launcher includes the RomFS metadata and prints the file count, payload size, and initial capture size. Repeat the option for multiple directories or exact file paths. A selection that exceeds the cap is reported before creating the capture. The remaining space is available for files the game reads during boot.
+
+```powershell
+.\eow-play\echoes-of-wisdom.exe --offscreen --strict-ipc `
+  --romfs "D:\Dumps\romfs.bin" --trace eow-next.jsonl --capture-romfs eow-next.brfs `
+  --include-prefix "/region_common/shader/"
+```
 
 Replay from an executable built for the same ExeFS revision.
 

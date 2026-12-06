@@ -42,6 +42,7 @@ struct LaunchOptions {
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
     std::filesystem::path replay_romfs;
+    std::vector<std::string_view> include_prefixes;
 };
 
 Sha256Digest CaptureIdentity(const Workspace& workspace) {
@@ -88,7 +89,16 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
         return Fail(Errc::kCorrupt, "romfs.bin size does not match the data manifest");
     }
     if (!launch.capture_romfs.empty()) {
-        return nx::CaptureRomfs(std::move(*storage), launch.capture_romfs, CaptureIdentity(workspace));
+        nx::RomfsCaptureSummary summary;
+        auto capture = nx::CaptureRomfs(std::move(*storage), launch.capture_romfs, CaptureIdentity(workspace),
+                                        nx::kRomfsCaptureLimit, launch.include_prefixes, &summary);
+        if (capture && !launch.include_prefixes.empty()) {
+            std::cerr << std::format("RomFS pre-pack included {} files ({} file bytes). "
+                                     "Capture starts at {} of {} bytes ({:.2f} MiB).\n",
+                                     summary.files, summary.file_bytes, summary.packed_bytes, nx::kRomfsCaptureLimit,
+                                     summary.packed_bytes / (1024.0 * 1024.0)) << std::flush;
+        }
+        return capture;
     }
     return storage;
 }
@@ -178,7 +188,8 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [ [--romfs <file>] [--capture-romfs <file>] | --replay-romfs <file> ]\n";
+                      << "       [ [--romfs <file>] [--capture-romfs <file> [--include-prefix <RomFS path>]...]\n"
+                      << "         | --replay-romfs <file> ]\n";
             return 2;
         };
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
@@ -194,6 +205,8 @@ int main(int argc, char** argv) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {
                 options.strict_ipc = true;
+            } else if (option == "--include-prefix" && i + 1 < argc && argv[i + 1][0] == '/') {
+                options.include_prefixes.emplace_back(argv[++i]);
             } else {
                 const auto path = std::ranges::find(paths, option, [](const auto& item) { return item.first; });
                 if (path == std::end(paths) || !path->second->empty() || i + 1 == argc || argv[i + 1][0] == '\0') {
@@ -203,6 +216,9 @@ int main(int argc, char** argv) {
             }
         }
         if (!options.replay_romfs.empty() && (!options.romfs.empty() || !options.capture_romfs.empty())) {
+            return usage();
+        }
+        if (!options.include_prefixes.empty() && options.capture_romfs.empty()) {
             return usage();
         }
         const auto exe = biwa::ExecutablePath();

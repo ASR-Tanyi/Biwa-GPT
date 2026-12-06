@@ -15,6 +15,7 @@
 #include "biwa/core/file.h"
 #include "biwa/nx/romfs_capture.h"
 #include "biwa/runtime/boot.h"
+#include "support/romfs_builder.h"
 
 extern "C" const BiwaNsoProgram biwa_nso_program;
 
@@ -973,6 +974,64 @@ bool CheckRomfsCapture(const std::filesystem::path& nso, const std::filesystem::
            std::filesystem::file_size(limited) <= 128 && biwa::nx::ReplayRomfs(limited, identity).has_value();
 }
 
+bool CheckPrefixedRomfsCapture(std::filesystem::path path) {
+    using biwa::nx::CaptureRomfs;
+    using biwa::nx::ReplayRomfs;
+    constexpr std::size_t file_start = 0x200;
+    const std::vector<std::byte> large(0x10001, std::byte{0x59});
+    const auto small = biwa::test::Bytes("nested");
+    constexpr auto nested = file_start + 0x10010;
+    constexpr auto outside = nested + 16;
+    const auto source = biwa::test::BuildRomfs({
+        {"shader/large.bin", large},
+        {"shader/nested/small.bin", small},
+        {"shader-backup/skip.bin", biwa::test::Bytes("outside")},
+    });
+    const auto storage = biwa::nx::MakeMemoryStorage(source);
+    const biwa::Sha256Digest identity{93};
+    const std::array<std::string_view, 3> prefixes{"/shader", "/shader/nested/", "/shader/large.bin"};
+    const std::array<std::string_view, 1> missing{"/shader/missing/"}, invalid{"/shader/../"};
+    path += ".prefix.brfs";
+    std::filesystem::remove(path);
+    if (CaptureRomfs(storage, path, identity, 0x10000, prefixes) || std::filesystem::exists(path) ||
+        CaptureRomfs(storage, path, identity, biwa::nx::kRomfsCaptureLimit, missing) ||
+        CaptureRomfs(storage, path, identity, biwa::nx::kRomfsCaptureLimit, invalid) ||
+        std::filesystem::exists(path)) {
+        return false;
+    }
+    biwa::nx::RomfsCaptureSummary summary;
+    auto capture = CaptureRomfs(storage, path, identity, biwa::nx::kRomfsCaptureLimit, prefixes, &summary);
+    if (!capture || summary.files != 2 || summary.file_bytes != large.size() + small.size() ||
+        summary.packed_bytes != std::filesystem::file_size(path)) {
+        return false;
+    }
+    std::vector<std::byte> read(large.size());
+    if (!(*capture)->Read(file_start, read) || read != large ||
+        std::filesystem::file_size(path) != summary.packed_bytes) {
+        return false;
+    }
+    capture->reset();
+    const auto replay = ReplayRomfs(path, identity);
+    if (!replay || !(*replay)->Read(file_start, read) || read != large) {
+        return false;
+    }
+    std::array<std::uint64_t, 10> header{};
+    if (!(*replay)->Read(0, std::as_writable_bytes(std::span(header)))) {
+        return false;
+    }
+    for (std::size_t i = 1; i < 9; i += 2) {
+        auto table = std::span(read).first(header[i + 1]);
+        if (!(*replay)->Read(header[i], table) ||
+            !std::ranges::equal(table, std::span(source).subspan(header[i], header[i + 1]))) {
+            return false;
+        }
+    }
+    auto nested_file = std::span(read).first(small.size());
+    const auto skipped = (*replay)->CheckRead(outside, 1);
+    return (*replay)->Read(nested, nested_file) && std::ranges::equal(nested_file, small) &&
+           !skipped && skipped.error().code() == biwa::Errc::kNotFound;
+}
+
 BiwaNsoResult RequestMissingService(BiwaCpu* cpu, BiwaNsoContext* context) {
     constexpr char name[] = "sm:";
     cpu->x[1] = cpu->sp - sizeof(name);
@@ -1081,6 +1140,10 @@ int main(int argc, char** argv) {
     }
     if (!CheckRomfsCapture(argv[1], argv[2], program, options)) {
         std::cerr << "RomFS capture and replay must preserve sparse reads, identity, and the byte limit\n";
+        return 1;
+    }
+    if (!CheckPrefixedRomfsCapture(argv[2])) {
+        std::cerr << "RomFS prefix packing must capture files and metadata, deduplicate reads, and enforce the limit\n";
         return 1;
     }
     return 0;

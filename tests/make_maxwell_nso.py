@@ -29,7 +29,8 @@ def shaders():
     vertex = shader(
         [0x00060461, 0, 0, 0, 0x000ff000, 0, 3, 0, 0, 0, 0, 0, 0, 0x0000f000, 0, 0, 0, 0, 0, 0],
         [0x001fb800e4200701, 0xefd8ff800807ff00, driver_operand(0x4cb8000000172a02), 0x0103f8000007f003,
-         0x001ffc3ffde018e1, 0xeff1ff800707ff00, 0xe30000000007000f, 0xe2400fffff87000f],
+         # FMUL R2, R2, -1 gives negative clip Z for a nonzero base instance.
+         0x001ffc3ffde018e1, 0x3968003f80070202, 0xeff1ff800707ff00, 0xe30000000007000f],
     )
     fragment = shader(
         [0x00065462, 0, 0, 0, 0x000ff000, 0x80000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf, 0],

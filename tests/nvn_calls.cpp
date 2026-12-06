@@ -381,11 +381,11 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     }
     const std::array<std::uint64_t, 2> zero{};
     constexpr std::array<float, 4> old_clear{0.f, 0.f, 1.f, 1.f};
-    if (!Write(&memory, data, &textures[0], sizeof(textures[0])) ||
-        !Write(&memory, data + 8, old_clear.data(), sizeof(old_clear)) ||
+    constexpr std::array<std::uint32_t, 6> full_texture{0, 0, 0, 48, 32, 1};
+    if (!Write(&memory, data + 8, old_clear.data(), sizeof(old_clear)) ||
+        !Write(&memory, data + 0x30, full_texture.data(), sizeof(full_texture)) ||
         !call("nvnCommandBufferBeginRecording", {kCommand}) ||
-        !call("nvnCommandBufferSetRenderTargets", {kCommand, 1, data}) ||
-        !call("nvnCommandBufferClearColor", {kCommand, 0, data + 8, 15}) ||
+        !call("nvnCommandBufferClearTexture", {kCommand, textures[0], 0, data + 0x30, data + 8, 15}) ||
         !call("nvnCommandBufferEndRecording", {kCommand})) {
         return false;
     }
@@ -417,8 +417,11 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         return false;
     }
     constexpr std::uint32_t value = 0xfedcba98;
+    constexpr auto timestamp_address = uniform + 0x20;
     if (!Write(&memory, data, &value, sizeof(value)) ||
         !call("nvnCommandBufferUpdateUniformBuffer", {kCommand, uniform, 16, 4, sizeof(value), data}) ||
+        call("nvnCommandBufferReportCounter", {kCommand, 0, timestamp_address + 1}) ||
+        !call("nvnCommandBufferReportCounter", {kCommand, 0, timestamp_address}) ||
         !call("nvnCommandBufferEndRecording", {kCommand})) {
         return false;
     }
@@ -435,11 +438,15 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     const auto captured = cpu.x[0];
     const std::array<std::uint64_t, 2> invalid_batch{captured, 0};
     std::uint32_t observed = 0;
+    std::array<std::uint64_t, 2> timestamp{};
     if (!Write(&memory, data, invalid_batch.data(), sizeof(invalid_batch)) ||
         call("nvnQueueSubmitCommands", {kQueue, 2, data}) ||
         !Read(&memory, uniform + 4, &observed, sizeof(observed)) || observed != 0 ||
+        !Read(&memory, timestamp_address, timestamp.data(), sizeof(timestamp)) || timestamp != zero ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
         !Read(&memory, uniform + 4, &observed, sizeof(observed)) || observed != value ||
+        !Read(&memory, timestamp_address, timestamp.data(), sizeof(timestamp)) ||
+        timestamp != std::array<std::uint64_t, 2>{0, 614400} ||
         !call("nvnDeviceFinalizeCommandHandle", {kDevice, captured}) ||
         !call("nvnBufferFinalize", {buffer})) {
         std::cerr << "Submission must apply owned uniform bytes only after validating all handles\n";
@@ -584,6 +591,7 @@ int main() {
     BiwaNsoContext context{
         .state = &memory, .read = Read, .write = Write, .port_data = &nvn, .thunk_base = kSlots,
         .thunks = slots.data(), .thunk_count = slots.size(), .probe = Probe,
+        .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
     BiwaCpu cpu{};

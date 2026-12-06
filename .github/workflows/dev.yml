@@ -87,7 +87,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-14 libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y g++-14 libvulkan1 mesa-vulkan-drivers spirv-tools
           archive="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive.tar.xz" \
             "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$archive.tar.xz"
@@ -113,6 +113,14 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Validate translated Maxwell SPIR-V
+        if: runner.os == 'Linux'
+        run: |
+          build/tests/biwa_maxwell_test build/tests/maxwell.vert.sph build/tests/maxwell.frag.sph \
+            build/tests/maxwell.vert.spv build/tests/maxwell.frag.spv
+          spirv-val --target-env vulkan1.3 build/tests/maxwell.vert.spv
+          spirv-val --target-env vulkan1.3 build/tests/maxwell.frag.spv
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:

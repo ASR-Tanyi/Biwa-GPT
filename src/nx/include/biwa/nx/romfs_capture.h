@@ -9,10 +9,19 @@ namespace biwa::nx {
 
 inline constexpr std::uint64_t kRomfsCaptureLimit = 64 * 1024 * 1024;
 
+struct RomfsCaptureSummary {
+    std::size_t files = 0;
+    std::uint64_t file_bytes = 0;
+    std::uint64_t packed_bytes = 0;
+};
+
 // Writes each byte first read from the source at most once. The capture keeps the source's
-// logical size and pins the play folder's compiled manifest identity.
+// logical size and pins the play folder's compiled manifest identity. Absolute path prefixes
+// pre-pack matching files and the RomFS metadata before the capture starts recording reads.
 Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& path, const Sha256Digest& manifest,
-                                std::uint64_t limit = kRomfsCaptureLimit);
+                                std::uint64_t limit = kRomfsCaptureLimit,
+                                std::span<const std::string_view> include_prefixes = {},
+                                RomfsCaptureSummary* summary = nullptr);
 
 // Reads only ranges present in the capture. Uncaptured bytes report Errc::kNotFound.
 Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest);

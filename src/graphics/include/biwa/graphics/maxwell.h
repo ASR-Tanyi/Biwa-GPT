@@ -22,6 +22,7 @@ struct MaxwellShader {
 
 inline constexpr std::size_t kMaxwellHeaderSize = 0x50;
 inline constexpr std::uint32_t kDriverBaseInstanceOffset = 0x644;
+inline constexpr std::uint32_t kMaxwellZeroToOneDepthSpecId = 0;
 
 // Accepts a Maxwell Shader Program Header followed by scheduled instructions.
 // Reports unsupported stages, instructions, and resource accesses at translation time.

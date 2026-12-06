@@ -581,6 +581,10 @@ def build_frame_nso(shaders=None):
                 for first, base_instance in ((0, 0), (3, 1), (0, 2)):
                     call("nvnCommandBufferDrawArraysInstanced", ((0, command),),
                          ((1, 4), (2, first), (3, 3), (4, base_instance), (5, 1)))
+                # Instance 1 is visible in the default depth range, but must clip after switching modes.
+                call("nvnDeviceSetDepthMode", ((0, device),), ((1, 1),))
+                call("nvnCommandBufferDrawArraysInstanced", ((0, command),),
+                     ((1, 4), (2, 0), (3, 3), (4, 1), (5, 1)))
             else:
                 call("nvnCommandBufferDrawArrays", ((0, command),), ((1, 4), (2, 0), (3, len(positions))))
 
