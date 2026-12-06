@@ -53,17 +53,54 @@ BiwaGuestThunk Slot(BiwaNsoContext& context, std::uint64_t address) {
     return index < context.thunk_count ? context.thunks[index] : nullptr;
 }
 
-BiwaGuestThunk Find(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, std::string_view name) {
+std::uint64_t Resolve(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, std::string_view name) {
     if (!Write(&memory, kMemory + 1, name.data(), name.size()) ||
         !Write(&memory, kMemory + 1 + name.size(), "", 1)) {
-        return nullptr;
+        return 0;
     }
     BiwaCpu cpu{};
     cpu.x[1] = kMemory + 1;
     if (lookup(&cpu, &context) != BIWA_NSO_OK) {
-        return nullptr;
+        return 0;
     }
-    return Slot(context, cpu.x[0]);
+    return cpu.x[0];
+}
+
+BiwaGuestThunk Find(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, std::string_view name) {
+    return Slot(context, Resolve(memory, context, lookup, name));
+}
+
+bool TestUnimplementedCalls(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
+    constexpr std::string_view first = "nvnUnimplementedOne";
+    constexpr std::string_view second = "nvnUnimplementedTwo";
+    const auto one = Resolve(memory, context, lookup, first);
+    const auto two = Resolve(memory, context, lookup, second);
+    if (!Slot(context, one) || !Slot(context, two) || one == two ||
+        Resolve(memory, context, lookup, first) != one) {
+        std::cerr << "Unknown NVN procedures must get distinct, stable guest addresses\n";
+        return false;
+    }
+
+    static constexpr BiwaNsoBlock call{.run = [](BiwaCpu* cpu, BiwaNsoContext* ctx) {
+        cpu->x[30] = ctx->base + 4;
+        cpu->pc = cpu->x[0];
+        return BIWA_NSO_OK;
+    }};
+    static constexpr BiwaNsoProgram program{.text_size = 8, .blocks = &call, .block_count = 1};
+    context.base = 0x8000;
+    for (const auto& [address, message] : std::array{
+             std::pair{one, "[nvn] nvnUnimplementedOne is not implemented"},
+             std::pair{two, "[nvn] nvnUnimplementedTwo is not implemented"}}) {
+        BiwaCpu cpu{};
+        cpu.x[0] = address;
+        if (biwa_nso_execute(&program, &cpu, &context, 0x9000, 3) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+            cpu.pc != address || cpu.x[30] != context.base + 4 || !nvn.failure() ||
+            nvn.failure()->code() != biwa::Errc::kUnsupported || nvn.failure()->message() != message) {
+            std::cerr << "Calls to diagnostic thunks must report the procedure selected by the guest PC\n";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup) {
@@ -178,6 +215,17 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
             std::cerr << "Compressed textures must fit the packaged GOB height and block footprint\n";
             return false;
         }
+    }
+    if (call("nvnTextureBuilderSetFormat", {texture_builder, 0x01}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 4, 4}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
+        call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - 512}) != BIWA_NSO_OK ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetWidth", {texture_builder, 65}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1024) {
+        std::cerr << "Packaged R8 textures must use one byte per texel in the GOB pitch\n";
+        return false;
     }
     if (call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, 0}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 33}) != BIWA_NSO_OK ||
@@ -600,5 +648,6 @@ int main() {
         std::cerr << "Failed submission should leave the texture unsubmitted\n";
         return 1;
     }
-    return TestMultipleResources(memory, context, lookup, nvn) ? 0 : 1;
+    return TestMultipleResources(memory, context, lookup, nvn) &&
+           TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

@@ -38,6 +38,7 @@ class NvnFrame {
         BiwaGuestThunk invoke;
     };
     static std::span<const Procedure> Procedures();
+    static BiwaNsoResult UnimplementedProcedure(BiwaCpu* cpu, BiwaNsoContext* context);
 
     enum class Object : std::size_t {
         kDevice, kQueue, kPool, kTexture, kWindow, kCommandBuffer, kBuffer, kProgram, kSync,
@@ -378,6 +379,7 @@ class NvnFrame {
     BiwaNsoResult Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap);
     BiwaNsoResult GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetDepthMode(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult MapPool(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult LabelObject(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult PoolAddress(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -424,6 +426,7 @@ class NvnFrame {
     std::mutex mutex_;
     const FrameMode mode_;
     const FramePipeline pipeline_;
+    std::vector<std::string> unimplemented_procedures_;
     std::map<std::uint64_t, Resource> objects_;
     std::uint64_t next_texture_id_ = 1;
     std::map<std::uint64_t, std::weak_ptr<Texture>> retired_textures_;

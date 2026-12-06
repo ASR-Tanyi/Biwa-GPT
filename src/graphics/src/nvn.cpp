@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::uint32_t kRgbaMask = 0xf;
 constexpr std::uint32_t kTexture2D = 1;
+constexpr std::uint32_t kR8UnormFormat = 0x01;
 constexpr std::uint32_t kRgba8Format = 0x25;
 constexpr std::uint32_t kDepth24Stencil8Format = 0x35;
 constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
@@ -53,6 +54,7 @@ constexpr std::uint32_t kReservedDescriptors = 256;
 constexpr std::uint64_t kPoolPage = 4096;
 constexpr std::uint32_t kCommandMemoryAlignment = 4;
 constexpr std::uint32_t kControlMemoryAlignment = 8;
+constexpr std::size_t kUnimplementedSlots = 4096;
 
 constexpr bool IsRgba8(std::uint32_t format) {
     return format == kRgba8Format || format == kRgba8SrgbFormat;
@@ -143,6 +145,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnDeviceInitialize", Invoke<&NvnFrame::Initialize<Object::kDevice>>},
         {"nvnDeviceFinalize", Invoke<&NvnFrame::Finalize<Object::kDevice>>},
         {"nvnDeviceGetInteger", Invoke<&NvnFrame::GetDeviceInteger>},
+        {"nvnDeviceSetDepthMode", Invoke<&NvnFrame::SetDepthMode>},
         {"nvnDeviceGetTextureHandle", Invoke<&NvnFrame::TextureHandle>},
         {"nvnDeviceFinalizeCommandHandle", Invoke<&NvnFrame::FinalizeHandle>},
         {"nvnQueueBuilderSetDefaults", Invoke<&NvnFrame::SetDefaults<Object::kQueue>>},
@@ -335,7 +338,9 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
 std::span<const BiwaGuestThunk> NvnFrame::Thunks() {
     static const auto slots = [] {
         const auto entries = Procedures();
-        std::vector<BiwaGuestThunk> table(entries.size());
+        // The dispatcher maps this whole table at boot. Unknown procedures get stable,
+        // per-launch guest addresses within the reserved tail.
+        std::vector<BiwaGuestThunk> table(entries.size() + kUnimplementedSlots, UnimplementedProcedure);
         std::ranges::transform(entries, table.begin(), &Procedure::invoke);
         return table;
     }();
@@ -370,11 +375,29 @@ BiwaNsoResult NvnFrame::Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint6
             return MemoryFault(context, address + i);
         }
         if (name[i] == '\0') {
+            const std::string_view procedure(name.data(), i);
             const auto procedures = bootstrap ? Procedures().first(1) : Procedures();
-            const auto it = std::ranges::find(procedures, std::string_view(name.data(), i), &Procedure::name);
-            cpu.x[0] = it == procedures.end() ? 0 : context.thunk_base + 4 * (it - procedures.begin());
-            if (context.trace_nvn && (cpu.x[0] == 0 || context.trace_nvn_calls)) {
-                context.trace_nvn(&cpu, &context, name.data(), cpu.x[0] == 0 ? "procedure is unavailable" : nullptr, true);
+            const auto it = std::ranges::find(procedures, procedure, &Procedure::name);
+            const bool missing = it == procedures.end();
+            const char* reason = missing ? "procedure is unavailable" : nullptr;
+            cpu.x[0] = 0;
+            if (!missing) {
+                cpu.x[0] = context.thunk_base + 4 * (it - procedures.begin());
+            } else if (!bootstrap && procedure.starts_with("nvn") && procedure.size() > 3) {
+                const auto& names = unimplemented_procedures_;
+                const auto found = std::ranges::find(names, procedure);
+                const auto index = static_cast<std::size_t>(found - names.begin());
+                if (index == names.size()) {
+                    if (index == kUnimplementedSlots) {
+                        return Stop(procedure, "diagnostic procedure slots exhausted");
+                    }
+                    unimplemented_procedures_.emplace_back(procedure);
+                }
+                cpu.x[0] = context.thunk_base + 4 * (procedures.size() + index);
+                reason = "returned a diagnostic thunk for an unimplemented procedure";
+            }
+            if (context.trace_nvn && (context.trace_nvn_calls || (missing && cpu.x[0] == 0))) {
+                context.trace_nvn(&cpu, &context, name.data(), reason, true);
             }
             return BIWA_NSO_OK;
         }
@@ -382,11 +405,44 @@ BiwaNsoResult NvnFrame::Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint6
     return Stop("NVN lookup", "procedure name is too long");
 }
 
+BiwaNsoResult NvnFrame::UnimplementedProcedure(BiwaCpu* cpu, BiwaNsoContext* context) {
+    auto* self = static_cast<NvnFrame*>(context->port_data);
+    if (!self) {
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    const std::lock_guard lock(self->mutex_);
+    const auto base = context->thunk_base + 4 * Procedures().size();
+    if (cpu->pc < base || (cpu->pc - base) % 4 || (cpu->pc - base) / 4 >= self->unimplemented_procedures_.size()) {
+        return BIWA_NSO_MISSING_BLOCK;
+    }
+    const auto& name = self->unimplemented_procedures_[(cpu->pc - base) / 4];
+    try {
+        self->failure_.emplace(Errc::kUnsupported, std::format("[nvn] {} is not implemented", name));
+    } catch (const std::bad_alloc&) {
+        self->failure_.emplace(Errc::kIo, "NVN graphics allocation failed");
+    }
+    if (context->trace_nvn) {
+        self->TraceCall(*cpu, *context, name.c_str(), BIWA_NSO_HOST_CALLBACK_FAILED);
+    }
+    return BIWA_NSO_HOST_CALLBACK_FAILED;
+}
+
 BiwaNsoResult NvnFrame::GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (cpu.x[0] != 0 && !IsObject(Object::kDevice, cpu.x[0])) {
         return Stop("nvnDeviceGetProcAddress", "unknown device");
     }
     return Lookup(cpu, context, cpu.x[1], false);
+}
+
+BiwaNsoResult NvnFrame::SetDepthMode(BiwaCpu& cpu, BiwaNsoContext&) {
+    if (!IsObject(Object::kDevice, cpu.x[0])) {
+        return Stop("nvnDeviceSetDepthMode", "unknown device");
+    }
+    // Vulkan already clips Z in [0, W] for NEAR_IS_ZERO.
+    if (W(cpu, 1) != 1) {
+        return Stop("nvnDeviceSetDepthMode", "only NVN_DEPTH_MODE_NEAR_IS_ZERO is supported");
+    }
+    return BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context) {
@@ -1076,7 +1132,8 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
                                   texture.format == kDepth24Stencil8Format;
     const bool compressed = texture.format == kBc1RgbaSrgb || texture.format == kBc4Unorm ||
                             texture.format == kBc5Snorm;
-    if (texture.target != kTexture2D || (!four_byte_format && !compressed) ||
+    const bool one_byte_format = texture.format == kR8UnormFormat;
+    if (texture.target != kTexture2D || (!four_byte_format && !one_byte_format && !compressed) ||
         (texture.flags & ~flags) || texture.width == 0 || texture.width > kMaxTextureExtent ||
         texture.height == 0 || texture.height > kMaxTextureExtent || texture.depth != 1 || texture.samples > 1 ||
         texture.levels == 0 || texture.levels > std::bit_width(std::max(texture.width, texture.height))) {
@@ -1101,7 +1158,7 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     constexpr std::uint64_t gob_rows = 8;
     constexpr std::uint64_t gob_bytes = gob_width * gob_rows;
     const auto pixels_per_block = compressed ? 4u : 1u;
-    const auto bytes_per_block = texture.format == kBc5Snorm ? 16u : (compressed ? 8u : 4u);
+    const auto bytes_per_block = compressed ? (texture.format == kBc5Snorm ? 16u : 8u) : (one_byte_format ? 1u : 4u);
     const auto blocks = [pixels_per_block](std::uint32_t pixels) {
         return (pixels + pixels_per_block - 1) / pixels_per_block;
     };

@@ -7,7 +7,7 @@
       "modules": {
         "main": {
           "build_id": "060102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-          "sha256": "4832b57526db62453d8225367099cc7a2aa2afe0476e2f38cb7912fe839359e5"
+          "sha256": "83dcf40e88bee1e59d7d316993c981c1890d29a4d671bb1234c82fe3ebc5f88e"
         }
       },
       "takeovers": [
@@ -24,7 +24,7 @@
       "modules": {
         "main": {
           "build_id": "860102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-          "sha256": "e76ec1c2df27a79fa8cb15f6745eaf3173d4ecae0c15b86597662dc09b6a48de"
+          "sha256": "6e94609887f8f368e19e0db7f7463db30321542b5316a6bcbc1e87fdf77fe6b8"
         }
       },
       "takeovers": [

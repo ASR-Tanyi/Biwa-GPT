@@ -465,7 +465,7 @@ def build_frame_nso(shaders=None):
     immediate(0, 0)
     name(1, "nvnBiwaUnsupported")
     blr(19)
-    cbz(0, fail, nonzero=True)
+    cbz(0, fail)  # Lookup returns a diagnostic thunk. The frame does not call it.
 
     call("nvnDeviceBuilderSetDefaults", ((0, device_builder),))
     initialize("Device", device, device_builder)
