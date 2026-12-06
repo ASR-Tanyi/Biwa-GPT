@@ -216,7 +216,7 @@ if(NOT capture_size EQUAL 48)
 endif()
 
 set(prefixed "${WORK}/prefix capture.brfs")
-set(FRAME_ARGUMENTS --romfs "${raw_romfs}" --capture-romfs "${prefixed}" --include-prefix /fixture.txt)
+set(FRAME_ARGUMENTS --romfs "${raw_romfs}" --capture-romfs "${prefixed}" --include-prefix fixture.txt)
 include("${CMAKE_CURRENT_LIST_DIR}/frame_readback.cmake")
 file(SIZE "${prefixed}" prefixed_size)
 if(prefixed_size LESS_EQUAL 48 OR NOT err MATCHES "RomFS pre-pack included 1 files")

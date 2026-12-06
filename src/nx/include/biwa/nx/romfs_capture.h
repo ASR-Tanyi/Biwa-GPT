@@ -16,8 +16,8 @@ struct RomfsCaptureSummary {
 };
 
 // Writes each byte first read from the source at most once. The capture keeps the source's
-// logical size and pins the play folder's compiled manifest identity. Absolute path prefixes
-// pre-pack matching files and the RomFS metadata before the capture starts recording reads.
+// logical size and pins the play folder's compiled manifest identity. Path prefixes (with or
+// without a leading slash) pre-pack matching files and metadata before recording live reads.
 Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& path, const Sha256Digest& manifest,
                                 std::uint64_t limit = kRomfsCaptureLimit,
                                 std::span<const std::string_view> include_prefixes = {},

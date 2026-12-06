@@ -60,10 +60,14 @@ bool IsPathComponent(std::string_view name) {
 }
 
 bool IsPathPrefix(std::string_view prefix) {
-    if (!prefix.starts_with('/') || prefix.size() > kMaxRomfsPath) {
+    if (prefix.empty() || prefix.size() > kMaxRomfsPath) {
         return false;
     }
-    prefix.remove_prefix(1);
+    if (prefix.starts_with('/')) {
+        prefix.remove_prefix(1);
+    } else if (prefix.size() >= 2 && prefix[1] == ':') {
+        return false;
+    }
     while (!prefix.empty()) {
         const auto slash = prefix.find('/');
         if (!IsPathComponent(prefix.substr(0, slash))) {
@@ -98,7 +102,8 @@ struct CapturePlan {
 Result<CapturePlan> PlanCapture(const Storage& source, std::span<const std::string_view> prefixes, std::uint64_t limit) {
     for (const auto prefix : prefixes) {
         if (!IsPathPrefix(prefix)) {
-            return Failf(Errc::kInvalidArgument, "invalid RomFS path prefix '{}'", prefix);
+            return Failf(Errc::kInvalidArgument, "invalid RomFS path prefix '{}'. Use a RomFS path such as "
+                         "region_common/shader/.", prefix);
         }
     }
     const auto header = ReadStruct<RomfsHeader>(source, 0);
@@ -172,8 +177,12 @@ Result<CapturePlan> PlanCapture(const Storage& source, std::span<const std::stri
             bool include = false;
             for (std::size_t i = 0; i < prefixes.size(); ++i) {
                 const auto prefix = prefixes[i];
-                if (path.starts_with(prefix) &&
-                    (prefix.ends_with('/') || path.size() == prefix.size() || path[prefix.size()] == '/')) {
+                auto candidate = std::string_view(path);
+                if (!prefix.starts_with('/')) {
+                    candidate.remove_prefix(1);
+                }
+                if (candidate.starts_with(prefix) &&
+                    (prefix.ends_with('/') || candidate.size() == prefix.size() || candidate[prefix.size()] == '/')) {
                     matched[i] = include = true;
                 }
             }

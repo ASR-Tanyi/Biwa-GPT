@@ -989,13 +989,15 @@ bool CheckPrefixedRomfsCapture(std::filesystem::path path) {
     });
     const auto storage = biwa::nx::MakeMemoryStorage(source);
     const biwa::Sha256Digest identity{93};
-    const std::array<std::string_view, 3> prefixes{"/shader", "/shader/nested/", "/shader/large.bin"};
-    const std::array<std::string_view, 1> missing{"/shader/missing/"}, invalid{"/shader/../"};
+    const std::array<std::string_view, 3> prefixes{"shader", "shader/nested/", "/shader/large.bin"};
+    const std::array<std::string_view, 1> missing{"/shader/missing/"}, invalid{"/shader/../"},
+        converted{"C:/Program Files/Git/shader/"};
     path += ".prefix.brfs";
     std::filesystem::remove(path);
     if (CaptureRomfs(storage, path, identity, 0x10000, prefixes) || std::filesystem::exists(path) ||
         CaptureRomfs(storage, path, identity, biwa::nx::kRomfsCaptureLimit, missing) ||
         CaptureRomfs(storage, path, identity, biwa::nx::kRomfsCaptureLimit, invalid) ||
+        CaptureRomfs(storage, path, identity, biwa::nx::kRomfsCaptureLimit, converted) ||
         std::filesystem::exists(path)) {
         return false;
     }

@@ -115,8 +115,10 @@ Use `--include-prefix` with `--capture-romfs` to pack files before boot, even if
 ```powershell
 .\eow-play\echoes-of-wisdom.exe --offscreen --strict-ipc `
   --romfs "D:\Dumps\romfs.bin" --trace eow-next.jsonl --capture-romfs eow-next.brfs `
-  --include-prefix "/region_common/shader/"
+  --include-prefix "region_common/shader/"
 ```
+
+Prefixes are relative to the RomFS root and accept an optional leading slash. In Git Bash, use the form above so the shell leaves the prefix intact. With an older launcher that requires a leading slash, put `MSYS2_ARG_CONV_EXCL='/region_common/shader/'` before the executable on your Git Bash command line. [MSYS2 argument conversion](https://www.msys2.org/docs/filesystem-paths/#process-arguments)
 
 Replay from an executable built for the same ExeFS revision.
 

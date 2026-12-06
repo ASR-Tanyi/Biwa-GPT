@@ -205,7 +205,11 @@ int main(int argc, char** argv) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {
                 options.strict_ipc = true;
-            } else if (option == "--include-prefix" && i + 1 < argc && argv[i + 1][0] == '/') {
+            } else if (option == "--include-prefix") {
+                if (i + 1 == argc || argv[i + 1][0] == '\0' || std::string_view(argv[i + 1]).starts_with("--")) {
+                    std::cerr << "--include-prefix needs a RomFS path such as region_common/shader/\n";
+                    return usage();
+                }
                 options.include_prefixes.emplace_back(argv[++i]);
             } else {
                 const auto path = std::ranges::find(paths, option, [](const auto& item) { return item.first; });
