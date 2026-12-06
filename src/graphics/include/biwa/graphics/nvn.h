@@ -84,11 +84,22 @@ class NvnFrame {
     };
     static_assert(sizeof(TextureBuilder) == sizeof(Builder) && std::is_trivial_v<TextureBuilder>);
 
+    struct PackagedTextureLayout {
+        std::uint64_t bits;
+        std::uint64_t present;
+    };
+    struct TextureBuilderStorage {
+        Builder builder;
+        PackagedTextureLayout packaged;
+    };
+    static_assert(sizeof(TextureBuilderStorage) <= 0x80 && std::is_trivial_v<TextureBuilderStorage>);
+
     struct TextureLayout {
         std::uint64_t size;
         std::uint64_t alignment;
     };
-    static std::optional<TextureLayout> GuestTextureLayout(const TextureBuilder& texture);
+    static std::optional<TextureLayout> GuestTextureLayout(const TextureBuilder& texture,
+                                                           const PackagedTextureLayout& packaged);
 
     struct TextureView {
         static constexpr std::uint32_t kIdentitySwizzle = 2 | (3 << 3) | (4 << 6) | (5 << 9);
@@ -228,11 +239,13 @@ class NvnFrame {
     struct Texture;
     struct ClearTarget {
         std::shared_ptr<Texture> texture;
+        FrameColorFormat format;
         Clear clear;
     };
 
     struct DrawRange {
         std::shared_ptr<Texture> texture;
+        FrameColorFormat format;
         std::uint64_t buffer;
         std::uint64_t address;
         std::size_t bytes;
@@ -255,6 +268,7 @@ class NvnFrame {
 
     struct FrameContents {
         Rgba8 color{};
+        std::optional<FrameColorFormat> format;
         std::vector<std::byte> vertices;
         std::vector<FrameDraw> draws;
     };
@@ -293,6 +307,7 @@ class NvnFrame {
         std::uint64_t memory_callback_data = 0;
         std::optional<Recording> recording;
         std::shared_ptr<Texture> texture;
+        FrameColorFormat target_format = FrameColorFormat::kRgba8;
         std::uint64_t vertex_buffer = 0;
         std::uint64_t vertex_address = 0;
         std::uint64_t vertex_size = 0;
@@ -344,8 +359,9 @@ class NvnFrame {
     static std::uint64_t BuilderTag(Object kind);
     static Builder DefaultBuilder(Object kind);
     BiwaNsoResult ReadBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address,
-                              Builder& builder, bool allow_uninitialized = false);
-    BiwaNsoResult WriteBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address, const Builder& builder);
+                              Builder& builder, bool allow_uninitialized = false, bool* initialized = nullptr);
+    BiwaNsoResult WriteBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address, const Builder& builder,
+                               const PackagedTextureLayout* packaged = nullptr);
     [[nodiscard]] const Resource* FindObject(Object kind, std::uint64_t address) const;
     [[nodiscard]] Resource* FindObject(Object kind, std::uint64_t address);
     [[nodiscard]] bool IsObject(Object kind, std::uint64_t address) const;
@@ -375,6 +391,7 @@ class NvnFrame {
     BiwaNsoResult RegisterTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RegisterSampler(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureBuilderFlags(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetPackagedTextureLayout(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool alignment> BiwaNsoResult TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetTextureViewSwizzle(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context);

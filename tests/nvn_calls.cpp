@@ -154,6 +154,39 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         return false;
     }
 
+    constexpr std::uint64_t packaged_address = label_address + 0x20;
+    constexpr std::uint64_t packaged = 0x1000700000001;
+    constexpr std::uint64_t different_layout = 0;
+    if (!Write(&memory, packaged_address, &packaged, sizeof(packaged)) ||
+        call("nvnTextureBuilderSetDefaults", {texture_builder}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 64, 65}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFlags", {texture_builder, 4}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, packaged_address}) != BIWA_NSO_OK ||
+        !Write(&memory, packaged_address, &different_layout, sizeof(different_layout))) {
+        std::cerr << "The builder must copy the packaged layout by value\n";
+        return false;
+    }
+    for (const auto& [format, size] : std::array{std::pair{0x46u, 4096u}, std::pair{0x49u, 4096u},
+                                                std::pair{0x4cu, 8192u}}) {
+        if (call("nvnTextureBuilderSetFormat", {texture_builder, format}) != BIWA_NSO_OK ||
+            call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
+            call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != size ||
+            call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - size}) != BIWA_NSO_OK ||
+            call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+            call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK) {
+            std::cerr << "Compressed textures must fit the packaged GOB height and block footprint\n";
+            return false;
+        }
+    }
+    if (call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, 0}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 33}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 12288) {
+        std::cerr << "Clearing the packaged layout must restore automatic sizing\n";
+        return false;
+    }
+
     if (call("nvnTextureBuilderSetDefaults", {texture_builder}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetFormat", {texture_builder, 0x38}) != BIWA_NSO_OK ||
@@ -377,7 +410,8 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         std::cerr << "Color state should copy entirely in guest memory\n";
         return false;
     }
-    for (std::uint32_t i = 0; i < textures.size(); ++i) {
+    for (std::uint32_t frame = 0; frame < 4; ++frame) {
+        const auto i = frame % textures.size();
         std::uint32_t index = UINT32_MAX;
         const std::array<float, 4> clear{i == 0 ? 0.5f : 0.f, i == 1 ? 0.5f : 0.f, 0.f, 1.f};
         if (!call("nvnWindowAcquireTexture", {window, sync, data}) || cpu.x[0] != 0 ||
@@ -385,18 +419,20 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
             !call("nvnQueueWaitSync", {kQueue, sync}) || cpu.x[0] != 1) {
             return false;
         }
-        if (i == 0 && (!Write(&memory, data, &old_texture_recording, sizeof(old_texture_recording)) ||
+        if (frame == 0 && (!Write(&memory, data, &old_texture_recording, sizeof(old_texture_recording)) ||
                        !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
                        call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
                        !call("nvnDeviceFinalizeCommandHandle", {kDevice, old_texture_recording}))) {
             std::cerr << "A submission for the old texture must leave the reused address unchanged\n";
             return false;
         }
-        if (!Write(&memory, data + 24, &view, sizeof(view)) ||
+        if (!call("nvnTextureViewSetFormat", {view, i == 0 ? 0x25u : 0x38u}) ||
+            !Write(&memory, data + 24, &view, sizeof(view)) ||
             !Write(&memory, data, &textures[i], sizeof(textures[i])) ||
             !Write(&memory, data + 8, clear.data(), sizeof(clear)) ||
             !call("nvnCommandBufferBeginRecording", {command}) ||
             !call("nvnCommandBufferSetRenderTargets", {command, 1, data, data + 24}) ||
+            !call("nvnTextureViewSetFormat", {view, 0x38}) ||
             !call("nvnCommandBufferClearColor", {command, 0, data + 8, 15}) ||
             !call("nvnCommandBufferEndRecording", {command})) {
             std::cerr << "Frame recording must target the selected texture\n";
@@ -408,16 +444,16 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
             return false;
         }
         if (!call("nvnQueuePresentTexture", {kQueue, window, i})) {
-            if (i == 0 && nvn.failure() && nvn.failure()->code() == biwa::Errc::kNotFound) {
+            if (frame == 0 && nvn.failure() && nvn.failure()->code() == biwa::Errc::kNotFound) {
                 return true;  // Headless runners without a Vulkan driver still exercise the object and command ABI.
             }
             return false;
         }
-        const biwa::graphics::Rgba8 expected = i == 0 ? biwa::graphics::Rgba8{188, 0, 0, 255}
+        const biwa::graphics::Rgba8 expected = i == 0 ? biwa::graphics::Rgba8{128, 0, 0, 255}
                                                      : biwa::graphics::Rgba8{0, 188, 0, 255};
-        if (nvn.frames() != i + 1 || !nvn.pixels() || nvn.pixels()->center != expected ||
+        if (nvn.frames() != frame + 1 || !nvn.pixels() || nvn.pixels()->center != expected ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, handle})) {
-            std::cerr << "A multi-texture window must rotate and present the corresponding pixels\n";
+            std::cerr << "The window must rotate textures and present the snapshotted UNORM or sRGB view\n";
             return false;
         }
     }

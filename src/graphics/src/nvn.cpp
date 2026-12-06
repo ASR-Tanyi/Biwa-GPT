@@ -25,6 +25,9 @@ constexpr std::uint32_t kRgba8Format = 0x25;
 constexpr std::uint32_t kDepth24Stencil8Format = 0x35;
 constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
 constexpr std::uint32_t kR11G11B10FloatFormat = 0x3f;
+constexpr std::uint32_t kBc1RgbaSrgb = 0x46;
+constexpr std::uint32_t kBc4Unorm = 0x49;
+constexpr std::uint32_t kBc5Snorm = 0x4c;
 constexpr std::uint32_t kTextureDisplay = 0x01;
 constexpr std::uint32_t kTextureImage = 0x04;
 constexpr std::uint32_t kTextureCompressible = 0x08;
@@ -53,6 +56,10 @@ constexpr std::uint32_t kControlMemoryAlignment = 8;
 
 constexpr bool IsRgba8(std::uint32_t format) {
     return format == kRgba8Format || format == kRgba8SrgbFormat;
+}
+
+constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
+    return format == kRgba8SrgbFormat ? FrameColorFormat::kRgba8Srgb : FrameColorFormat::kRgba8;
 }
 
 constexpr std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) {
@@ -210,6 +217,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
          Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::width, &Builder::height>>},
         {"nvnTextureBuilderSetStorage",
          Invoke<&NvnFrame::SetBuilderFields<Object::kTexture, &Builder::storage, &Builder::byte_count_or_offset>>},
+        {"nvnTextureBuilderSetPackagedTextureLayout", Invoke<&NvnFrame::SetPackagedTextureLayout>},
         {"nvnTextureBuilderGetStorageAlignment", Invoke<&NvnFrame::TextureStorage<true>>},
         {"nvnTextureBuilderGetStorageSize", Invoke<&NvnFrame::TextureStorage<false>>},
         {"nvnTextureViewSetDefaults", Invoke<&NvnFrame::StateDefaults<TextureView>>},
@@ -516,13 +524,17 @@ bool NvnFrame::OverlapsPoolStorage(std::uint64_t address, std::uint64_t size) co
 }
 
 BiwaNsoResult NvnFrame::ReadBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address,
-                                    Builder& builder, bool allow_uninitialized) {
+                                    Builder& builder, bool allow_uninitialized, bool* initialized) {
     const auto& layout = Layout(kind);
     if (address == 0 || address % alignof(Builder) != 0 ||
         !Probe(context, address, layout.builder_size, false) || !ReadGuest(context, address, builder)) {
         return MemoryFault(context, address);
     }
-    if (builder.tag != BuilderTag(kind)) {
+    const bool tagged = builder.tag == BuilderTag(kind);
+    if (initialized) {
+        *initialized = tagged;
+    }
+    if (!tagged) {
         if (!allow_uninitialized) {
             return Stop(layout.name, "builder has not been initialized");
         }
@@ -531,12 +543,15 @@ BiwaNsoResult NvnFrame::ReadBuilder(BiwaNsoContext& context, Object kind, std::u
     return BIWA_NSO_OK;
 }
 
-BiwaNsoResult NvnFrame::WriteBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address, const Builder& builder) {
+BiwaNsoResult NvnFrame::WriteBuilder(BiwaNsoContext& context, Object kind, std::uint64_t address, const Builder& builder,
+                                    const PackagedTextureLayout* packaged) {
     const auto& layout = Layout(kind);
     if (OverlapsObjects(address, layout.builder_size) || OverlapsPoolStorage(address, layout.builder_size)) {
         return Stop(layout.name, "builder overlaps an active object or pool");
     }
-    if (!Probe(context, address, layout.builder_size, true) || !WriteGuest(context, address, builder)) {
+    if (!Probe(context, address, layout.builder_size, true) ||
+        !(packaged ? WriteGuest(context, address, TextureBuilderStorage{builder, *packaged})
+                   : WriteGuest(context, address, builder))) {
         return MemoryFault(context, address);
     }
     return BIWA_NSO_OK;
@@ -551,7 +566,8 @@ BiwaNsoResult NvnFrame::SetDefaults(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     auto builder = DefaultBuilder(kind);
     builder.device = previous.device;
-    return WriteBuilder(context, kind, cpu.x[0], builder);
+    const PackagedTextureLayout empty{};
+    return WriteBuilder(context, kind, cpu.x[0], builder, kind == Object::kTexture ? &empty : nullptr);
 }
 
 template <NvnFrame::Object kind>
@@ -560,12 +576,14 @@ BiwaNsoResult NvnFrame::SetDevice(BiwaCpu& cpu, BiwaNsoContext& context) {
         return Stop(Layout(kind).name, "builder requires an initialized device");
     }
     Builder builder;
-    const auto read = ReadBuilder(context, kind, cpu.x[0], builder, true);
+    bool initialized;
+    const auto read = ReadBuilder(context, kind, cpu.x[0], builder, true, &initialized);
     if (read != BIWA_NSO_OK) {
         return read;
     }
     builder.device = cpu.x[1];
-    return WriteBuilder(context, kind, cpu.x[0], builder);
+    const PackagedTextureLayout empty{};
+    return WriteBuilder(context, kind, cpu.x[0], builder, kind == Object::kTexture && !initialized ? &empty : nullptr);
 }
 
 template <NvnFrame::Object kind, auto... fields>
@@ -742,12 +760,17 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
             }
         } else {
             const auto texture = std::bit_cast<TextureBuilder>(builder);
-            const auto layout = GuestTextureLayout(texture);
+            PackagedTextureLayout packaged{};
+            if (!ReadGuest(context, cpu.x[1] + sizeof(Builder), packaged)) {
+                return MemoryFault(context, cpu.x[1] + sizeof(Builder));
+            }
+            const auto layout = GuestTextureLayout(texture, packaged);
             if (!layout) {
                 return Stop("nvnTextureInitialize",
                             std::format("unsupported texture target {:#x}, format {:#x}, flags {:#x}, {} x {} x {}, "
-                                        "{} levels, {} samples", texture.target, texture.format, texture.flags,
-                                        texture.width, texture.height, texture.depth, texture.levels, texture.samples));
+                                        "{} levels, {} samples, packaged layout {:#x}", texture.target, texture.format,
+                                        texture.flags, texture.width, texture.height, texture.depth, texture.levels,
+                                        texture.samples, packaged.bits));
             }
             if (texture.levels != 1 || offset % layout->alignment || layout->size > available ||
                 ((texture.flags & kTextureCompressible) && !(pool->builder.flags & kCompressiblePool))) {
@@ -1045,12 +1068,15 @@ BiwaNsoResult NvnFrame::RegisterSampler(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
-std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const TextureBuilder& texture) {
+std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const TextureBuilder& texture,
+                                                                 const PackagedTextureLayout& packaged) {
     constexpr auto flags = kTextureDisplay | kTextureImage | kTextureCompressible | kTextureLinear |
                            kTextureLinearRenderTarget | kTextureMinimalLayout;
     const bool four_byte_format = IsRgba8(texture.format) || texture.format == kR11G11B10FloatFormat ||
                                   texture.format == kDepth24Stencil8Format;
-    if (texture.target != kTexture2D || !four_byte_format ||
+    const bool compressed = texture.format == kBc1RgbaSrgb || texture.format == kBc4Unorm ||
+                            texture.format == kBc5Snorm;
+    if (texture.target != kTexture2D || (!four_byte_format && !compressed) ||
         (texture.flags & ~flags) || texture.width == 0 || texture.width > kMaxTextureExtent ||
         texture.height == 0 || texture.height > kMaxTextureExtent || texture.depth != 1 || texture.samples > 1 ||
         texture.levels == 0 || texture.levels > std::bit_width(std::max(texture.width, texture.height))) {
@@ -1058,7 +1084,7 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     }
     const bool big_page = (texture.flags & (kTextureDisplay | kTextureCompressible)) != 0;
     if (texture.flags & (kTextureLinear | kTextureLinearRenderTarget)) {
-        if (texture.levels != 1) {
+        if (texture.levels != 1 || !four_byte_format || packaged.present) {
             return std::nullopt;
         }
         const auto pitch_alignment = (texture.flags & kTextureLinearRenderTarget) ? 128u : 32u;
@@ -1074,13 +1100,22 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     constexpr std::uint64_t gob_width = 64;
     constexpr std::uint64_t gob_rows = 8;
     constexpr std::uint64_t gob_bytes = gob_width * gob_rows;
-    const auto base_gobs = std::max(1u, texture.height * 3 / (2 * static_cast<unsigned>(gob_rows)));
-    const auto base_block_height = std::min(16u, std::bit_floor(base_gobs));
+    const auto pixels_per_block = compressed ? 4u : 1u;
+    const auto bytes_per_block = texture.format == kBc5Snorm ? 16u : (compressed ? 8u : 4u);
+    const auto blocks = [pixels_per_block](std::uint32_t pixels) {
+        return (pixels + pixels_per_block - 1) / pixels_per_block;
+    };
+    const auto base_gobs = std::max(1u, blocks(texture.height) * 3 / (2 * static_cast<unsigned>(gob_rows)));
+    const auto packaged_height = static_cast<unsigned>(packaged.bits & 15);
+    if (packaged.present && ((packaged.bits & 0xfff0) || packaged_height > 4)) {
+        return std::nullopt;
+    }
+    const auto base_block_height = packaged.present ? 1u << packaged_height : std::min(16u, std::bit_floor(base_gobs));
     std::uint64_t size = 0;
     std::uint64_t minimal_size = 0;
     for (std::uint32_t level = 0; level < texture.levels; ++level) {
-        const auto row_bytes = 4u * std::max(1u, texture.width >> level);
-        const auto rows = std::max(1u, texture.height >> level);
+        const auto row_bytes = bytes_per_block * blocks(std::max(1u, texture.width >> level));
+        const auto rows = blocks(std::max(1u, texture.height >> level));
         const auto rows_in_gobs = AlignUp(rows, gob_rows) / gob_rows;
         const auto block_height = std::min<std::uint64_t>(base_block_height, std::bit_ceil(rows_in_gobs));
         const auto padded_row_bytes = AlignUp(row_bytes, gob_width);
@@ -1088,7 +1123,8 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
         minimal_size += padded_row_bytes * AlignUp(rows, gob_rows);
     }
     const auto alignment = big_page ? 65536 : gob_bytes;
-    return TextureLayout{AlignUp((texture.flags & kTextureMinimalLayout) ? minimal_size : size, alignment), alignment};
+    const auto footprint = (texture.flags & kTextureMinimalLayout) && !packaged.present ? minimal_size : size;
+    return TextureLayout{AlignUp(footprint, alignment), alignment};
 }
 
 template <bool alignment>
@@ -1099,15 +1135,33 @@ BiwaNsoResult NvnFrame::TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context) {
         return read;
     }
     const auto texture = std::bit_cast<TextureBuilder>(builder);
-    const auto layout = GuestTextureLayout(texture);
+    PackagedTextureLayout packaged{};
+    if (!ReadGuest(context, cpu.x[0] + sizeof(Builder), packaged)) {
+        return MemoryFault(context, cpu.x[0] + sizeof(Builder));
+    }
+    const auto layout = GuestTextureLayout(texture, packaged);
     if (!layout) {
         return Stop(alignment ? "nvnTextureBuilderGetStorageAlignment" : "nvnTextureBuilderGetStorageSize",
                     std::format("unsupported texture target {:#x}, format {:#x}, flags {:#x}, {} x {} x {}, "
-                                "{} levels, {} samples", texture.target, texture.format, texture.flags,
-                                texture.width, texture.height, texture.depth, texture.levels, texture.samples));
+                                "{} levels, {} samples, packaged layout {:#x}", texture.target, texture.format,
+                                texture.flags, texture.width, texture.height, texture.depth, texture.levels,
+                                texture.samples, packaged.bits));
     }
     cpu.x[0] = alignment ? layout->alignment : layout->size;
     return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::SetPackagedTextureLayout(BiwaCpu& cpu, BiwaNsoContext& context) {
+    Builder builder;
+    const auto result = ReadBuilder(context, Object::kTexture, cpu.x[0], builder);
+    if (result != BIWA_NSO_OK) {
+        return result;
+    }
+    PackagedTextureLayout packaged{.present = cpu.x[1] != 0};
+    if (packaged.present && !ReadGuest(context, cpu.x[1], packaged.bits)) {
+        return MemoryFault(context, cpu.x[1]);
+    }
+    return WriteBuilder(context, Object::kTexture, cpu.x[0], builder, &packaged);
 }
 
 BiwaNsoResult NvnFrame::TextureBuilderFlags(BiwaCpu& cpu, BiwaNsoContext& context) {
@@ -1547,12 +1601,13 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
     const auto* image = FindObject(Object::kTexture, texture);
     if (!image || image->builder.device != state->recording->device || !IsRgba8(image->builder.format) ||
         view.first_level || view.levels > 1 ||
-        view.first_layer || view.layers > 1 || (view.format && view.format != image->builder.format) ||
+        view.first_layer || view.layers > 1 || (view.format && !IsRgba8(view.format)) ||
         view.swizzle != TextureView::kIdentitySwizzle || view.depth_stencil_mode ||
         (view.target != UINT32_MAX && view.target != kTexture2D)) {
         return Stop("nvnCommandBufferSetRenderTargets", "unknown texture or unsupported view");
     }
     state->texture = std::get<std::shared_ptr<Texture>>(image->state);
+    state->target_format = ColorFormat(view.format ? view.format : image->builder.format);
     return BIWA_NSO_OK;
 }
 
@@ -1574,7 +1629,7 @@ BiwaNsoResult NvnFrame::ClearColor(BiwaCpu& cpu, BiwaNsoContext& context) {
         }
         command.color[i] = static_cast<std::uint8_t>(std::lround(std::clamp(values[i], 0.f, 1.f) * 255.f));
     }
-    state->recording->commands.emplace_back(ClearTarget{state->texture, command});
+    state->recording->commands.emplace_back(ClearTarget{state->texture, state->target_format, command});
     return BIWA_NSO_OK;
 }
 
@@ -1672,7 +1727,8 @@ BiwaNsoResult NvnFrame::DrawArrays(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnCommandBufferDrawArrays", "draw exceeds the bound vertex range");
     }
     state->recording->commands.emplace_back(DrawRange{
-        state->texture, state->vertex_buffer, state->vertex_address + offset, static_cast<std::size_t>(size),
+        state->texture, state->target_format, state->vertex_buffer, state->vertex_address + offset,
+        static_cast<std::size_t>(size),
         std::move(draw),
     });
     return BIWA_NSO_OK;
@@ -1804,11 +1860,20 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     image.draws.clear();
                 } else if (clear->clear.mask != 0 && !image.draws.empty()) {
                     return Stop("nvnQueueSubmitCommands", "masked clear after a draw is unsupported");
+                } else if (clear->clear.mask != 0 && image.format && image.format != clear->format) {
+                    return Stop("nvnQueueSubmitCommands", "changing the attachment view requires a full clear");
+                }
+                if (clear->clear.mask != 0) {
+                    image.format = clear->format;
                 }
                 clear->clear.Apply(image.color);
             } else {
                 const auto& draw = std::get<DrawRange>(command);
                 auto& image = edit(draw.texture);
+                if (image.format && image.format != draw.format) {
+                    return Stop("nvnQueueSubmitCommands", "changing the attachment view requires a full clear");
+                }
+                image.format = draw.format;
                 const auto first = image.vertices.size();
                 if (draw.bytes > image.vertices.max_size() - first) {
                     return Stop("nvnQueueSubmitCommands", "vertex upload size overflows");
@@ -1863,7 +1928,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     auto& target = mode_ == FrameMode::kWindow ? window.swapchain : offscreen_;
     const auto extent = image.extent;
-    const auto format = image.format == kRgba8SrgbFormat ? FrameColorFormat::kRgba8Srgb : FrameColorFormat::kRgba8;
+    const auto format = ColorFormat(image.format);
     if (!target) {
         auto opened = VulkanFrame::Create(mode_, extent, FramePipeline::kProgrammable,
                                           static_cast<std::uint32_t>(window.textures.size()), format);
@@ -1874,7 +1939,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext&) {
         target.emplace(std::move(*opened));
     }
     auto result = target->RenderTexture(image.id, extent, image.contents.color,
-                                       image.contents.vertices, image.contents.draws, format);
+                                       image.contents.vertices, image.contents.draws, format, image.contents.format);
     if (!result) {
         failure_ = std::move(result).error();
         return BIWA_NSO_HOST_CALLBACK_FAILED;

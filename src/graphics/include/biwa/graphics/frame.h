@@ -104,7 +104,8 @@ class VulkanFrame {
     Result<std::optional<FramePixels>> Render(const Rgba8& background, std::span<const DrawTriangle> triangles);
     Result<std::optional<FramePixels>> RenderTexture(std::uint64_t texture, FrameExtent extent, const Rgba8& background,
                                                     std::span<const std::byte> vertices, std::span<const FrameDraw> draws,
-                                                    FrameColorFormat format = FrameColorFormat::kRgba8);
+                                                    FrameColorFormat format = FrameColorFormat::kRgba8,
+                                                    std::optional<FrameColorFormat> view_format = {});
     void ReleaseTexture(std::uint64_t texture);
     void WaitForClose();
 

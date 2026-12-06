@@ -65,7 +65,8 @@ static inline __attribute__((always_inline)) SemVector biwa_fp_native_arithmetic
 #pragma STDC FENV_ACCESS ON
 #pragma clang fp contract(off)
 #define BIWA_FP_ARITHMETIC(x, y) \
-    (op == SEM_VF_ADD ? (x) + (y) : op == SEM_VF_SUB ? (x) - (y) : op == SEM_VF_MUL ? (x) * (y) : (x) / (y))
+    (op == SEM_VF_ADD ? (x) + (y) : op == SEM_VF_SUB || op == SEM_VF_ABD ? (x) - (y) \
+        : op == SEM_VF_MUL ? (x) * (y) : (x) / (y))
     if (lanes == 1) {
         if (dbl) {
             const double x = sem_f64(a[0]), y = sem_f64(b[0]);
@@ -127,14 +128,14 @@ static inline SemVector biwa_fp_binary_fast(uint32_t fpcr, uint32_t* fpsr, unsig
         if (op >= SEM_VF_CMEQ) {
             return biwa_fp_low_lanes(biwa_fp_native_compare(op, dbl, a, b), size, lanes);
         }
-        if (op >= SEM_VF_MAX) {
+        if (op >= SEM_VF_MAX && op <= SEM_VF_MINNM) {
             const bool max = op == SEM_VF_MAX || op == SEM_VF_MAXNM;
             return biwa_fp_low_lanes(biwa_fp_native_minmax(max, dbl, a, b), size, lanes);
         }
         const unsigned before = flush ? _mm_getcsr() : 0;
         const SemVector result = biwa_fp_native_arithmetic(op, dbl, lanes, a, b);
         if (!biwa_fp_has_nan(dbl, lanes, result) && !biwa_fp_near_underflow(dbl, lanes, flush, result)) {
-            return biwa_fp_low_lanes(result, size, lanes);
+            return biwa_fp_low_lanes(op == SEM_VF_ABD ? biwa_fp_magnitudes(dbl, result) : result, size, lanes);
         }
         if (flush) {
             // The exact FZ path may suppress a speculative x86 inexact flag.

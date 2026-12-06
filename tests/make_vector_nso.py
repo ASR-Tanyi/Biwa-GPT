@@ -143,13 +143,13 @@ def fp_words(rng):
                 for sample in range(4):
                     d, n = code_registers(rng, sample)
                     yield 0x1E200000 | (opc << 16) | (sf << 31) | (dbl << 22) | (n << 5) | d
-    # FADD, FSUB, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, then register compares.
+    # FADD, FSUB, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, FABD, then register compares.
     scalar = (0x1E202800, 0x1E203800, 0x1E200800, 0x1E201800,
               0x1E204800, 0x1E205800, 0x1E206800, 0x1E207800,
-              0x5E20E400, 0x7E20E400, 0x7EA0E400)
+              0x7EA0D400, 0x5E20E400, 0x7E20E400, 0x7EA0E400)
     packed = (0x0E20D400, 0x0EA0D400, 0x2E20DC00, 0x2E20FC00,
               0x0E20F400, 0x0EA0F400, 0x0E20C400, 0x0EA0C400,
-              0x0E20E400, 0x2E20E400, 0x2EA0E400)
+              0x2EA0D400, 0x0E20E400, 0x2E20E400, 0x2EA0E400)
     for forms, arrangements in ((scalar, ((0, 0), (0, 1))), (packed, ((0, 0), (1, 0), (1, 1)))):
         for form in forms:
             for q, dbl in arrangements:

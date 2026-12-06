@@ -940,6 +940,8 @@ inline std::optional<unsigned> FpBinaryKind(Op op) {
         case Op::FADD_2: return SEM_VF_ADD;
         case Op::FSUB_float:
         case Op::FSUB_2: return SEM_VF_SUB;
+        case Op::FABD_2:
+        case Op::FABD_4: return SEM_VF_ABD;
         case Op::FMUL_float:
         case Op::FMUL_vec_2: return SEM_VF_MUL;
         case Op::FDIV_float:
