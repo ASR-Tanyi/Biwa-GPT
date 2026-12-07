@@ -307,6 +307,16 @@ GuestThreads::Clock::time_point GuestThreads::ReadyAt(const WaitTarget& target) 
     return threads_[target.thread].state == State::kExited ? Clock::time_point::min() : Clock::time_point::max();
 }
 
+void GuestThreads::RefreshEventWaits() {
+    const std::lock_guard lock(mutex_);
+    WakeReady();
+    for (auto& thread : threads_) {
+        if (thread.state == State::kJoin) {
+            thread.ready.notify_one();
+        }
+    }
+}
+
 BiwaNsoResult GuestThreads::Wait(Thread& thread) {
     auto& cpu = *thread.cpu;
     const auto count = static_cast<std::uint32_t>(cpu.x[2]);

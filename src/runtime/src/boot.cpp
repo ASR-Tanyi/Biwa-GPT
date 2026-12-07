@@ -52,6 +52,7 @@ constexpr std::uint16_t kSvcUnmapMemory = 0x05;
 constexpr std::uint16_t kSvcQueryMemory = 0x06;
 constexpr std::uint16_t kSvcMapSharedMemory = 0x13;
 constexpr std::uint16_t kSvcUnmapSharedMemory = 0x14;
+constexpr std::uint16_t kSvcCreateTransferMemory = 0x15;
 constexpr std::uint16_t kSvcClearEvent = 0x12;
 constexpr std::uint16_t kSvcCloseHandle = 0x16;
 constexpr std::uint16_t kSvcResetSignal = 0x17;
@@ -508,6 +509,13 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
         case kSvcUnmapSharedMemory:
             cpu->x[0] = MapSharedMemory(*cpu, execution, number == kSvcUnmapSharedMemory);
             return BIWA_NSO_OK;
+        case kSvcCreateTransferMemory: {
+            const auto transfer = execution.ipc.CreateTransferMemory(execution.memory, cpu->x[1], cpu->x[2],
+                                                                       static_cast<std::uint32_t>(cpu->x[3]));
+            cpu->x[0] = transfer.result;
+            cpu->x[1] = transfer.handle;
+            return BIWA_NSO_OK;
+        }
         case kSvcCloseHandle: {
             const auto closing = static_cast<std::uint32_t>(cpu->x[0]);
             const bool closed = execution.threads.Close(closing) || execution.ipc.CloseHandle(closing);
@@ -516,7 +524,7 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
         }
         case kSvcClearEvent:
         case kSvcResetSignal:
-            cpu->x[0] = execution.ipc.ClearVsyncEvent(static_cast<std::uint32_t>(cpu->x[0]), number == kSvcResetSignal);
+            cpu->x[0] = execution.ipc.ClearEvent(static_cast<std::uint32_t>(cpu->x[0]), number == kSvcResetSignal);
             return BIWA_NSO_OK;
         case kSvcConnectToNamedPort: {
             const auto connection = execution.ipc.ConnectToNamedPort(execution.memory, cpu->x[1]);
@@ -529,8 +537,11 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
             const bool observe = execution.trace.enabled() || execution.options.strict_ipc;
             IpcCall call{};
             const auto result = execution.ipc.SendSyncRequest(execution.memory, session, cpu->tpidrro_el0,
-                                                               observe ? &call : nullptr);
+                                                               &call);
             cpu->x[0] = result;
+            if (call.event_schedule_changed) {
+                execution.threads.RefreshEventWaits();
+            }
             if (observe) {
                 const auto issue = call.Issue(result);
                 execution.trace.Ipc(*cpu, number, session, call, result, issue);

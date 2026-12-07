@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "biwa/nx/storage.h"
+#include "audio_renderer.h"
 #include "shared_fonts.h"
 
 namespace biwa::runtime {
@@ -32,7 +33,13 @@ enum class IpcService {
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
-    kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory,
+    kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory, kAudioRendererManager,
+    kAudioRenderer, kAudioRendererEvent, kTransferMemory,
+};
+
+struct IpcEvent {
+    IpcService kind;
+    std::weak_ptr<HeadlessAudioRenderer> renderer;
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -49,6 +56,7 @@ struct IpcCall {
     std::array<char, 8> requested_service{};
     std::optional<std::uint32_t> result;
     bool control = false;
+    bool event_schedule_changed = false;
 
     [[nodiscard]] std::string_view Issue(std::uint32_t transport) const;
 };
@@ -68,9 +76,11 @@ class Ipc {
     [[nodiscard]] std::uint32_t SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t buffer,
                                                 IpcCall* call = nullptr);
     [[nodiscard]] bool CloseHandle(std::uint32_t handle);
-    [[nodiscard]] std::optional<IpcService> WaitEvent(std::uint32_t handle) const;
-    [[nodiscard]] std::chrono::steady_clock::time_point EventDeadline(IpcService event) const;
-    [[nodiscard]] std::uint32_t ClearVsyncEvent(std::uint32_t handle, bool reset);
+    [[nodiscard]] std::optional<IpcEvent> WaitEvent(std::uint32_t handle) const;
+    [[nodiscard]] std::chrono::steady_clock::time_point EventDeadline(const IpcEvent& event) const;
+    [[nodiscard]] std::uint32_t ClearEvent(std::uint32_t handle, bool reset);
+    [[nodiscard]] Connection CreateTransferMemory(const GuestMemory& memory, std::uint64_t address,
+                                                   std::uint64_t size, std::uint32_t permission);
     [[nodiscard]] std::optional<IpcService> SharedMemory(std::uint32_t handle) const;
     [[nodiscard]] std::uint32_t MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
     [[nodiscard]] std::uint32_t MapFontMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
@@ -81,6 +91,10 @@ class Ipc {
         IpcService service = IpcService::kManager;
         bool registered = false;
         bool domain = false;
+        std::shared_ptr<HeadlessAudioRenderer> renderer;
+        std::weak_ptr<HeadlessAudioRenderer> renderer_event;
+        std::uint64_t transfer_address = 0;
+        std::uint64_t transfer_size = 0;
     };
 
     struct Session {
@@ -126,6 +140,10 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchDisplay(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchHid(const IpcRequest& request, GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFonts(const IpcRequest& request, GuestMemory& memory);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioManager(
+        const IpcRequest& request, const GuestMemory& memory);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioRenderer(
+        SessionObject& session, const IpcRequest& request, GuestMemory& memory, IpcCall* call);
     [[nodiscard]] const SharedFonts& Fonts() const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 

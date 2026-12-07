@@ -13,11 +13,9 @@
 #include <utility>
 
 #include "biwa/runtime/boot.h"
+#include "ipc.h"
 
 namespace biwa::runtime {
-
-class Ipc;
-enum class IpcService;
 
 class GuestThreads {
    public:
@@ -32,6 +30,7 @@ class GuestThreads {
     [[nodiscard]] bool Close(std::uint32_t handle);
     BiwaCpu* Schedule(BiwaCpu& cpu, bool returned);
     BiwaNsoResult Call(BiwaCpu& cpu, std::uint16_t svc);
+    void RefreshEventWaits();
 
    private:
     using Clock = std::chrono::steady_clock;
@@ -39,7 +38,7 @@ class GuestThreads {
     enum class State { kCreated, kRunnable, kSleeping, kJoin, kMutex, kCondition, kExited };
 
     struct WaitTarget {
-        std::optional<IpcService> event;
+        std::optional<IpcEvent> event;
         std::uint8_t thread = 0;
     };
 

@@ -408,6 +408,65 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("pl:u must reject an overlapping IPC output and remove the mapping on unmap");
     }
 
+    auto get_audren = kGetSet;
+    get_audren[8] = 0x72647561;
+    get_audren[9] = 0x753a6e65;  // "audren:u"
+    if (!send(manager, get_audren) || !moved()) {
+        return Failure("SM must open the audio renderer manager");
+    }
+    const auto audren = reply[3];
+    constexpr std::array<std::uint32_t, 13> audio_config{
+        48000, 240, 30, 1, 96, 1, 14, 0, 1, 0, 0, 0, 0x3f564552,
+    };
+    std::array<std::uint32_t, 23> size_query{4, 21, 0, 0, kSfci, 0, 1, 0};
+    std::ranges::copy(audio_config, size_query.begin() + 8);
+    if (!send(audren, size_query) || !response(0, 8) || reply[8] != 0x67000 || reply[9] != 0) {
+        return Failure("audren:u must return the REV15 work-buffer size");
+    }
+    const auto work = reply[8];
+    cpu->x[1] = cpu->sp - 0x80000;
+    cpu->x[2] = work;
+    cpu->x[3] = 0;
+    if (!invoke(0x15, 0) || cpu->x[1] == 0) {
+        return Failure("The kernel must create a typed transfer-memory handle for the audio buffer");
+    }
+    const auto transfer = static_cast<std::uint32_t>(cpu->x[1]);
+    std::array<std::uint32_t, 33> open_audio{
+        4, 0x8000001a, 5, 0, 0, transfer, biwa::runtime::kCurrentProcessHandle, 0, kSfci,
+    };
+    std::ranges::copy(audio_config, open_audio.begin() + 12);
+    open_audio[26] = work;
+    if (!send(audren, open_audio) || !moved() || !with_handle(kCloseHandle, transfer, 0)) {
+        return Failure("OpenAudioRenderer must accept a work-buffer handle and return a renderer");
+    }
+    const auto renderer = reply[3];
+    auto audio_call = kGetLanguage;
+    audio_call[6] = 7;
+    if (!send(renderer, audio_call) || !response(0, 0x80000004) || reply[2] != 2 || reply[3] == 0) {
+        return Failure("The renderer must copy a system event handle");
+    }
+    const auto frame_event = reply[3];
+    const auto handles_address = cpu->sp - 0x180;
+    const auto wait_frame = [&](std::uint32_t delay, std::uint32_t result) {
+        cpu->x[1] = handles_address;
+        cpu->x[2] = 1;
+        cpu->x[3] = delay;
+        return invoke(0x18, result);
+    };
+    audio_call[6] = 5;
+    if (!context->write(context->state, handles_address, &frame_event, sizeof(frame_event)) ||
+        !wait_frame(0, 0xea01) || !send(renderer, audio_call) || !response(0) ||
+        !wait_frame(1000000000, 0) || cpu->x[1] != 0 || !with_handle(0x17, frame_event, 0) ||
+        !wait_frame(1000000000, 0)) {
+        return Failure("The audio event must wake Horizon waiters on consecutive frames");
+    }
+    audio_call[6] = 6;
+    if (!send(renderer, audio_call) || !response(0) || !wait_frame(0, 0xea01) ||
+        !with_handle(kCloseHandle, frame_event, 0) || !with_handle(kCloseHandle, renderer, 0) ||
+        !with_handle(kCloseHandle, audren, 0)) {
+        return Failure("Stopping the renderer must stop its frame event");
+    }
+
     auto get_account = kGetSet;
     get_account[8] = 0x3a636361;
     get_account[9] = 0x3075;  // "acc:u0"
