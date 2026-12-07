@@ -633,6 +633,20 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("GetEventHandle must return a copied handle");
     }
     const auto event = reply[3];
+    std::array<std::uint32_t, 15> boost_mode{
+        6, 13, 0, 0, 0x00140001, applet_event[5], 0, 0, kSfci, 1, 66, 0, 1, 0, 0,
+    };
+    if (!send(applet, boost_mode) || !domain_response(0)) {
+        return Failure("The common state getter must accept the fast-load CPU boost mode");
+    }
+    boost_mode[12] = 0;
+    if (!send(applet, boost_mode) || !domain_response(0)) {
+        return Failure("The common state getter must restore the normal CPU boost mode");
+    }
+    boost_mode[12] = 2;
+    if (!rejected(applet, boost_mode, 0x1c01)) {
+        return Failure("The applet CPU boost request accepts only normal and fast-load modes");
+    }
     applet_event[10] = 900;
     if (!send(applet, applet_event) || !domain_response(0)) {
         return Failure("The common state getter must accept the next-program notification setting");

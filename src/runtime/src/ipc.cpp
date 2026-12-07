@@ -1036,6 +1036,13 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         return request.payload[0] == 2 && preselected_user_pending_ ? StageDomainObject(IpcService::kAppletStorage)
                                                                   : IpcReply{.result = HorizonResult(128, 2)};
     }
+    if (service == IpcService::kAppletCommon && request.command == 66) {  // SetCpuBoostMode
+        if (request.payload_bytes != sizeof(std::uint32_t) || request.payload[0] > 1) {
+            return std::unexpected(kInvalidArgument);
+        }
+        // Guest boost modes select Switch clock profiles. Host clock policy is independent.
+        return IpcReply{};
+    }
     if (service == IpcService::kAppletStorageAccessor && request.command == 11) {  // Read
         if (request.payload_bytes != sizeof(std::uint64_t) || !request.Output()) {
             return std::unexpected(kInvalidArgument);
