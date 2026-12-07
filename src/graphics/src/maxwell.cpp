@@ -7,6 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <string_view>
 
 #include "maxwell_flow.h"
 
@@ -87,6 +88,26 @@ constexpr auto kSourceB = Field(20, 8);
 constexpr auto kCbufOperand = Field(20, 19);
 constexpr auto kImmediate = kCbufOperand | Field(56, 1);
 constexpr unsigned kFirstApplicationBank = 3;
+
+struct TextureOpcode {
+    std::uint64_t mask;
+    std::uint64_t encoding;
+    std::string_view name;
+};
+
+constexpr TextureOpcode kTextureOpcodes[]{
+    {0xfc38000000000000, 0xc038000000000000, "TEX"},
+    {0xfff8000000000000, 0xdeb8000000000000, "TEX.B"},
+    {0xf600000000000000, 0xd000000000000000, "TEXS"},
+    {0xff38000000000000, 0xdc38000000000000, "TLD"},
+    {0xff38000000000000, 0xdd38000000000000, "TLD.B"},
+    {0xf600000000000000, 0xd200000000000000, "TLDS"},
+    {0xfc38000000000000, 0xc838000000000000, "TLD4"},
+    {0xfff8000000000000, 0xdef8000000000000, "TLD4.B"},
+    {0xff40000000000000, 0xdf00000000000000, "TLD4S"},
+    {0xfff8000000000000, 0xdf48000000000000, "TXQ"},
+    {0xfff8000000000000, 0xdf50000000000000, "TXQ.B"},
+};
 
 enum class HalfForm { kAddConstant, kAddImmediate, kMulRegister, kMulImmediate, kFmaRegister, kFmaImmediate };
 enum class HalfInput : unsigned { kPacked, kFloat, kLow, kHigh };
@@ -387,7 +408,8 @@ Result<Id> Translator::ReadIndexedConstant(unsigned bank, Id offset) {
     }
     const auto slot = bank - kFirstApplicationBank;
     if (indexed_slot_ && *indexed_slot_ != slot) {
-        return Fail(Errc::kUnsupported, "Maxwell stage uses more than one indexed application uniform bank");
+        return Failf(Errc::kUnsupported, "indexed Maxwell application uniform bank c[{}] conflicts with c[{}]",
+                     bank, kFirstApplicationBank + *indexed_slot_);
     }
     if (!indexed_slot_) {
         indexed_slot_ = slot;
@@ -959,6 +981,11 @@ Status Translator::LowerInstruction(std::uint64_t word) {
             }
         }
         return {};
+    }
+    for (const auto& opcode : kTextureOpcodes) {
+        if ((word & opcode.mask) == opcode.encoding) {
+            return Failf(Errc::kUnsupported, "Maxwell texture instruction {} is not implemented", opcode.name);
+        }
     }
     return Fail(Errc::kUnsupported, "unsupported Maxwell opcode or modifiers");
 }

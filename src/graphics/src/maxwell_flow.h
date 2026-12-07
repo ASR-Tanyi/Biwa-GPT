@@ -55,7 +55,9 @@ struct ConstantLoad {
 };
 
 inline std::optional<ConstantLoad> DecodeConstantLoad(std::uint64_t word) {
-    if ((word & UINT64_C(0xfffeffc0000f0000)) != UINT64_C(0xef94000000070000)) {
+    // The signed byte offset and the five-bit bank are contiguous in bits 20..40.
+    constexpr auto operands = (UINT64_C(1) << 48) | (UINT64_C(0x1fffff) << 20) | UINT64_C(0xffff);
+    if ((word & ~operands) != UINT64_C(0xef94000000070000)) {
         return std::nullopt;
     }
     return ConstantLoad{static_cast<unsigned>((word >> 36) & 31), SignedField(word, 20, 16),

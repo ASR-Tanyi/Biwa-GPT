@@ -3,6 +3,9 @@
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <string>
+#include <string_view>
+#include <utility>
 
 #include "biwa/core/file.h"
 #include "biwa/graphics/maxwell.h"
@@ -51,6 +54,41 @@ bool CheckForwardBranch(std::span<const std::byte> header) {
     return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
 }
 
+bool CheckUnsupportedResources(std::span<const std::byte> header) {
+    constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
+    std::array<std::uint64_t, 4> code{
+        0,
+        0xef9400300007ff00,  // LDC.B32 R0, c[3][RZ]
+        0xef9400400007ff01,  // LDC.B32 R1, c[4][RZ]
+        0xe30000000007000f,  // EXIT
+    };
+    std::array<std::byte, header_size + sizeof(code)> image{};
+    std::memcpy(image.data(), header.data(), header_size);
+    std::memcpy(image.data() + header_size, code.data(), sizeof(code));
+    const auto second_bank = TranslateMaxwell(image);
+    if (second_bank || second_bank.error().code() != biwa::Errc::kUnsupported ||
+        second_bank.error().message().find("c[4] conflicts with c[3]") == std::string::npos) {
+        return false;
+    }
+    constexpr std::pair<std::uint64_t, std::string_view> textured[] = {
+        {0xc03800078007ff00, "TEX"},
+        {0xd03800078007ff00, "TEXS"},
+        {0xdc3800078007ff00, "TLD"},
+        {0xdf4800000007ff00, "TXQ"},
+    };
+    for (const auto& [word, name] : textured) {
+        code[2] = word;
+        std::memcpy(image.data() + header_size, code.data(), sizeof(code));
+        const auto shader = TranslateMaxwell(image);
+        if (shader || shader.error().code() != biwa::Errc::kUnsupported ||
+            shader.error().message().find(std::string("texture instruction ") + std::string(name) + " ") ==
+                std::string::npos) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Check(const char* path, ShaderStage stage, const char* dump) {
     auto read = biwa::ReadFileBytes(path);
     if (!read) {
@@ -93,6 +131,8 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
             !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes)) {
             return false;
         }
+    } else if (!CheckUnsupportedResources(bytes)) {
+        return false;
     }
 
     // The I2F is in slot two of the first scheduled bundle in both stages.
