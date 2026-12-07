@@ -1169,6 +1169,17 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
         return Lowered::kDone;
     }
     const auto zero = [&] { return b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u); };
+    if (op == Op::FNEG_2 || op == Op::FABS_2) {
+        if (dbl && !q) {
+            return Lowered::kUndefined;
+        }
+        const auto sign = b.Call(BIWA_SEM(sem_fp_sign_bit), dbl);
+        const auto mask = b.Call(BIWA_SEM(sem_vector_dup), sign, dbl ? 3u : 2u);
+        const auto result = b.Call(BIWA_SEM(sem_vector_logic), op == Op::FNEG_2 ? SEM_VEOR : SEM_VBIC,
+                                   b.ReadV(n), mask, zero());
+        b.WriteV(d, q ? result : b.Call(BIWA_SEM(sem_vector_low64), result));
+        return Lowered::kDone;
+    }
     const unsigned m = (word >> 16) & 31;
     switch (op) {
         case Op::FRINTN_float:
@@ -1240,6 +1251,43 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
         // A failed predicate writes the immediate NZCV without evaluating either FP operand.
         b.WriteFlags(b.Select(condition, compare, b.Const((word & 15) << 28)));
         return Lowered::kDone;
+    }
+    switch (op) {
+        case Op::FMLA_elt_2:
+        case Op::FMLA_elt_4:
+        case Op::FMLS_elt_2:
+        case Op::FMLS_elt_4:
+        case Op::FMUL_elt_2:
+        case Op::FMUL_elt_4:
+        case Op::FMULX_elt_2:
+        case Op::FMULX_elt_4: {
+            const bool scalar = (word & (1u << 28)) != 0;
+            const unsigned h = (word >> 11) & 1;
+            const unsigned l = (word >> 21) & 1;
+            if (dbl && (l || (!scalar && !q))) {
+                return Lowered::kUndefined;
+            }
+            const unsigned size = dbl ? 3 : 2;
+            const unsigned lanes = scalar ? 1 : dbl || !q ? 2 : 4;
+            const unsigned index = dbl ? h : (h << 1) | l;
+            const auto a = b.ReadV(n);
+            const auto element = b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(m), size, index);
+            const auto broadcast = b.Call(BIWA_SEM(sem_vector_dup), element, size);
+            if (op == Op::FMUL_elt_2 || op == Op::FMUL_elt_4) {
+                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_fast), biwa_fp_binary_exact, SEM_VF_MUL,
+                                    dbl, lanes, a, broadcast));
+            } else if (op == Op::FMULX_elt_2 || op == Op::FMULX_elt_4) {
+                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_exact), biwa_fp_binary_exact, SEM_VF_MULX,
+                                    dbl, lanes, a, broadcast));
+            } else {
+                const bool subtract = op == Op::FMLS_elt_2 || op == Op::FMLS_elt_4;
+                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_accumulate_exact), biwa_fp_accumulate_exact,
+                                    dbl, lanes, subtract, a, broadcast, b.ReadV(d)));
+            }
+            return Lowered::kDone;
+        }
+        default:
+            break;
     }
     switch (op) {
         case Op::FMLA_vec_2:

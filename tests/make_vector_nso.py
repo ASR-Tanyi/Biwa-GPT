@@ -243,6 +243,25 @@ def fp_words(rng):
             yield 0x2EA1D800 | (q << 30) | (dbl << 22) | (n << 5) | d
     yield from (0xD53B4402, 0xD53B4422, 0xD51B4402, 0xD51B4422)  # MRS/MSR FPCR and FPSR.
 
+    # Indexed FP multiply and accumulate. The selected element may be in the upper half
+    # even for 2S, and the destination can alias either vector or the indexed source.
+    yield 0x0FA892E6  # FMUL V6.2S, V23.2S, V8.S[1]
+    for form in (0x0F801000, 0x0F805000, 0x0F809000, 0x2F809000):
+        for arrangement, dbl in ((0, 0), (0x40000000, 0), (0x40400000, 1), (0x50000000, 0), (0x50400000, 1)):
+            for index in range(4 >> dbl):
+                h, l = (index, 0) if dbl else divmod(index, 2)
+                for sample in range(4):
+                    d, n = code_registers(rng, sample)
+                    m = d if sample in (0, 2) else n if sample == 3 else rng.randrange(32)
+                    yield form | arrangement | (h << 11) | (l << 21) | (m << 16) | (n << 5) | d
+
+    yield 0x6EA0F9C5  # FNEG V5.4S, V14.4S
+    for form in (0x2EA0F800, 0x0EA0F800):  # FNEG/FABS
+        for q, dbl in ((0, 0), (1, 0), (1, 1)):
+            for sample in range(5):
+                d, n = code_registers(rng, sample)
+                yield form | (q << 30) | (dbl << 22) | (n << 5) | d
+
 
 def main(nso_path, profile_path):
     rng = random.Random(0xB17A)
