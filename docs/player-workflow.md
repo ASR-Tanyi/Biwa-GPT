@@ -123,7 +123,7 @@ The game can read the original RomFS in place with `--romfs`. Reuse the ExeFS-on
   --romfs "D:\Dumps\romfs.bin" --trace eow-boot.jsonl --capture-romfs eow-boot.brfs
 ```
 
-Share `eow-boot.jsonl` for the call trace and `eow-boot.brfs` to reproduce the game reads. The capture keeps the original offsets and logical image size, stores overlapping bytes once, and has a 64 MiB file limit. The output path must be new. Under `--strict-ipc`, hitting the limit stops at the first range that would exceed it. A run that stops on an unimplemented call still leaves a usable capture.
+Share `eow-boot.jsonl` for the call trace and `eow-boot.brfs` to reproduce the game reads. The capture keeps the original offsets and logical image size and stores overlapping bytes once. The output path must be new. Capture and replay default to a 64 MiB file limit. For larger bundles, pass `--romfs-limit-mib 256` on both commands. Under `--strict-ipc`, hitting the capture limit stops at the first range that would exceed it. A run that stops on an unimplemented call still leaves a usable capture.
 
 Use `--include-prefix` with `--capture-romfs` to pack files before boot, even if the game stops before opening them. The launcher includes the RomFS metadata and prints the file count, payload size, and initial capture size. Repeat the option for multiple directories or exact file paths. A selection that exceeds the cap is reported before creating the capture. The remaining space is available for files the game reads during boot.
 

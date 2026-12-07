@@ -1639,7 +1639,7 @@ static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsign
     }
 }
 
-/* SHRN narrows one 128-bit source to one 64-bit destination half. */
+/* SHRN (or XTN with a zero shift) narrows a 128-bit source to a 64-bit destination half. */
 static inline uint64_t sem_vector_shrn(SemVector value, unsigned size, unsigned shift) {
     uint64_t half;
     switch (size) {
@@ -1679,6 +1679,16 @@ static inline SemVector sem_vector_insert(SemVector old, unsigned size, unsigned
     const uint64_t mask = UINT64_MAX >> (64 - bits);
     old[half] = (old[half] & ~(mask << shift)) | ((value & mask) << shift);
     return old;
+}
+
+/* Reverse lanes within each power-of-two container (REV16, REV32, REV64). */
+static inline SemVector sem_vector_reverse(SemVector value, unsigned size, unsigned lanes_per_container) {
+    SemVector result = {0, 0};
+    const unsigned mask = lanes_per_container - 1;
+    for (unsigned lane = 0; lane < (16u >> size); ++lane) {
+        result = sem_vector_insert(result, size, lane, sem_vector_extract(value, size, lane ^ mask));
+    }
+    return result;
 }
 
 /* A copy of a vector register: sources are copied first, so the destination may be one of them. */

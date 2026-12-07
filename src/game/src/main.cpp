@@ -3,11 +3,14 @@
 #include "biwa/game/launch.h"
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -33,6 +36,7 @@ constexpr auto kDefaultMode = FrameMode::kOffscreen;
 
 // The NSO group starts between the default heap and the stack, TLS and thunk mappings.
 constexpr std::uint64_t kImageBase = UINT64_C(0x5000000000);
+constexpr std::uint64_t kMiB = 1024 * 1024;
 
 struct LaunchOptions {
     FrameMode mode = kDefaultMode;
@@ -44,6 +48,7 @@ struct LaunchOptions {
     std::filesystem::path replay_romfs;
     std::filesystem::path shared_fonts;
     std::vector<std::string_view> include_prefixes;
+    std::optional<std::uint64_t> romfs_limit;
 };
 
 Sha256Digest CaptureIdentity(const Workspace& workspace) {
@@ -81,8 +86,9 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
         }
         return nx::StoragePtr{};
     }
+    const auto limit = launch.romfs_limit.value_or(nx::kRomfsCaptureLimit);
     auto storage = launch.replay_romfs.empty() ? nx::OpenFileStorage(source)
-                                               : nx::ReplayRomfs(source, CaptureIdentity(workspace));
+                                               : nx::ReplayRomfs(source, CaptureIdentity(workspace), limit);
     if (!storage) {
         return std::unexpected(std::move(storage).error());
     }
@@ -92,12 +98,12 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
     if (!launch.capture_romfs.empty()) {
         nx::RomfsCaptureSummary summary;
         auto capture = nx::CaptureRomfs(std::move(*storage), launch.capture_romfs, CaptureIdentity(workspace),
-                                        nx::kRomfsCaptureLimit, launch.include_prefixes, &summary);
+                                        limit, launch.include_prefixes, &summary);
         if (capture && !launch.include_prefixes.empty()) {
             std::cerr << std::format("RomFS pre-pack included {} files ({} file bytes). "
                                      "Capture starts at {} of {} bytes ({:.2f} MiB).\n",
-                                     summary.files, summary.file_bytes, summary.packed_bytes, nx::kRomfsCaptureLimit,
-                                     summary.packed_bytes / (1024.0 * 1024.0)) << std::flush;
+                                     summary.files, summary.file_bytes, summary.packed_bytes, limit,
+                                     static_cast<double>(summary.packed_bytes) / kMiB) << std::flush;
         }
         return capture;
     }
@@ -192,7 +198,7 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
                       << "       [--shared-fonts <directory>]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--include-prefix <RomFS path>]...]\n"
-                      << "         | --replay-romfs <file> ]\n";
+                      << "         | --replay-romfs <file> ] [--romfs-limit-mib <MiB>]\n";
             return 2;
         };
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
@@ -215,6 +221,16 @@ int main(int argc, char** argv) {
                     return usage();
                 }
                 options.include_prefixes.emplace_back(argv[++i]);
+            } else if (option == "--romfs-limit-mib" && !options.romfs_limit && i + 1 < argc) {
+                const std::string_view value = argv[++i];
+                std::uint64_t mib = 0;
+                const auto end = value.data() + value.size();
+                const auto [ptr, ec] = std::from_chars(value.data(), end, mib);
+                if (ec != std::errc{} || ptr != end || mib == 0 ||
+                    mib > std::numeric_limits<std::uint64_t>::max() / biwa::game::kMiB) {
+                    return usage();
+                }
+                options.romfs_limit = mib * biwa::game::kMiB;
             } else {
                 const auto path = std::ranges::find(paths, option, [](const auto& item) { return item.first; });
                 if (path == std::end(paths) || !path->second->empty() || i + 1 == argc || argv[i + 1][0] == '\0') {
@@ -227,6 +243,9 @@ int main(int argc, char** argv) {
             return usage();
         }
         if (!options.include_prefixes.empty() && options.capture_romfs.empty()) {
+            return usage();
+        }
+        if (options.romfs_limit && options.capture_romfs.empty() && options.replay_romfs.empty()) {
             return usage();
         }
         const auto exe = biwa::ExecutablePath();

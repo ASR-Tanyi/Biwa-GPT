@@ -356,7 +356,7 @@ class Replay final : public Storage {
 Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& path, const Sha256Digest& manifest,
                                 std::uint64_t limit, std::span<const std::string_view> include_prefixes,
                                 RomfsCaptureSummary* summary) {
-    if (!source || limit < sizeof(Header) || limit > kRomfsCaptureLimit) {
+    if (!source || limit < sizeof(Header)) {
         return Fail(Errc::kInvalidArgument, "RomFS capture needs a source and a valid byte limit");
     }
     CapturePlan plan;
@@ -394,13 +394,20 @@ Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& 
     return capture;
 }
 
-Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest) {
+Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest, std::uint64_t limit) {
+    if (limit < sizeof(Header)) {
+        return Fail(Errc::kInvalidArgument, "RomFS replay needs a valid byte limit");
+    }
     auto file = InputFile::Open(path);
     if (!file) {
         return std::unexpected(std::move(file).error());
     }
-    if (file->Size() < sizeof(Header) || file->Size() > kRomfsCaptureLimit) {
+    if (file->Size() < sizeof(Header)) {
         return Fail(Errc::kCorrupt, "RomFS capture has an invalid size");
+    }
+    if (file->Size() > limit) {
+        return Failf(Errc::kUnsupported, "RomFS capture has {} bytes, exceeding the {}-byte replay limit",
+                     file->Size(), limit);
     }
     Header header;
     BIWA_RETURN_IF_ERROR(file->ReadAt(0, std::as_writable_bytes(std::span(&header, 1))));

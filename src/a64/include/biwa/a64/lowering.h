@@ -975,6 +975,34 @@ Lowered MemoryLane(B& b, std::uint32_t word) {
 }
 
 template <class B>
+void WriteVector(B& b, unsigned reg, bool q, const typename B::Vector& value) {
+    b.WriteV(reg, q ? value : b.Call(BIWA_SEM(sem_vector_low64), value));
+}
+
+// LD1R–LD4R read one element per destination and broadcast it across that register.
+template <class B>
+Lowered MemoryReplicate(B& b, std::uint32_t word) {
+    const bool q = ((word >> 30) & 1) != 0;
+    const unsigned count = (((word >> 12) & 2) | ((word >> 21) & 1)) + 1;
+    const unsigned size = (word >> 10) & 3;
+    const unsigned bytes = 1u << size;
+    const unsigned n = (word >> 5) & 31;
+    const unsigned t = word & 31;
+    const auto base = b.ReadXsp(n);
+    const auto values = b.LoadVectors(base, bytes, count);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto element = b.Call(BIWA_SEM(sem_vector_extract), values[i], size, 0u);
+        WriteVector(b, (t + i) & 31, q, b.Call(BIWA_SEM(sem_vector_dup), element, size));
+    }
+    if ((word >> 23) & 1) {
+        const unsigned m = (word >> 16) & 31;
+        const auto increment = m == 31 ? b.Const(count * bytes) : b.ReadX(m);
+        b.WriteXsp(n, b.Call(BIWA_SEM(sem_address), base, increment));
+    }
+    return Lowered::kDone;
+}
+
+template <class B>
 Lowered LowerVectorMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc) {
     switch (ClassifyVectorMemory(op)) {
         case VectorMemoryForm::kLiteral:
@@ -989,6 +1017,8 @@ Lowered LowerVectorMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc)
             return MemoryStructures(b, word);
         case VectorMemoryForm::kLane:
             return MemoryLane(b, word);
+        case VectorMemoryForm::kReplicate:
+            return MemoryReplicate(b, word);
         case VectorMemoryForm::kOther:
             return Lowered::kOther;
     }
@@ -1018,11 +1048,6 @@ Lowered SystemRegister(B& b, Op op, std::uint32_t word) {
         return Lowered::kUndefined;
     }
     return Lowered::kDone;
-}
-
-template <class B>
-void WriteVector(B& b, unsigned reg, bool q, const typename B::Vector& value) {
-    b.WriteV(reg, q ? value : b.Call(BIWA_SEM(sem_vector_low64), value));
 }
 
 inline std::optional<unsigned> FpBinaryKind(Op op) {
@@ -1290,23 +1315,38 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
             break;
     }
     switch (op) {
+        case Op::FSQRT_2:
+        case Op::FRECPE_2:
+        case Op::FRECPE_4:
+        case Op::FRSQRTE_2:
+        case Op::FRSQRTE_4: {
+            const bool scalar = op == Op::FRECPE_2 || op == Op::FRSQRTE_2;
+            if (!scalar && dbl && !q) {
+                return Lowered::kUndefined;
+            }
+            const unsigned lanes = scalar ? 1 : dbl || !q ? 2 : 4;
+            const unsigned kind = op == Op::FSQRT_2 ? SEM_VF1_SQRT
+                                : op == Op::FRECPE_2 || op == Op::FRECPE_4 ? SEM_VF1_RECPE : SEM_VF1_RSQRTE;
+            b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_unary_exact), biwa_fp_unary_exact, kind, dbl, lanes, b.ReadV(n)));
+            return Lowered::kDone;
+        }
+        default:
+            break;
+    }
+    switch (op) {
         case Op::FMLA_vec_2:
         case Op::FMLS_vec_2:
         case Op::FADDP_vec_2:
-        case Op::FRSQRTE_2:
-        case Op::FRSQRTE_4:
+        case Op::FRECPS_2:
+        case Op::FRECPS_4:
         case Op::FRSQRTS_2:
         case Op::FRSQRTS_4: {
-            const bool scalar = op == Op::FRSQRTE_2 || op == Op::FRSQRTS_2;
+            const bool scalar = op == Op::FRECPS_2 || op == Op::FRSQRTS_2;
             if (!scalar && dbl && !q) {
                 return Lowered::kUndefined;
             }
             const unsigned lanes = scalar ? 1 : dbl || !q ? 2 : 4;
             const auto a = b.ReadV(n);
-            if (op == Op::FRSQRTE_2 || op == Op::FRSQRTE_4) {
-                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_rsqrt_estimate_exact), biwa_fp_rsqrt_estimate_exact, dbl, lanes, a));
-                return Lowered::kDone;
-            }
             const auto c = b.ReadV(m);
             if (op == Op::FMLA_vec_2 || op == Op::FMLS_vec_2) {
                 b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_accumulate_exact), biwa_fp_accumulate_exact,
@@ -1316,7 +1356,8 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
                 const auto hi = b.Call(BIWA_SEM(sem_vector_permute), SEM_UZP2, q, dbl ? 3u : 2u, a, c);
                 b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_fast), biwa_fp_binary_exact, SEM_VF_ADD, dbl, lanes, lo, hi));
             } else {
-                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_exact), biwa_fp_binary_exact, SEM_VF_RSQRTS, dbl, lanes, a, c));
+                const unsigned kind = op == Op::FRECPS_2 || op == Op::FRECPS_4 ? SEM_VF_RECPS : SEM_VF_RSQRTS;
+                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_exact), biwa_fp_binary_exact, kind, dbl, lanes, a, c));
             }
             return Lowered::kDone;
         }
@@ -1517,6 +1558,18 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
                         b.Call(BIWA_SEM(sem_vector_add), b.ReadV(n), b.ReadV((word >> 16) & 31), size));
             return Lowered::kDone;
         }
+        case Op::REV16_asimd:
+        case Op::REV32_asimd:
+        case Op::REV64_asimd: {
+            const unsigned size = (word >> 22) & 3;
+            const unsigned container = op == Op::REV16_asimd ? 1 : op == Op::REV32_asimd ? 2 : 3;
+            if (size >= container) {
+                return Lowered::kUndefined;
+            }
+            const auto result = b.Call(BIWA_SEM(sem_vector_reverse), b.ReadV(n), size, 1u << (container - size));
+            WriteVector(b, d, q, result);
+            return Lowered::kDone;
+        }
         case Op::CMEQ_reg_2:
         case Op::CMEQ_zero_2: {
             const auto size = (word >> 22) & 3;
@@ -1544,13 +1597,16 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_uminp), b.ReadV(n), b.ReadV((word >> 16) & 31), size, q));
             return Lowered::kDone;
         }
-        case Op::SHRN: {
+        case Op::SHRN:
+        case Op::XTN: {
+            const bool shifted = op == Op::SHRN;
             const auto immediate = (word >> 16) & 127;
-            if (immediate < 8 || immediate >= 64) {
+            const unsigned size = shifted ? (immediate < 16 ? 0 : immediate < 32 ? 1 : 2) : (word >> 22) & 3;
+            if ((shifted && (immediate < 8 || immediate >= 64)) || size == 3) {
                 return Lowered::kUndefined;
             }
-            const unsigned size = immediate < 16 ? 0 : immediate < 32 ? 1 : 2;
-            const auto narrowed = b.Call(BIWA_SEM(sem_vector_shrn), b.ReadV(n), size, (16u << size) - immediate);
+            const unsigned shift = shifted ? (16u << size) - immediate : 0;
+            const auto narrowed = b.Call(BIWA_SEM(sem_vector_shrn), b.ReadV(n), size, shift);
             if (q) {
                 const auto low = b.Call(BIWA_SEM(sem_vector_extract), b.ReadV(d), 3u, 0u);
                 b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), low, narrowed));

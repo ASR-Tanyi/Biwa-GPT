@@ -209,6 +209,15 @@ VectorMemoryForm ClassifyVectorMemory(Op op) {
         case Op::ST1_sngl_1:
         case Op::ST1_sngl_2:
             return VectorMemoryForm::kLane;
+        case Op::LD1R_1:
+        case Op::LD1R_2:
+        case Op::LD2R_1:
+        case Op::LD2R_2:
+        case Op::LD3R_1:
+        case Op::LD3R_2:
+        case Op::LD4R_1:
+        case Op::LD4R_2:
+            return VectorMemoryForm::kReplicate;
         default:
             return VectorMemoryForm::kOther;
     }

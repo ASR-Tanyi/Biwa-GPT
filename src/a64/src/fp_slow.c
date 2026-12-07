@@ -60,25 +60,27 @@ SemVector biwa_fp_round_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned 
     return sem_vector_halves(result, 0);
 }
 
-SemVector biwa_fp_sqrt_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, SemVector a) {
+SemVector biwa_fp_unary_exact(uint32_t fpcr, uint32_t* fpsr, unsigned op, bool dbl, unsigned lanes, SemVector a) {
     const BiwaFpEnvironment caller = biwa_fp_save();
     BiwaCpu fp = {.fpcr = fpcr};
     sem_fp_enter(&fp);
-    const uint64_t result = sem_fp_sqrt(&fp, dbl, sem_vector_extract(a, dbl ? 3 : 2, 0));
-    finish_exact(&fp, fpsr, &caller);
-    return sem_vector_halves(result, 0);
-}
-
-SemVector biwa_fp_rsqrt_estimate_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned lanes, SemVector a) {
-    BiwaCpu fp = {.fpcr = fpcr};
     const unsigned size = dbl ? 3 : 2;
     SemVector result = {0, 0};
     for (unsigned i = 0; i < lanes; ++i) {
-        const uint64_t bits = sem_fp_rsqrt_estimate(&fp, dbl, sem_vector_extract(a, size, i));
+        const uint64_t input = sem_vector_extract(a, size, i);
+        const uint64_t bits = sem_fp1_lane(&fp, op, dbl, input, 0, false, 0, false);
         result = sem_vector_insert(result, size, i, bits);
     }
-    *fpsr |= fp.fpsr;
+    finish_exact(&fp, fpsr, &caller);
     return result;
+}
+
+SemVector biwa_fp_sqrt_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, SemVector a) {
+    return biwa_fp_unary_exact(fpcr, fpsr, SEM_VF1_SQRT, dbl, 1, a);
+}
+
+SemVector biwa_fp_rsqrt_estimate_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned lanes, SemVector a) {
+    return biwa_fp_unary_exact(fpcr, fpsr, SEM_VF1_RSQRTE, dbl, lanes, a);
 }
 
 SemVector biwa_fp_accumulate_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned lanes, bool subtract,

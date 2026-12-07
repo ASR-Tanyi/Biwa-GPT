@@ -24,6 +24,7 @@ Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& 
                                 RomfsCaptureSummary* summary = nullptr);
 
 // Reads only ranges present in the capture. Uncaptured bytes report Errc::kNotFound.
-Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest);
+Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest,
+                               std::uint64_t limit = kRomfsCaptureLimit);
 
 }  // namespace biwa::nx

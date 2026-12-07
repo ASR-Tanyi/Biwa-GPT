@@ -86,6 +86,22 @@ def vector_words(rng):
                 yield (0x0E000000 | (q << 30) | (31 << 16) | (last << 13)
                        | (extend << 12) | (31 << 5) | 31)
 
+    yield 0x0E612BBD  # XTN V29.4H, V29.4S.
+    for q in range(2):
+        for size in range(3):
+            for sample in range(5):
+                d, n = code_registers(rng, sample)
+                yield 0x0E212800 | (q << 30) | (size << 22) | (n << 5) | d
+
+    yield 0x0EA00A32  # REV64 V18.2S, V17.2S.
+    for form, container in ((0x0E201800, 1), (0x2E200800, 2), (0x0E200800, 3)):
+        for q in range(2):
+            for size in range(container):
+                for sample in range(5):
+                    d, n = code_registers(rng, sample)
+                    yield form | (q << 30) | (size << 22) | (n << 5) | d
+
+
 def code_registers(rng, sample):
     d = rng.choice([reg for reg in range(32) if reg != 27])
     n = rng.randrange(32)
@@ -147,6 +163,14 @@ def memory_words(rng):
                                | (size << 10) | (1 << 5) | 31)
             for form in (0x0e001800, 0x0e005800, 0x0e002800, 0x0e006800, 0x0e003800, 0x0e007800):
                 yield form | (q << 30) | (size << 22) | (4 << 16) | (3 << 5) | 4
+    yield 0x4D40C900  # LD1R {V0.4S}, [X8] as used by the retail startup path.
+    for q in range(2):
+        for size in range(4):
+            for regs in range(4):
+                form = 0x0D40C000 | (q << 30) | ((regs & 1) << 21) | ((regs & 2) << 12) | (size << 10)
+                yield form | (1 << 5) | 31
+                yield form | 0x9F0000 | (31 << 5) | 31
+                yield form | 0x850000 | (1 << 5) | 31
 
 
 def fp_words(rng):
@@ -262,17 +286,28 @@ def fp_words(rng):
                 d, n = code_registers(rng, sample)
                 yield form | (q << 30) | (dbl << 22) | (n << 5) | d
 
+    yield from (0x4EA1D8D1, 0x4E26FE32, 0x6EA1F801)  # Retail FRECPE, FRECPS, FSQRT.
+    for arrangement in (0, 0x40000000, 0x40400000, 0x50000000, 0x50400000):
+        for sample in range(5):
+            d, n = code_registers(rng, sample)
+            m = d if sample & 1 else rng.randrange(32)
+            yield 0x0EA1D800 | arrangement | (n << 5) | d  # FRECPE
+            yield 0x0E20FC00 | arrangement | (m << 16) | (n << 5) | d  # FRECPS
+            if not arrangement & 0x10000000:
+                yield 0x2EA1F800 | arrangement | (n << 5) | d  # FSQRT (vector)
+
 
 def main(nso_path, profile_path):
     rng = random.Random(0xB17A)
     words = list(vector_words(rng)) + list(memory_words(rng)) + list(fp_words(rng))
-    # Faulting pre-index load, both post-index pairs, ZVA, and a load with a discarded result.
+    # Faulting pre-index load, both post-index pairs, ZVA, a discarded load, and LD3R.
     words += [
         0x3CC10FFF,  # LDR Q31, [SP, #16]!
         pair(1, 4, 1, 30, 31, 31, 2),
         pair(0, 4, 1, 1, 2, 31, 2),
         0xD50B7420,
         0xF9400C1F,  # LDR XZR, [X0, #24]
+        0x4DDFEC1F,  # LD3R {V31.2D, V0.2D, V1.2D}, [X0], #24
     ]
     entries = [0x40 + 8 * i for i in range(len(words))]
     instructions = {0: RETURN}

@@ -21,7 +21,9 @@ namespace {
 constexpr std::size_t kArenaSize = 0x10000;
 constexpr std::uint32_t kReturn = 0xd65f0360;  // RET X27
 constexpr std::size_t kFpModeProbeSize = 13 * sizeof(std::uint32_t);
-constexpr std::array kFaultOffsets{kArenaSize - 16, kArenaSize - 32, kArenaSize - 32, kArenaSize - 64, kArenaSize - 5};
+constexpr std::array kFaultOffsets{
+    kArenaSize - 16, kArenaSize - 32, kArenaSize - 32, kArenaSize - 64, kArenaSize - 5, kArenaSize - 29,
+};
 
 struct Arena {
     alignas(4096) std::array<std::uint8_t, kArenaSize> bytes;
@@ -80,6 +82,7 @@ BiwaCpu RandomCpu(std::mt19937_64& rng, std::uint64_t base, std::uint64_t entry,
     cpu.x[5] = rng() % 13 - 6;                    // Full-width register offset.
     cpu.x[6] = (rng() << 32) | (rng() % 7);       // UXTW drops high bits.
     cpu.x[7] = (rng() << 32) | 0xfffffffc;        // SXTW sign-extends the low word.
+    cpu.x[8] = base + 0x7821;
     cpu.sp = base + 0x7900;
     cpu.pc = base + entry;
     cpu.x[27] = base + kArenaSize;

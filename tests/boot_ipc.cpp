@@ -1170,7 +1170,8 @@ bool CheckRomfsCapture(const std::filesystem::path& nso, const std::filesystem::
     limited += ".limited.brfs";
     std::filesystem::remove(path);
     std::filesystem::remove(limited);
-    auto capture = biwa::nx::CaptureRomfs(input, path, identity);
+    constexpr auto raised_limit = 2 * biwa::nx::kRomfsCaptureLimit;
+    auto capture = biwa::nx::CaptureRomfs(input, path, identity, raised_limit);
     if (!capture) {
         return false;
     }
@@ -1189,8 +1190,10 @@ bool CheckRomfsCapture(const std::filesystem::path& nso, const std::filesystem::
         !trace.str().contains("\"offset\":\"0x100000044\"")) {
         return false;
     }
-    auto replay = biwa::nx::ReplayRomfs(path, identity);
-    if (!replay || (*replay)->Size() != image_size || biwa::nx::ReplayRomfs(path, biwa::Sha256Digest{})) {
+    auto replay = biwa::nx::ReplayRomfs(path, identity, raised_limit);
+    const auto oversized = biwa::nx::ReplayRomfs(path, identity, 128);
+    if (!replay || (*replay)->Size() != image_size || biwa::nx::ReplayRomfs(path, biwa::Sha256Digest{}) ||
+        oversized || oversized.error().code() != biwa::Errc::kUnsupported) {
         return false;
     }
     const std::array guard{std::byte{0xee}, std::byte{0x55}};
