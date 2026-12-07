@@ -154,7 +154,7 @@ constexpr bool IsRgba8(std::uint32_t format) {
 }
 
 constexpr bool IsColorTarget(std::uint32_t format) {
-    return IsRgba8(format) || format == kR11G11B10FloatFormat;
+    return IsRgba8(format) || format == kR11G11B10FloatFormat || format == kR8UnormFormat;
 }
 
 constexpr bool CompatibleColorView(std::uint32_t format, std::uint32_t view) {
@@ -162,6 +162,9 @@ constexpr bool CompatibleColorView(std::uint32_t format, std::uint32_t view) {
 }
 
 constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
+    if (format == kR8UnormFormat) {
+        return FrameColorFormat::kR8Unorm;
+    }
     if (format == kR11G11B10FloatFormat) {
         return FrameColorFormat::kR11G11B10Float;
     }

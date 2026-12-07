@@ -621,9 +621,11 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         {-1, -1, {255, 0, 255, 128}}, {3, -1, {255, 0, 255, 128}}, {-1, 3, {255, 0, 255, 128}},
     }};
     constexpr std::array<float, 4> blue{0.f, 0.f, 0.5f, 1.f};
+    constexpr std::array<float, 4> red{1.f, 0.f, 0.f, 1.f};
     constexpr auto hdr_texture = kMemory + 0x6d00;
     constexpr auto depth_texture = kMemory + 0x7000;
     constexpr auto depth_source = kMemory + 0x7100;
+    constexpr auto red_texture = kMemory + 0x7200;
     const auto clear_depth = [&](float value, std::uint8_t stencil) {
         const auto invoke = Find(memory, context, lookup, "nvnCommandBufferClearDepthStencil");
         cpu = {};
@@ -657,6 +659,9 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnTextureBuilderSetSize2D", {texture_builder, 1, 1}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x5000}) ||
         !call("nvnTextureInitialize", {hdr_texture, texture_builder}) || cpu.x[0] != 1 ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x01}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x5200}) ||
+        !call("nvnTextureInitialize", {red_texture, texture_builder}) || cpu.x[0] != 1 ||
         !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, sizeof(triangle)}) ||
         !call("nvnBufferInitialize", {buffer, buffer_builder}) || cpu.x[0] != 1 ||
         !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4100, sizeof(good_indices)}) ||
@@ -681,6 +686,10 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferBarrier", {command, 1}) ||
         !call("nvnCommandBufferCopyTextureToTexture", {command, hdr_texture, 0, data + 0x30,
                                                       textures[0], 0, data + 0x48, 1}) ||
+        !Write(&memory, data + 8, red.data(), sizeof(red)) ||
+        !call("nvnCommandBufferClearTexture", {command, red_texture, 0, data + 0x30, data + 8, 15}) ||
+        !call("nvnCommandBufferCopyTextureToTexture", {command, red_texture, 0, data + 0x30,
+                                                      textures[0], 0, data + 0x30, 0}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
         return false;
     }
@@ -754,8 +763,8 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     // Vulkan's sRGB blit conversion can round linear 0.5 to either adjacent byte.
     if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 ||
         nvn.pixels()->center != biwa::graphics::Rgba8{188, 0, blitted_blue, 255} ||
-        nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, blitted_blue, 255}) {
-        std::cerr << "The second pass must test copied depth and stencil and preserve HDR color outside its write mask\n";
+        nvn.pixels()->corner != biwa::graphics::Rgba8{255, 0, 0, 255}) {
+        std::cerr << "The draw must test copied depth and stencil and preserve the HDR and R8 blits\n";
         if (nvn.pixels()) {
             for (const auto pixel : {nvn.pixels()->center, nvn.pixels()->corner}) {
                 for (auto channel : pixel) {

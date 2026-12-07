@@ -29,6 +29,7 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kRgba8: return kColorFormats[0];
         case FrameColorFormat::kRgba8Srgb: return kColorFormats[1];
         case FrameColorFormat::kR11G11B10Float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        case FrameColorFormat::kR8Unorm: return VK_FORMAT_R8_UNORM;
     }
     return VK_FORMAT_UNDEFINED;
 }
