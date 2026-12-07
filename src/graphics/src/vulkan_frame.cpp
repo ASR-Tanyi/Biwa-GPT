@@ -649,10 +649,9 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     VkFormatProperties properties{};
     vk.GetPhysicalDeviceFormatProperties(choice.device, format, &properties);
     const bool depth = format == kDepthFormat;
-    const auto required = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT :
-                          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                          (draw_enabled && !volume ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0);
+    const auto required = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                          (depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                           (draw_enabled && !volume ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0));
     if ((properties.optimalTilingFeatures & required) != required) {
         return Failf(Errc::kUnsupported, "Vulkan format {} lacks the required attachment features",
                      static_cast<int>(format));
@@ -674,9 +673,9 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     target.arrayLayers = 1;
     target.samples = VK_SAMPLE_COUNT_1_BIT;
     target.tiling = VK_IMAGE_TILING_OPTIMAL;
-    target.usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
-                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                   (draw_enabled && !volume ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+    target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT |
+                    (draw_enabled && !volume ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0));
     target.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     target.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     image.extent = {extent.width, extent.height};
@@ -1607,14 +1606,19 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             if (copy->source.texture == copy->destination.texture || !valid(copy->source) || !valid(copy->destination)) {
                 return Fail(Errc::kInvalidArgument, "invalid Vulkan texture copy region");
             }
-            const auto source = TargetImage(copy->source.texture, copy->source.extent, ColorFormat(copy->source.format),
-                                           ColorFormat(copy->source.format), false);
+            const auto from_format = copy->source.color_format ? ColorFormat(*copy->source.color_format) : kDepthFormat;
+            const auto to_format = copy->destination.color_format ? ColorFormat(*copy->destination.color_format)
+                                                                 : kDepthFormat;
+            if ((from_format == kDepthFormat || to_format == kDepthFormat) &&
+                (from_format != to_format || copy->linear)) {
+                return Fail(Errc::kUnsupported, "Vulkan depth/stencil copies require matching formats and nearest filtering");
+            }
+            const auto source = TargetImage(copy->source.texture, copy->source.extent, from_format, from_format, false);
             if (!source) {
                 return std::unexpected(source.error());
             }
             const auto destination = TargetImage(copy->destination.texture, copy->destination.extent,
-                                                ColorFormat(copy->destination.format),
-                                                ColorFormat(copy->destination.format), false);
+                                                 to_format, to_format, false);
             if (!destination) {
                 return std::unexpected(destination.error());
             }
@@ -1645,6 +1649,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             if (!target) {
                 return std::unexpected(target.error());
             }
+            written.insert(target->image);
             prepared.emplace_back(*target);
             continue;
         }
@@ -1675,6 +1680,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 return std::unexpected(target.error());
             }
             depth = *target;
+            written.insert(depth->image);
         }
         BIWA_RETURN_IF_ERROR(ValidateDraws(pass.extent, depth.has_value(), vertices, pass_draws));
         auto draw_pipelines = PrepareDraws(pass_draws, view_format, depth ? kDepthFormat : VK_FORMAT_UNDEFINED);
@@ -1741,22 +1747,28 @@ void VulkanFrame::Impl::CopyImage(ImageAllocation& source, ImageAllocation& dest
     UseImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     UseImage(destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
              VK_ACCESS_TRANSFER_WRITE_BIT);
-    constexpr VkImageSubresourceLayers color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     const VkOffset3D from{static_cast<std::int32_t>(copy.source.x), static_cast<std::int32_t>(copy.source.y), 0};
     const VkOffset3D to{static_cast<std::int32_t>(copy.destination.x), static_cast<std::int32_t>(copy.destination.y), 0};
-    if (!copy.linear && source.format == destination.format && copy.source.size == copy.destination.size) {
-        const VkImageCopy region{color, from, color, to, {copy.source.size.width, copy.source.size.height, 1}};
-        vk.CmdCopyImage(commands, source.image, source.layout, destination.image, destination.layout, 1, &region);
-        return;
+    const bool exact = !copy.linear && source.format == destination.format && copy.source.size == copy.destination.size;
+    for (const auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+        if (!(source.aspect & aspect)) {
+            continue;
+        }
+        const VkImageSubresourceLayers layers{aspect, 0, 0, 1};
+        if (exact) {
+            const VkImageCopy region{layers, from, layers, to, {copy.source.size.width, copy.source.size.height, 1}};
+            vk.CmdCopyImage(commands, source.image, source.layout, destination.image, destination.layout, 1, &region);
+            continue;
+        }
+        const VkImageBlit region{
+            layers, {from, {from.x + static_cast<std::int32_t>(copy.source.size.width),
+                            from.y + static_cast<std::int32_t>(copy.source.size.height), 1}},
+            layers, {to, {to.x + static_cast<std::int32_t>(copy.destination.size.width),
+                          to.y + static_cast<std::int32_t>(copy.destination.size.height), 1}},
+        };
+        vk.CmdBlitImage(commands, source.image, source.layout, destination.image, destination.layout, 1, &region,
+                        copy.linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
-    const VkImageBlit region{
-        color, {from, {from.x + static_cast<std::int32_t>(copy.source.size.width),
-                        from.y + static_cast<std::int32_t>(copy.source.size.height), 1}},
-        color, {to, {to.x + static_cast<std::int32_t>(copy.destination.size.width),
-                      to.y + static_cast<std::int32_t>(copy.destination.size.height), 1}},
-    };
-    vk.CmdBlitImage(commands, source.image, source.layout, destination.image, destination.layout, 1, &region,
-                    copy.linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 }
 
 Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64_t key, std::uint64_t window,

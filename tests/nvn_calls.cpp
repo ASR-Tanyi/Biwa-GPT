@@ -377,8 +377,19 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         return false;
     }
 
-    if (call("nvnCommandBufferBeginRecording", {kCommand}) != BIWA_NSO_OK ||
-        !Write(&memory, target_pointer, &kTexture, sizeof(kTexture)) ||
+    if (call("nvnCommandBufferPushDebugGroupDynamic", {kCommand, label_address}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBeginRecording", {kCommand}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferPushDebugGroupDynamic", {kCommand, label_address}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferSaveZCullData", {kCommand, vertices, 32}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferRestoreZCullData", {kCommand, vertices, triangle_bytes + 1}) !=
+            BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferRestoreZCullData", {kCommand, vertices, 32}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferPopDebugGroupId", {kCommand, 0}) != BIWA_NSO_OK) {
+        std::cerr << "Debug annotations and ZCull transfers must validate the active recording and its resources\n";
+        return false;
+    }
+
+    if (!Write(&memory, target_pointer, &kTexture, sizeof(kTexture)) ||
         call("nvnCommandBufferSetRenderTargets", {kCommand, 1, target_pointer}) != BIWA_NSO_OK ||
         call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
         call("nvnCommandBufferBindUniformBuffer", {kCommand, 6, 0, vertices, 16}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
@@ -612,14 +623,14 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr std::array<float, 4> blue{0.f, 0.f, 0.5f, 1.f};
     constexpr auto hdr_texture = kMemory + 0x6d00;
     constexpr auto depth_texture = kMemory + 0x7000;
-    const auto clear_depth = [&] {
+    constexpr auto depth_source = kMemory + 0x7100;
+    const auto clear_depth = [&](float value, std::uint8_t stencil) {
         const auto invoke = Find(memory, context, lookup, "nvnCommandBufferClearDepthStencil");
         cpu = {};
         cpu.x[0] = command;
         cpu.x[1] = 1;
-        cpu.x[2] = 0x1a;
+        cpu.x[2] = stencil;
         cpu.x[3] = 0xff;
-        constexpr float value = 0.25f;
         std::memcpy(cpu.v[0], &value, sizeof(value));
         return invoke && invoke(&cpu, &context) == BIWA_NSO_OK;
     };
@@ -634,10 +645,14 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr std::array<float, 4> blend_constants{0.f, 0.f, 0.f, 128.f / 255.f};
     constexpr std::array<std::byte, 16> overwritten{};
     constexpr std::array<std::uint32_t, 6> hdr_region{0, 0, 0, 1, 1, 1};
+    constexpr std::array<std::uint32_t, 6> depth_region{0, 0, 0, 24, 16, 1};
     if (!call("nvnTextureBuilderSetFormat", {texture_builder, 0x35}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x2000}) ||
         !call("nvnTextureInitialize", {depth_texture, texture_builder}) || cpu.x[0] != 1 ||
         !call("nvnTextureGetZCullStorageSize", {depth_texture}) || cpu.x[0] != 288 ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 24, 16}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x3000}) ||
+        !call("nvnTextureInitialize", {depth_source, texture_builder}) || cpu.x[0] != 1 ||
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x3f}) ||
         !call("nvnTextureBuilderSetSize2D", {texture_builder, 1, 1}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, pool, 0x5000}) ||
@@ -653,9 +668,15 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !Write(&memory, data + 8, blue.data(), sizeof(blue)) ||
         !Write(&memory, data + 0x30, hdr_region.data(), sizeof(hdr_region)) ||
         !Write(&memory, data + 0x48, full_texture.data(), sizeof(full_texture)) ||
+        !Write(&memory, raster_data, depth_region.data(), sizeof(depth_region)) ||
         !call("nvnCommandBufferBeginRecording", {command}) ||
         !call("nvnCommandBufferSetRenderTargets", {command, 0, 0, 0, depth_texture}) ||
-        !clear_depth() ||
+        !clear_depth(0.75f, 0x11) ||
+        !call("nvnCommandBufferSetRenderTargets", {command, 0, 0, 0, depth_source}) ||
+        !clear_depth(0.25f, 0x1a) ||
+        !call("nvnCommandBufferCopyTextureToTexture", {command, depth_source, 0, raster_data,
+                                                      depth_texture, 0, data + 0x48, 0}) ||
+        !call("nvnCommandBufferBarrier", {command, 2}) ||
         !call("nvnCommandBufferClearTexture", {command, hdr_texture, 0, data + 0x30, data + 8, 15}) ||
         !call("nvnCommandBufferBarrier", {command, 1}) ||
         !call("nvnCommandBufferCopyTextureToTexture", {command, hdr_texture, 0, data + 0x30,
@@ -664,7 +685,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         return false;
     }
     const auto background = cpu.x[0];
-    if (!call("nvnTextureFinalize", {hdr_texture}) ||
+    if (!call("nvnTextureFinalize", {hdr_texture}) || !call("nvnTextureFinalize", {depth_source}) ||
         !Write(&memory, data + 24, &background, sizeof(background)) ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data + 24}) ||
         !call("nvnDeviceFinalizeCommandHandle", {kDevice, background}) ||
@@ -734,7 +755,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 ||
         nvn.pixels()->center != biwa::graphics::Rgba8{188, 0, blitted_blue, 255} ||
         nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, blitted_blue, 255}) {
-        std::cerr << "The second pass must preserve blitted HDR contents outside its scissor and write mask\n";
+        std::cerr << "The second pass must test copied depth and stencil and preserve HDR color outside its write mask\n";
         if (nvn.pixels()) {
             for (const auto pixel : {nvn.pixels()->center, nvn.pixels()->corner}) {
                 for (auto channel : pixel) {

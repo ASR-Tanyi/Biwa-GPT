@@ -70,6 +70,7 @@ constexpr std::uint32_t kUniformBufferAlignment = 256;
 
 // NVNdeviceInfo is a guest ABI enum. Report Switch limits for sizing and
 // allocation queries, while advertising only implemented optional features.
+constexpr std::uint32_t kZCullAlignment = 32;
 constexpr auto kDeviceIntegers = [] {
     std::array<std::optional<std::uint32_t>, 0x62> values{};
     values[0x00] = 53;                  // API major version
@@ -107,7 +108,7 @@ constexpr auto kDeviceIntegers = [] {
     values[0x2c] = 15;                  // Maximum texture levels
     values[0x2d] = kMaxTextureLayers;                // Maximum texture layers
     values[0x35] = 4;                   // Indirect dispatch alignment
-    values[0x36] = 32;                  // ZCull save/restore alignment
+    values[0x36] = kZCullAlignment;     // ZCull save/restore alignment
     values[0x37] = 128;                 // Minimum compute shader scratch scale factor
     values[0x38] = 32;                  // Linear texture stride alignment
     values[0x39] = 128;                 // Linear render target stride alignment
@@ -225,9 +226,12 @@ BiwaNsoResult NvnFrame::Invoke(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (context->trace_nvn && (result != BIWA_NSO_OK ||
                                (context->trace_nvn_calls && handler != &NvnFrame::GetProcAddress))) {
         const auto procedures = Procedures();
-        const auto proc = std::ranges::find(procedures, &Invoke<handler>, &Procedure::invoke);
-        if (proc != procedures.end()) {
-            self->TraceCall(*cpu, *context, proc->name.data(), result);
+        if (cpu->pc >= context->thunk_base) {
+            const auto offset = cpu->pc - context->thunk_base;
+            const auto slot = offset / 4;
+            if (offset % 4 == 0 && slot < procedures.size() && procedures[slot].invoke == &Invoke<handler>) {
+                self->TraceCall(*cpu, *context, procedures[slot].name.data(), result);
+            }
         }
     }
     return result;
@@ -375,6 +379,14 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnQueueAcquireTexture", Invoke<&NvnFrame::AcquireTexture<true>>},
         {"nvnWindowAcquireTexture", Invoke<&NvnFrame::AcquireTexture<false>>},
         {"nvnCommandBufferBeginRecording", Invoke<&NvnFrame::BeginRecording>},
+        {"nvnCommandBufferPushDebugGroup", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferPushDebugGroupDynamic", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferPushDebugGroupStatic", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferPopDebugGroup", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferPopDebugGroupId", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferInsertDebugMarker", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferInsertDebugMarkerDynamic", Invoke<&NvnFrame::RecordDebugAnnotation>},
+        {"nvnCommandBufferInsertDebugMarkerStatic", Invoke<&NvnFrame::RecordDebugAnnotation>},
         {"nvnCommandBufferSetShaderScratchMemory", Invoke<&NvnFrame::SetShaderScratchMemory>},
         {"nvnCommandBufferBarrier", Invoke<&NvnFrame::Barrier>},
         {"nvnCommandBufferReportCounter", Invoke<&NvnFrame::ReportCounter>},
@@ -383,6 +395,8 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferSetSamplerPool",
          Invoke<&NvnFrame::SetDescriptorPool<Object::kSamplerPool, &CommandBuffer::sampler_pool>>},
         {"nvnCommandBufferSetRenderTargets", Invoke<&NvnFrame::SetRenderTargets>},
+        {"nvnCommandBufferSaveZCullData", Invoke<&NvnFrame::RecordZCullTransfer>},
+        {"nvnCommandBufferRestoreZCullData", Invoke<&NvnFrame::RecordZCullTransfer>},
         {"nvnCommandBufferClearColor", Invoke<&NvnFrame::ClearColor>},
         {"nvnCommandBufferClearDepthStencil", Invoke<&NvnFrame::ClearDepthStencil>},
         {"nvnCommandBufferClearTexture", Invoke<&NvnFrame::ClearTexture>},
@@ -1925,6 +1939,23 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
+BiwaNsoResult NvnFrame::RecordDebugAnnotation(BiwaCpu& cpu, BiwaNsoContext&) {
+    // Debug annotations have no effect on the commands submitted to Vulkan.
+    return ActiveCommands(cpu.x[0]) ? BIWA_NSO_OK : Stop("NVN debug annotation", "expected an active recording");
+}
+
+BiwaNsoResult NvnFrame::RecordZCullTransfer(BiwaCpu& cpu, BiwaNsoContext&) {
+    const auto* commands = ActiveCommands(cpu.x[0]);
+    const auto address = cpu.x[1];
+    const auto size = cpu.x[2];
+    if (!commands || (size && (address % kZCullAlignment ||
+                              !FindBuffer(commands->recording->device, address, size)))) {
+        return Stop("NVN ZCull transfer", "invalid recording or buffer range");
+    }
+    // ZCull transfers preserve Tegra's culling metadata. Vulkan manages it with the depth image.
+    return BIWA_NSO_OK;
+}
+
 BiwaNsoResult NvnFrame::SetShaderScratchMemory(BiwaCpu& cpu, BiwaNsoContext&) {
     constexpr std::string_view name = "nvnCommandBufferSetShaderScratchMemory";
     const auto* commands = ActiveCommands(cpu.x[0]);
@@ -1946,7 +1977,7 @@ BiwaNsoResult NvnFrame::SetShaderScratchMemory(BiwaCpu& cpu, BiwaNsoContext&) {
 BiwaNsoResult NvnFrame::Barrier(BiwaCpu& cpu, BiwaNsoContext&) {
     auto* commands = ActiveCommands(cpu.x[0]);
     const auto flags = W(cpu, 1);
-    constexpr std::uint32_t supported = 0x01 | 0x10 | 0x20 | 0x40;
+    constexpr std::uint32_t supported = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
     if (!commands || (flags & ~supported)) {
         return Stop("nvnCommandBufferBarrier", std::format("unsupported barrier flags {:#x} or recording state", flags));
     }
@@ -2276,8 +2307,9 @@ BiwaNsoResult NvnFrame::CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& conte
         }
         const auto& texture = std::get<std::shared_ptr<Texture>>(object->state);
         const auto [x, y, z, width, height, depth] = region;
+        const bool depth_stencil = texture->format == kDepth24Stencil8Format;
         if (std::bit_cast<TextureBuilder>(object->builder).target != kTexture2D ||
-            !IsColorTarget(texture->format) || (view.format && view.format != texture->format) ||
+            (!depth_stencil && !IsColorTarget(texture->format)) || (view.format && view.format != texture->format) ||
             view.first_level || view.levels > 1 || view.first_layer || view.layers > 1 ||
             view.swizzle != TextureView::kIdentitySwizzle || view.depth_stencil_mode ||
             (view.target != TextureView::kInheritTarget && view.target != kTexture2D) || z || depth != 1 || !width || !height ||
@@ -2288,7 +2320,12 @@ BiwaNsoResult NvnFrame::CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& conte
                                          height, depth));
         }
         textures[i] = texture;
-        *regions[i] = {texture->id, texture->extent, ColorFormat(texture->format), x, y, {width, height}};
+        const auto color = depth_stencil ? std::nullopt : std::optional(ColorFormat(texture->format));
+        *regions[i] = {texture->id, texture->extent, color, x, y, {width, height}};
+    }
+    if (copy.source.color_format.has_value() != copy.destination.color_format.has_value() ||
+        (!copy.source.color_format && copy.linear)) {
+        return Stop(name, "depth/stencil copies require matching formats and nearest filtering");
     }
     commands->recording->commands.emplace_back(CopyTextures{std::move(textures[0]), std::move(textures[1]), copy});
     return BIWA_NSO_OK;
@@ -2748,10 +2785,12 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     work.emplace_back(FrameBarrier{});
                 }
             } else if (const auto* copy = std::get_if<CopyTextures>(&command)) {
-                if (!copy->source->has_contents && !staged.contains(copy->source.get())) {
-                    return Stop("nvnQueueSubmitCommands", "texture copy source has no rendered contents");
+                if (const auto color = copy->copy.destination.color_format) {
+                    if (!copy->source->has_contents && !staged.contains(copy->source.get())) {
+                        return Stop("nvnQueueSubmitCommands", "texture copy source has no rendered contents");
+                    }
+                    edit(*copy->destination, *color).reset();
                 }
-                edit(*copy->destination, copy->copy.destination.format).reset();
                 work.emplace_back(copy->copy);
             } else if (const auto* clear_depth = std::get_if<ClearDepthTarget>(&command)) {
                 work.emplace_back(clear_depth->clear);

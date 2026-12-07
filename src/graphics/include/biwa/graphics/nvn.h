@@ -471,6 +471,8 @@ class NvnFrame {
     BiwaNsoResult QueueWaitSync(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SyncWait(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BeginRecording(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult RecordDebugAnnotation(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult RecordZCullTransfer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetShaderScratchMemory(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult Barrier(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult ReportCounter(BiwaCpu& cpu, BiwaNsoContext& context);

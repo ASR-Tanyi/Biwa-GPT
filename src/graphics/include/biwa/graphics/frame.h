@@ -156,7 +156,7 @@ struct FramePass {
 struct FrameCopyRegion {
     std::uint64_t texture;
     FrameExtent extent;
-    FrameColorFormat format;
+    std::optional<FrameColorFormat> color_format;  // Empty for a D24S8 image.
     std::uint32_t x, y;
     FrameExtent size;
 };
