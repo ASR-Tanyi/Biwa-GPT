@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -137,6 +138,9 @@ constexpr std::uint32_t kCopyFromCurrentDomain = 1;
 constexpr std::uint32_t kCloneCurrentObject = 2;
 constexpr std::uint32_t kQueryPointerBufferSize = 3;
 constexpr std::uint32_t kHidPointerBufferSize = 0x100;
+constexpr std::uint32_t kListAudioDeviceNames = 6;
+constexpr std::uint32_t kSetAudioDeviceVolume = 7;
+constexpr std::uint32_t kGetAudioDeviceVolume = 8;
 constexpr std::uint32_t kSetSupportedNpadIds = 102;
 constexpr std::size_t kNpadHoldOffset = 0x3e208;  // Hold orientation within HID's NpadCondition.
 struct NpadHoldState {
@@ -205,9 +209,9 @@ std::string_view ServiceName(IpcService service) {
         "vi:m/IManagerDisplayService", "vi/ISystemDisplayService",
         "vi/KDisplayVsyncEvent",
         "pl:u", "pl:u/KSharedMemory",
-        "audren:u", "audren:u/IAudioRenderer", "audren:u/KReadableEvent", "KTransferMemory",
+        "audren:u", "audren:u/IAudioRenderer", "audren:u/KReadableEvent", "KTransferMemory", "audren:u/IAudioDevice",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kTransferMemory) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kAudioDevice) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -331,14 +335,12 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         if (receive_list > buffer.size() - 2 * statics) {
             return std::unexpected(kInvalidArgument);
         }
-        if ((buffer[receive_list - 1] & (statics == 1 ? 0xffffu : UINT32_MAX)) != 0) {
-            return std::unexpected(kUnsupported);
-        }
         for (unsigned i = 0; i < statics; ++i) {
             if (buffer[receive_list + 2 * i + 1] >> 16 != 0) {
                 return std::unexpected(kUnsupported);
             }
         }
+        // Inactive receive statics leave their inline pointer-size entries unspecified.
         cmif = CmifData(buffer, raw_start, raw_words - 1);
     }
     const auto pointers = std::span(buffer).subspan(pointer_start, alias_start - pointer_start);
@@ -1407,6 +1409,17 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchFonts(const IpcRequest& requ
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioManager(
     const IpcRequest& request, const GuestMemory& memory) {
+    if (request.command == 4) {  // GetAudioDeviceServiceWithRevisionInfo
+        // u32 revision followed by a naturally aligned u64 applet resource user ID.
+        if (request.sends_pid || request.payload.size() != 4) {
+            return std::unexpected(kInvalidArgument);
+        }
+        if (request.domain_object) {
+            return StageDomainObject(IpcService::kAudioDevice);
+        }
+        const auto opened = Open(IpcService::kAudioDevice);
+        return IpcReply{.result = opened.result, .move_handle = opened.handle};
+    }
     if (request.command != 0 && request.command != 1) {
         return IpcReply{.result = kUnknownCommand};
     }
@@ -1451,6 +1464,60 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioManager(
     } catch (const std::bad_alloc&) {
         return std::unexpected(kOutOfMemory);
     }
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioDevice(const IpcRequest& request, GuestMemory& memory) {
+    // The headless renderer exposes one logical TV output to the guest.
+    constexpr char device_entry[0x100] = "AudioTvOutput";
+    const auto command = request.command;
+    if (request.sends_pid) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (command == kListAudioDeviceNames) {
+        const auto* output = request.Output();
+        if (!request.payload.empty() || !output) {
+            return std::unexpected(kInvalidArgument);
+        }
+        if (output->size < sizeof(device_entry)) {
+            return IpcReply{.payload = {0}, .payload_words = 1};
+        }
+        if (!memory.Write(output->address, std::as_bytes(std::span(device_entry)))) {
+            return std::unexpected(kInvalidCurrentMemory);
+        }
+        return IpcReply{.payload = {1}, .payload_words = 1};
+    }
+    if (command == kSetAudioDeviceVolume || command == kGetAudioDeviceVolume) {
+        const bool set = command == kSetAudioDeviceVolume;
+        if (request.payload.size() != static_cast<unsigned>(set) || request.send_alias_words.size() != kMapAliasWords) {
+            return std::unexpected(kInvalidArgument);
+        }
+        for (auto words = request.send_pointer_words; !words.empty(); words = words.subspan(kPointerWords)) {
+            if (DecodePointer(words.first<kPointerWords>()).size != 0) {
+                return std::unexpected(kUnsupported);
+            }
+        }
+        const auto input = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+        if (input.size != sizeof(device_entry) || input.mode != kMapAliasNormal) {
+            return std::unexpected(kInvalidArgument);
+        }
+        std::array<char, std::char_traits<char>::length(device_entry) + 1> name{};
+        if (!memory.Read(input.address, std::as_writable_bytes(std::span(name)))) {
+            return std::unexpected(kInvalidCurrentMemory);
+        }
+        if (!std::ranges::equal(name, std::span(device_entry).first(name.size()))) {
+            return IpcReply{.result = HorizonResult(153, 1)};
+        }
+        if (set) {
+            const float volume = std::bit_cast<float>(request.payload[0]);
+            if (!std::isfinite(volume)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            audio_device_volume_ = std::clamp(volume, 0.0f, 128.0f);
+            return IpcReply{};
+        }
+        return IpcReply{.payload = {std::bit_cast<std::uint32_t>(audio_device_volume_)}, .payload_words = 1};
+    }
+    return IpcReply{.result = kUnknownCommand};
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioRenderer(
@@ -1670,7 +1737,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         return std::unexpected(result);
     }
     const bool audio_update = service == IpcService::kAudioRenderer && (request.command == 4 || request.command == 10);
+    const bool audio_device_volume = service == IpcService::kAudioDevice &&
+                                     (request.command == kSetAudioDeviceVolume || request.command == kGetAudioDeviceVolume);
     if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update &&
+        !audio_device_volume &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
         !(service == IpcService::kHid && request.command == kSetSupportedNpadIds) &&
         !(service == IpcService::kBinder && request.command == 0)) {
@@ -1692,7 +1762,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                                       (service == IpcService::kBinder && request.command == 0)) &&
                                      output->mode == kMapAliasNormal;
         const bool font_receive = font_list && output->mode == kMapAliasNormal;
-        if (!settings_receive && !storage_receive && !applet_receive && !display_receive && !font_receive && !audio_update) {
+        const bool audio_device_receive = service == IpcService::kAudioDevice &&
+                                          request.command == kListAudioDeviceNames && output->mode == kMapAliasNormal;
+        if (!settings_receive && !storage_receive && !applet_receive && !display_receive && !font_receive &&
+            !audio_device_receive && !audio_update) {
             return std::unexpected(kUnsupported);
         }
         if (output->size != 0 &&
@@ -1780,6 +1853,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             return DispatchAudioManager(request, memory);
         case IpcService::kAudioRenderer:
             return DispatchAudioRenderer(session, request, memory, call);
+        case IpcService::kAudioDevice:
+            return DispatchAudioDevice(request, memory);
         case IpcService::kHidResource: {
             if (request.command != 0) {  // GetSharedMemoryHandle
                 return IpcReply{.result = kUnknownCommand};

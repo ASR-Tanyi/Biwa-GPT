@@ -415,6 +415,41 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("SM must open the audio renderer manager");
     }
     const auto audren = reply[3];
+    constexpr std::array<std::uint32_t, 14> get_audio_device{
+        6, 12, 0, 0, kSfci, 1, 4, 0, 0x3f564552, 0, 0, 0, 0, 0,
+    };
+    if (!send(audren, get_audio_device) || !moved()) {
+        return Failure("audren:u must open the headless audio device");
+    }
+    const auto audio_device = reply[3];
+    const auto audio_names_address = cpu->sp - 0x300;
+    constexpr std::array<std::uint32_t, 16> list_audio_devices{
+        0x01000006, 0xc09, 0, 0, 0, 0, 0, 0, kSfci, 1, 6, 0, 0, 1, 0, 0,
+    };
+    constexpr char expected_audio_name[0x100] = "AudioTvOutput";
+    std::array<char, sizeof(expected_audio_name)> audio_name{};
+    if (!send(audio_device, BindReceive(list_audio_devices, audio_names_address, sizeof(audio_name))) ||
+        !response(0, 7) || reply[8] != 1 ||
+        !context->read(context->state, audio_names_address, audio_name.data(), sizeof(audio_name)) ||
+        !std::ranges::equal(audio_name, expected_audio_name) ||
+        !send(audio_device, BindReceive(list_audio_devices, audio_names_address, sizeof(audio_name) - 1)) ||
+        !response(0, 7) || reply[8] != 0) {
+        return Failure("IAudioDevice must enumerate a complete, bounded auto-select device name");
+    }
+    std::array<std::uint32_t, 16> device_volume{
+        0x00110006, 9, 0, 0, 0, 0, 0, 0, kSfci, 1, 7, 0, 0x40000000, 0, 0, 0,
+    };
+    const auto audio_name_alias = BindReceive(std::array<std::uint32_t, 5>{}, audio_names_address, sizeof(audio_name));
+    std::ranges::copy(std::span(audio_name_alias).subspan(2), device_volume.begin() + 4);
+    if (!send(audio_device, device_volume) || !response(0)) {
+        return Failure("IAudioDevice must accept the virtual device volume");
+    }
+    device_volume[1] = 8;
+    device_volume[10] = 8;
+    if (!send(audio_device, device_volume) || !response(0, 7) || reply[8] != 0x40000000 ||
+        !with_handle(kCloseHandle, audio_device, 0)) {
+        return Failure("IAudioDevice must return the configured virtual volume");
+    }
     constexpr std::array<std::uint32_t, 13> audio_config{
         48000, 240, 30, 1, 96, 1, 14, 0, 1, 0, 0, 0, 0x3f564552,
     };

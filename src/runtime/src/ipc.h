@@ -34,7 +34,7 @@ enum class IpcService {
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
     kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory, kAudioRendererManager,
-    kAudioRenderer, kAudioRendererEvent, kTransferMemory,
+    kAudioRenderer, kAudioRendererEvent, kTransferMemory, kAudioDevice,
 };
 
 struct IpcEvent {
@@ -144,6 +144,8 @@ class Ipc {
         const IpcRequest& request, const GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioRenderer(
         SessionObject& session, const IpcRequest& request, GuestMemory& memory, IpcCall* call);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioDevice(
+        const IpcRequest& request, GuestMemory& memory);
     [[nodiscard]] const SharedFonts& Fonts() const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 
@@ -162,6 +164,7 @@ class Ipc {
     std::array<std::uint32_t, 2> performance_configurations_{0x20003, 0x20003};
     std::uint32_t npad_styles_ = 0;
     std::uint32_t npad_hold_type_ = 0;
+    float audio_device_volume_ = 1.0f;
     std::set<std::uint64_t> hid_mappings_;
     std::set<std::uint64_t> font_mappings_;
     bool initial_focus_pending_ = true;
