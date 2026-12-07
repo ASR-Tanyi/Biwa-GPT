@@ -218,7 +218,8 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         return false;
     }
     for (const auto& [format, size] : std::array{std::pair{0x46u, 4096u}, std::pair{0x49u, 4096u},
-                                                std::pair{0x4cu, 8192u}, std::pair{0x4eu, 8192u}}) {
+                                                std::pair{0x4bu, 8192u}, std::pair{0x4cu, 8192u},
+                                                std::pair{0x4eu, 8192u}}) {
         if (call("nvnTextureBuilderSetFormat", {texture_builder, format}) != BIWA_NSO_OK ||
             call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
             call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != size ||
