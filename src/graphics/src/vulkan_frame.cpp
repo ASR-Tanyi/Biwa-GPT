@@ -154,8 +154,10 @@ struct DrawPipeline {
     std::array<std::weak_ptr<const MaxwellShader>, 2> shaders;
 };
 
-bool ReadsDriverConstants(const FrameDraw& draw) {
-    return std::ranges::any_of(draw.shaders, [](const auto& shader) { return shader && (shader->reads_base_instance || shader->reads_frame_height); });
+bool ReadsUniforms(const FrameDraw& draw) {
+    return std::ranges::any_of(draw.shaders, [](const auto& shader) {
+        return shader && (shader->reads_base_instance || shader->reads_frame_height || !shader->uniform_words.empty());
+    });
 }
 
 #ifdef _WIN32
@@ -227,7 +229,7 @@ struct VulkanFrame::Impl {
     Status UploadVolume(std::uint64_t key, FrameExtent extent, std::uint32_t slices,
                         std::span<const std::byte> rgba8);
     Status CreateDrawLayout();
-    Status UploadDriverConstants(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
+    Status UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
     Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format);
     Result<VkImageView> View(ImageAllocation& image, ImageViewKey key);
     Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format);
@@ -289,7 +291,8 @@ struct VulkanFrame::Impl {
     BufferAllocation vertex_upload;
     BufferAllocation vertex_buffer;
     BufferAllocation driver_buffer;
-    VkDeviceSize driver_stride = sizeof(DriverConstants);
+    VkDeviceSize driver_stride = 0;
+    VkDeviceSize driver_range = 0;
     VkDescriptorSetLayout driver_layout = VK_NULL_HANDLE;
     VkDescriptorPool driver_pool = VK_NULL_HANDLE;
     VkDescriptorSet driver_set = VK_NULL_HANDLE;
@@ -467,7 +470,6 @@ Status VulkanFrame::Impl::ChooseDevice() {
 }
 
 Status VulkanFrame::Impl::CreateDevice() {
-    driver_stride = std::max<VkDeviceSize>(driver_stride, limits.minUniformBufferOffsetAlignment);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo family{};
     family.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -804,13 +806,24 @@ Status VulkanFrame::Impl::CreateDrawLayout() {
     return VkCheck(vk.CreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout");
 }
 
-Status VulkanFrame::Impl::UploadDriverConstants(std::span<const FrameCommand> work, std::span<const FrameDraw> draws) {
-    if (!std::ranges::any_of(draws, ReadsDriverConstants)) {
+Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws) {
+    if (!std::ranges::any_of(draws, ReadsUniforms)) {
         return {};
     }
+    VkDeviceSize range = sizeof(DriverConstants);
+    for (const auto& draw : draws) {
+        for (const auto& words : draw.uniform_words) {
+            range = std::max<VkDeviceSize>(range, sizeof(DriverConstants) + std::span(words).size_bytes());
+        }
+    }
+    if (range > limits.maxUniformBufferRange) {
+        return Fail(Errc::kUnsupported, "reflected shader constants exceed the Vulkan uniform buffer range");
+    }
+    const auto alignment = limits.minUniformBufferOffsetAlignment;
+    driver_stride = ((range + alignment - 1) / alignment) * alignment;
     const auto per_draw = driver_stride * kShaderStages.size();
     if (draws.size() > UINT32_MAX / per_draw) {
-        return Fail(Errc::kInvalidArgument, "driver constant offsets exceed the Vulkan dynamic offset range");
+        return Fail(Errc::kInvalidArgument, "shader constant offsets exceed the Vulkan dynamic offset range");
     }
     if (!driver_set) {
         const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kShaderStages.size()};
@@ -830,12 +843,15 @@ Status VulkanFrame::Impl::UploadDriverConstants(std::span<const FrameCommand> wo
                                      "allocate driver constant descriptor set"));
     }
     const auto bytes = draws.size() * per_draw;
-    if (driver_buffer.size < bytes) {
+    const bool needs_buffer = driver_buffer.size < bytes;
+    if (needs_buffer) {
         ReleaseBuffer(driver_buffer);
         BIWA_RETURN_IF_ERROR(CreateBuffer(driver_buffer, std::max<VkDeviceSize>(bytes, 4096),
                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
-        const VkDescriptorBufferInfo buffer{driver_buffer.buffer, 0, sizeof(DriverConstants)};
+    }
+    if (needs_buffer || driver_range != range) {
+        const VkDescriptorBufferInfo buffer{driver_buffer.buffer, 0, range};
         std::array<VkWriteDescriptorSet, kShaderStages.size()> writes{};
         for (std::uint32_t i = 0; i < writes.size(); ++i) {
             auto& write = writes[i];
@@ -847,6 +863,7 @@ Status VulkanFrame::Impl::UploadDriverConstants(std::span<const FrameCommand> wo
             write.pBufferInfo = &buffer;
         }
         vk.UpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
+        driver_range = range;
     }
     std::vector<std::byte> values(bytes);
     for (const auto& command : work) {
@@ -859,7 +876,12 @@ Status VulkanFrame::Impl::UploadDriverConstants(std::span<const FrameCommand> wo
             const DriverConstants constants{draw.base_instance, pass->extent.height};
             for (std::size_t stage = 0; stage < draw.shaders.size(); ++stage) {
                 if (draw.shaders[stage]) {
-                    std::memcpy(values.data() + i * per_draw + stage * driver_stride, &constants, sizeof(constants));
+                    auto* destination = values.data() + i * per_draw + stage * driver_stride;
+                    std::memcpy(destination, &constants, sizeof(constants));
+                    const auto words = std::span(draw.uniform_words[stage]);
+                    if (!words.empty()) {
+                        std::memcpy(destination + sizeof(constants), words.data(), words.size_bytes());
+                    }
                 }
             }
         }
@@ -1084,7 +1106,7 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
                                static_cast<VkStencilOp>(((stencil >> 8) & 15) - 1),
                                static_cast<VkCompareOp>((stencil & 15) - 1));
         }
-        if (ReadsDriverConstants(draw)) {
+        if (ReadsUniforms(draw)) {
             const auto offset = ((first_draw + i) * kShaderStages.size()) * driver_stride;
             const std::uint32_t offsets[]{static_cast<std::uint32_t>(offset),
                                           static_cast<std::uint32_t>(offset + driver_stride)};
@@ -1504,6 +1526,12 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                 vertices.size() - draw.vertex_offset) {
             return Fail(Errc::kInvalidArgument, "invalid Vulkan draw layout, shaders, or vertex range");
         }
+        for (std::size_t i = 0; i < draw.shaders.size(); ++i) {
+            const auto expected = draw.shaders[i] ? draw.shaders[i]->uniform_words.size() : 0;
+            if (draw.uniform_words[i].size() != expected) {
+                return Fail(Errc::kInvalidArgument, "draw uniforms do not match the shader's reflected words");
+            }
+        }
     }
     return {};
 }
@@ -1621,7 +1649,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         return {};
     }
     BIWA_RETURN_IF_ERROR(UploadVertices(vertices));
-    BIWA_RETURN_IF_ERROR(UploadDriverConstants(work, draws));
+    BIWA_RETURN_IF_ERROR(UploadUniforms(work, draws));
     BIWA_RETURN_IF_ERROR(BeginCommands());
     if (!draws.empty()) {
         CopyVertices(vertices.size());

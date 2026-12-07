@@ -11,14 +11,23 @@
 
 namespace biwa::graphics {
 
-// These indices are also the Vulkan bindings for the two driver buffers.
+// These indices are also the Vulkan bindings for the two stage uniforms.
 enum class ShaderStage : std::uint32_t { kVertex = 0, kFragment = 1 };
+
+inline constexpr unsigned kMaxwellUniformSlots = 14;
+
+struct MaxwellUniformWord {
+    std::uint32_t slot;
+    std::uint32_t offset;
+    bool operator==(const MaxwellUniformWord&) const = default;
+};
 
 struct MaxwellShader {
     ShaderStage stage;
     std::vector<std::uint32_t> spirv;
     bool reads_base_instance;
     bool reads_frame_height;
+    std::vector<MaxwellUniformWord> uniform_words{};
 };
 
 struct DriverConstants {

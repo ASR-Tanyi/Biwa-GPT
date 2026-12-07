@@ -44,9 +44,13 @@ constexpr std::uint32_t kOffset = 35;
 constexpr std::uint32_t kNoContraction = 42;
 constexpr unsigned kZeroRegister = 255;
 
-void Emit(Words& section, Op op, std::initializer_list<std::uint32_t> operands) {
+void Emit(Words& section, Op op, std::span<const std::uint32_t> operands) {
     section.push_back(static_cast<std::uint32_t>((operands.size() + 1) << 16) | static_cast<std::uint16_t>(op));
-    section.insert(section.end(), operands);
+    section.insert(section.end(), operands.begin(), operands.end());
+}
+
+void Emit(Words& section, Op op, std::initializer_list<std::uint32_t> operands) {
+    Emit(section, op, std::span(operands.begin(), operands.size()));
 }
 
 template <typename T>
@@ -83,7 +87,8 @@ class Translator {
     Id NewId() { return next_id_++; }
     Id Constant(std::uint32_t bits);
     Result<Id> ReadConstantBank(std::uint64_t word);
-    Id DriverWord(unsigned member);
+    Id UniformWord(unsigned member);
+    void DeclareUniforms();
     Id FragmentCoordinate(unsigned component);
     Id Binary(Op op, Id type, Id left, Id right);
     Id Ext(Glsl op, Id type, std::initializer_list<Id> args);
@@ -116,7 +121,8 @@ class Translator {
     Id glsl_ = 0;
     Id driver_buffer_ = 0;
     Id driver_word_ptr_ = 0;
-    std::array<Id, 2> driver_words_{};
+    std::vector<Id> uniform_values_{0, 0};
+    std::vector<MaxwellUniformWord> uniform_words_;
     std::array<bool, kZeroRegister> range_reduced_{};
     Id bool_ = 0;
     std::map<std::uint32_t, Id> constants_;
@@ -162,24 +168,12 @@ Id Translator::Constant(std::uint32_t bits) {
     return it->second;
 }
 
-Id Translator::DriverWord(unsigned member) {
+Id Translator::UniformWord(unsigned member) {
     if (driver_buffer_ == 0) {
-        const auto block = NewId();
-        const auto block_ptr = NewId();
         driver_word_ptr_ = NewId();
         driver_buffer_ = NewId();
-        // This compact host uniform stores BaseInstance and the target height used for FragCoord.y.
-        Emit(declarations_, Op::kTypeStruct, {block, uint_, uint_});
-        Emit(declarations_, Op::kTypePointer, {block_ptr, kUniform, block});
-        Emit(declarations_, Op::kTypePointer, {driver_word_ptr_, kUniform, uint_});
-        Emit(declarations_, Op::kVariable, {block_ptr, driver_buffer_, kUniform});
-        Emit(annotations_, Op::kDecorate, {block, kBlock});
-        Emit(annotations_, Op::kMemberDecorate, {block, 0, kOffset, offsetof(DriverConstants, base_instance)});
-        Emit(annotations_, Op::kMemberDecorate, {block, 1, kOffset, offsetof(DriverConstants, frame_height)});
-        Emit(annotations_, Op::kDecorate, {driver_buffer_, kDescriptorSet, 0});
-        Emit(annotations_, Op::kDecorate, {driver_buffer_, kBinding, static_cast<std::uint32_t>(stage_)});
     }
-    auto& value = driver_words_[member];
+    auto& value = uniform_values_[member];
     if (value == 0) {
         const auto word = NewId();
         value = NewId();
@@ -189,14 +183,45 @@ Id Translator::DriverWord(unsigned member) {
     return value;
 }
 
+void Translator::DeclareUniforms() {
+    if (driver_buffer_ == 0) {
+        return;
+    }
+    const auto block = NewId();
+    const auto block_ptr = NewId();
+    Words members(1 + uniform_values_.size(), uint_);
+    members.front() = block;
+    Emit(declarations_, Op::kTypeStruct, members);
+    Emit(declarations_, Op::kTypePointer, {block_ptr, kUniform, block});
+    Emit(declarations_, Op::kTypePointer, {driver_word_ptr_, kUniform, uint_});
+    Emit(declarations_, Op::kVariable, {block_ptr, driver_buffer_, kUniform});
+    Emit(annotations_, Op::kDecorate, {block, kBlock});
+    for (unsigned i = 0; i < uniform_values_.size(); ++i) {
+        Emit(annotations_, Op::kMemberDecorate, {block, i, kOffset, i * 4});
+    }
+    Emit(annotations_, Op::kDecorate, {driver_buffer_, kDescriptorSet, 0});
+    Emit(annotations_, Op::kDecorate, {driver_buffer_, kBinding, static_cast<std::uint32_t>(stage_)});
+}
+
 Result<Id> Translator::ReadConstantBank(std::uint64_t word) {
-    const auto bank = (word >> 34) & 31;
-    const auto offset = ((word >> 20) & 0x3fff) * 4;
+    const auto bank = static_cast<std::uint32_t>((word >> 34) & 31);
+    const auto offset = static_cast<std::uint32_t>((word >> 20) & 0x3fff) * 4;
     if (bank == 0 && offset == kDriverBaseInstanceOffset) {
-        return DriverWord(0);
+        return UniformWord(0);
     }
     if (bank == 1 && offset + sizeof(std::uint32_t) <= bank_one_.size()) {
         return Constant(Read<std::uint32_t>(bank_one_, offset));
+    }
+    constexpr unsigned first_application_bank = 3;
+    if (bank >= first_application_bank && bank < first_application_bank + kMaxwellUniformSlots) {
+        const MaxwellUniformWord location{bank - first_application_bank, offset};
+        const auto existing = std::ranges::find(uniform_words_, location);
+        const auto member = 2 + static_cast<unsigned>(existing - uniform_words_.begin());
+        if (existing == uniform_words_.end()) {
+            uniform_words_.push_back(location);
+            uniform_values_.push_back(0);
+        }
+        return UniformWord(member);
     }
     return Failf(Errc::kUnsupported, "unsupported Maxwell constant c[{}][0x{:x}]", bank, offset);
 }
@@ -217,7 +242,7 @@ Id Translator::FragmentCoordinate(unsigned component) {
         return physical;
     }
     const auto height = NewId();
-    Emit(body_, Op::kConvertUToF, {float_, height, DriverWord(1)});
+    Emit(body_, Op::kConvertUToF, {float_, height, UniformWord(1)});
     return Binary(Op::kFSub, float_, height, physical);
 }
 
@@ -433,6 +458,16 @@ Status Translator::Instruction(std::uint64_t word) {
     if (multiply || add) {
         return MultiplyOrAdd(word, ReadRegister((word >> 20) & 255), multiply ? Op::kFMul : Op::kFAdd, ftz);
     }
+    const auto constant_arithmetic = arithmetic_registers | kCbufOperand | ftz_mode;
+    const bool mul_constant = Matches(word, UINT64_C(0x4c68000000070000), constant_arithmetic);
+    const bool add_constant = Matches(word, UINT64_C(0x4c58000000070000), constant_arithmetic);
+    if (mul_constant || add_constant) {
+        auto operand = ReadConstantBank(word);
+        if (!operand) {
+            return std::unexpected(std::move(operand.error()));
+        }
+        return MultiplyOrAdd(word, *operand, mul_constant ? Op::kFMul : Op::kFAdd, ftz);
+    }
     if (Matches(word, UINT64_C(0x1e00000000070000), arithmetic_registers | Field(20, 32) | Field(53, 1))) {
         return MultiplyOrAdd(word, Constant(static_cast<std::uint32_t>(word >> 20)), Op::kFMul, (word >> 53) & 1);
     }
@@ -631,6 +666,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code) {
     Emit(body_, Op::kReturn, {});
     Emit(body_, Op::kFunctionEnd, {});
 
+    DeclareUniforms();
     Words spirv{0x07230203, 0x00010000, 0, next_id_, 0};
     Emit(spirv, Op::kCapability, {1});  // Shader
     if (glsl_) {
@@ -651,7 +687,8 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code) {
     spirv.insert(spirv.end(), annotations_.begin(), annotations_.end());
     spirv.insert(spirv.end(), declarations_.begin(), declarations_.end());
     spirv.insert(spirv.end(), body_.begin(), body_.end());
-    return MaxwellShader{stage_, std::move(spirv), driver_words_[0] != 0, driver_words_[1] != 0};
+    return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
+                         std::move(uniform_words_)};
 }
 
 }  // namespace

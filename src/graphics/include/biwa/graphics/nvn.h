@@ -246,6 +246,14 @@ class NvnFrame {
     };
     static constexpr auto kComputeStage = std::tuple_size_v<GraphicsShaders>;
     using ProgramStages = std::array<std::shared_ptr<const ShaderSource>, kComputeStage + 1>;
+    static constexpr std::size_t kNvnShaderStages = 6;
+
+    struct UniformRange {
+        std::uint64_t buffer = 0;
+        std::uint64_t address = 0;
+        std::uint32_t size = 0;
+    };
+    using StageUniforms = std::array<UniformRange, kMaxwellUniformSlots>;
 
     struct IndexRange {
         std::uint64_t buffer;
@@ -271,6 +279,7 @@ class NvnFrame {
         std::optional<IndexRange> indices;
         FrameDraw draw;
         ProgramStages shaders;
+        std::array<StageUniforms, kComputeStage> uniforms{};
     };
 
     struct UniformUpdate {
@@ -362,6 +371,7 @@ class NvnFrame {
         std::optional<FrameRect> scissor;
         std::array<float, 2> depth_range{0.f, 1.f};
         ProgramStages shaders{};
+        std::array<StageUniforms, kNvnShaderStages> uniforms{};
     };
 
     struct Device {
@@ -493,6 +503,7 @@ class NvnFrame {
                                    FrameColorFormat format, std::uint64_t values, std::uint32_t mask,
                                    std::string_view operation);
     BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     enum class DrawKind { kArrays, kArraysInstanced, kElementsBaseVertex };
     template <DrawKind kind> BiwaNsoResult RecordDraw(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult UpdateUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);

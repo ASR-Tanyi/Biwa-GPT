@@ -27,7 +27,10 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
         return false;
     }
     if (shader->stage != stage || !shader->reads_base_instance ||
-        shader->reads_frame_height != (stage == ShaderStage::kFragment) || shader->spirv.front() != 0x07230203) {
+        shader->reads_frame_height != (stage == ShaderStage::kFragment) || shader->spirv.front() != 0x07230203 ||
+        shader->uniform_words.size() != (stage == ShaderStage::kFragment ? 1u : 0u) ||
+        (stage == ShaderStage::kFragment &&
+         shader->uniform_words.front() != biwa::graphics::MaxwellUniformWord{0, 4})) {
         return false;
     }
     if (dump) {

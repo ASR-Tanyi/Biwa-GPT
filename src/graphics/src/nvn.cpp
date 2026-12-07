@@ -66,6 +66,8 @@ constexpr std::size_t kUnimplementedSlots = 4096;
 constexpr std::size_t kShaderCacheBytes = 16 * 1024 * 1024;
 using CounterData = std::array<std::uint64_t, 2>;
 constexpr std::uint32_t kCounterAlignment = 16;
+constexpr std::uint32_t kUniformBufferAlignment = 256;
+constexpr std::uint32_t kMaxUniformBufferSize = 64 * 1024;
 
 // NVNdeviceInfo is a guest ABI enum. Report Switch limits for sizing and
 // allocation queries, while advertising only implemented optional features.
@@ -74,8 +76,8 @@ constexpr auto kDeviceIntegers = [] {
     values[0x00] = 53;                  // API major version
     values[0x01] = 312;                 // API minor version
     values[0x02] = 14;                  // Uniform buffer bindings per stage
-    values[0x03] = 64 * 1024;           // Maximum uniform buffer size
-    values[0x04] = 256;                 // Uniform buffer alignment
+    values[0x03] = kMaxUniformBufferSize;
+    values[0x04] = kUniformBufferAlignment;
     values[0x05] = 8;                   // Color buffer bindings
     values[0x06] = 16;                  // Vertex buffer bindings
     values[0x07] = 4;                   // Transform feedback buffer bindings
@@ -402,6 +404,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferSetScissor", Invoke<&NvnFrame::SetScissor<false>>},
         {"nvnCommandBufferSetScissors", Invoke<&NvnFrame::SetScissor<true>>},
         {"nvnCommandBufferBindVertexBuffer", Invoke<&NvnFrame::BindVertexBuffer>},
+        {"nvnCommandBufferBindUniformBuffer", Invoke<&NvnFrame::BindUniformBuffer>},
         {"nvnCommandBufferBindProgram", Invoke<&NvnFrame::BindProgram>},
         {"nvnCommandBufferBindVertexAttribState",
          Invoke<&NvnFrame::BindVertexState<VertexAttribState, &CommandBuffer::attribs>>},
@@ -989,7 +992,10 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
         return std::visit([&](const auto& command) {
             if constexpr (std::is_same_v<std::decay_t<decltype(command)>, DrawRange>) {
                 return kind == Object::kBuffer &&
-                    (command.buffer == address || (command.indices && command.indices->buffer == address));
+                    (command.buffer == address || (command.indices && command.indices->buffer == address) ||
+                     std::ranges::any_of(command.uniforms, [&](const StageUniforms& stage) {
+                         return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
+                     }));
             } else if constexpr (requires { command.buffer; }) {
                 return kind == Object::kBuffer && command.buffer == address;
             } else if constexpr (requires { command.pool; }) {
@@ -1016,7 +1022,10 @@ bool NvnFrame::InUse(Object kind, std::uint64_t address) const {
             }
         }
         if (const auto* state = std::get_if<CommandBuffer>(&resource.state); state && state->recording) {
-            if ((kind == Object::kBuffer && state->vertex_buffer == address) ||
+            if ((kind == Object::kBuffer && (state->vertex_buffer == address ||
+                  std::ranges::any_of(state->uniforms, [&](const StageUniforms& stage) {
+                      return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
+                  }))) ||
                 (kind == Object::kTexturePool && state->texture_pool == address) ||
                 (kind == Object::kSamplerPool && state->sampler_pool == address) ||
                 (kind == Object::kCommandBuffer && other == address) ||
@@ -1912,6 +1921,7 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     auto& state = std::get<CommandBuffer>(object->state);
     state.blends.fill(BlendState::Defaults());
+    state.uniforms = {};
     state.recording.emplace(Recording{.device = object->builder.device});
     return BIWA_NSO_OK;
 }
@@ -2325,6 +2335,29 @@ BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
+BiwaNsoResult NvnFrame::BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
+    constexpr auto name = "nvnCommandBufferBindUniformBuffer";
+    auto* state = ActiveCommands(cpu.x[0]);
+    const auto stage = W(cpu, 1);
+    const auto slot = W(cpu, 2);
+    const auto address = cpu.x[3];
+    const auto size = cpu.x[4];
+    if (!state || stage >= kNvnShaderStages || slot >= kMaxwellUniformSlots || size > kMaxUniformBufferSize) {
+        return Stop(name, "invalid shader stage, slot, size, or recording state");
+    }
+    auto& range = state->uniforms[stage][slot];
+    if (size == 0) {
+        range = {};
+        return BIWA_NSO_OK;
+    }
+    const auto buffer = FindBuffer(state->recording->device, address, size);
+    if (!buffer || address % kUniformBufferAlignment) {
+        return Stop(name, "uniform range is unaligned or lies outside a live buffer");
+    }
+    range = UniformRange{buffer, address, static_cast<std::uint32_t>(size)};
+    return BIWA_NSO_OK;
+}
+
 template <bool array>
 BiwaNsoResult NvnFrame::SetViewport(BiwaCpu& cpu, BiwaNsoContext& context) {
     constexpr auto name = array ? "nvnCommandBufferSetViewports" : "nvnCommandBufferSetViewport";
@@ -2552,6 +2585,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         state->texture, state->depth_texture, state->target_format, state->vertex_buffer,
         state->vertex_address + offset,
         static_cast<std::size_t>(size), last_bytes, indices, std::move(draw), state->shaders,
+        {state->uniforms[0], state->uniforms[1]},
     });
     return BIWA_NSO_OK;
 }
@@ -2799,6 +2833,19 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         if (!shader) {
                             failure_ = std::move(shader.error()).WithContext("nvnQueueSubmitCommands");
                             return BIWA_NSO_HOST_CALLBACK_FAILED;
+                        }
+                        const auto& words = (*shader)->uniform_words;
+                        auto& values = submitted.uniform_words[i];
+                        values.resize(words.size());
+                        for (std::size_t j = 0; j < words.size(); ++j) {
+                            const auto& word = words[j];
+                            const auto& range = draw.uniforms[i][word.slot];
+                            if (word.offset + sizeof(values[j]) <= range.size) {
+                                const auto address = range.address + word.offset;
+                                if (!snapshot(address, std::as_writable_bytes(std::span(&values[j], 1)))) {
+                                    return MemoryFault(context, address);
+                                }
+                            }
                         }
                         submitted.shaders[i] = std::move(*shader);
                     }

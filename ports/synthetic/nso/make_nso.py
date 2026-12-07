@@ -383,6 +383,7 @@ def build_frame_nso(shaders=None, shader_constants=None):
     buffer = 0x8400
     pool_storage, pool_bytes = 0x9000, 0x4000
     vertex_offset = 0x3000
+    uniform_offset, uniform_values = 0x100, 0x22C0
     positions = [(-0.75, -0.75), (0.75, -0.75), (0, 0.75)]
     if shaders:
         positions.extend([(-1, 1), (-0.5, 1), (-1, 0.5)])
@@ -437,12 +438,14 @@ def build_frame_nso(shaders=None, shader_constants=None):
         cbz(0, fail)
         move(17, 0)
 
-    def call(procedure, addresses=(), values=()):
+    def call(procedure, addresses=(), values=(), registers=()):
         lookup(procedure)
         for reg, address in addresses:
             adr(reg, address)
         for reg, value in values:
             immediate(reg, value)
+        for reg, source in registers:
+            move(reg, source)
         blr(17)
 
     def configure(prefix, builder, device_first=False):
@@ -523,11 +526,14 @@ def build_frame_nso(shaders=None, shader_constants=None):
             emit(zero)
 
     configure("Buffer", buffer_builder)
-    call("nvnBufferBuilderSetStorage", ((0, buffer_builder), (1, pool)), ((2, vertex_offset), (3, vertex_bytes)))
+    buffer_bytes = uniform_offset + 8 if shaders else vertex_bytes
+    call("nvnBufferBuilderSetStorage", ((0, buffer_builder), (1, pool)), ((2, vertex_offset), (3, buffer_bytes)))
     initialize("Buffer", buffer, buffer_builder)
     call("nvnBufferGetAddress", ((0, buffer),))
     cbz(0, fail)
     move(24, 0)
+    if shaders:
+        emit(0x91040319)  # add x25, x24, #0x100
 
     configure("Texture", texture_builder, device_first=True)
     call("nvnTextureBuilderSetTarget", ((0, texture_builder),), ((1, 1),))
@@ -582,10 +588,17 @@ def build_frame_nso(shaders=None, shader_constants=None):
                 call("nvnCommandBufferBindVertexAttribState", ((0, command), (2, attrib_copy)), ((1, 1),))
                 call("nvnCommandBufferBindVertexStreamState", ((0, command), (2, stream_copy)), ((1, 1),))
                 call("nvnCommandBufferBindProgram", ((0, command), (1, program)), ((2, 0x1F),))
+                call("nvnCommandBufferBindUniformBuffer", ((0, command),), ((1, 1), (2, 0), (4, 8)), ((3, 25),))
                 # Instances 0 and 1 shade disjoint pixels. Instance 2 must clip before overwriting the center.
                 for first, base_instance in ((0, 0), (3, 1), (0, 2)):
+                    # Recorded writes before and after the corner draw must stay in order at submission.
+                    if base_instance:
+                        call("nvnCommandBufferUpdateUniformBuffer",
+                             ((0, command), (5, uniform_values + 4 * (base_instance - 1))),
+                             ((2, 8), (3, 4), (4, 4)), ((1, 25),))
                     call("nvnCommandBufferDrawArraysInstanced", ((0, command),),
                          ((1, 4), (2, first), (3, 3), (4, base_instance), (5, 1)))
+                call("nvnCommandBufferBindUniformBuffer", ((0, command),), ((1, 1), (2, 0), (3, 0), (4, 0)))
                 # Instance 1 is visible in the default depth range, but must clip after switching modes.
                 call("nvnDeviceSetDepthMode", ((0, device),), ((1, 1),))
                 call("nvnCommandBufferDrawArraysInstanced", ((0, command),),
@@ -649,6 +662,7 @@ def build_frame_nso(shaders=None, shader_constants=None):
         struct.pack_into("<ff4B", extra_data, pool_storage + vertex_offset - extra_base + i * stride,
                          0, y, 224, 48, 16, 255)
     if shaders:
+        struct.pack_into("<2f", extra_data, uniform_values - extra_base, 0.25, 0.75)
         for i, shader in enumerate(shaders):
             code_start = shader_storage - extra_base + 0x200 * i
             constants = shader_constants[i] if shader_constants else b""

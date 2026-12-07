@@ -120,6 +120,7 @@ struct FrameDraw {
     FrameClearColor blend_constants{};
     std::optional<FrameIndices> indices;
     bool zero_to_one_depth = false;
+    std::array<std::vector<std::uint32_t>, 2> uniform_words{};
 };
 
 struct FramePixels {

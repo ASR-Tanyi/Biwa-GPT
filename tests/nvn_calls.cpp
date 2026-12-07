@@ -381,6 +381,12 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         !Write(&memory, target_pointer, &kTexture, sizeof(kTexture)) ||
         call("nvnCommandBufferSetRenderTargets", {kCommand, 1, target_pointer}) != BIWA_NSO_OK ||
         call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 6, 0, vertices, 16}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 14, vertices, 16}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 13, vertices + 4, 16}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 13, vertices, 16}) != BIWA_NSO_OK ||
+        call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 13, 0, 0}) != BIWA_NSO_OK ||
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices + 4, triangle_bytes}) !=
             BIWA_NSO_HOST_CALLBACK_FAILED ||
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, triangle_bytes}) != BIWA_NSO_OK ||
