@@ -51,6 +51,7 @@ target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
 add_library(biwa_boot STATIC src/runtime/src/audio_renderer.cpp src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
+    src/runtime/src/save_data.cpp
     src/runtime/src/shared_fonts.cpp src/runtime/src/threads.cpp src/runtime/src/trace.cpp)
 set_source_files_properties(src/runtime/src/memory.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
 set_source_files_properties(src/runtime/src/shared_fonts.cpp PROPERTIES OBJECT_DEPENDS

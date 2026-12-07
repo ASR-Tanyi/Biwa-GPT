@@ -42,10 +42,12 @@ struct LaunchOptions {
     FrameMode mode = kDefaultMode;
     bool fastmem = false;
     bool strict_ipc = false;
+    bool ephemeral_save = false;
     std::filesystem::path trace;
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
     std::filesystem::path shared_fonts;
+    std::filesystem::path save_directory;
     std::vector<std::filesystem::path> replay_romfs;
     std::vector<std::filesystem::path> capture_bases;
     std::vector<std::string_view> include_prefixes;
@@ -137,6 +139,8 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.identity.program_id = workspace->title_id;
     options.romfs_storage = std::move(*romfs);
     options.shared_fonts_directory = launch.shared_fonts.empty() ? data / "fonts" : launch.shared_fonts;
+    options.ephemeral_save = launch.ephemeral_save;
+    options.save_directory = launch.save_directory.empty() ? data.parent_path() / "save" : launch.save_directory;
     options.debug_output = &std::cerr;
     options.diagnostic_output = &std::cerr;
     options.strict_ipc = launch.strict_ipc || options.strict_ipc;
@@ -199,7 +203,7 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [--shared-fonts <directory>]\n"
+                      << "       [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
                       << "         | [--replay-romfs <file>]... ] [--romfs-limit-mib <MiB>]\n";
@@ -208,6 +212,7 @@ int main(int argc, char** argv) {
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
             {"--shared-fonts", &options.shared_fonts},
+            {"--save-dir", &options.save_directory},
         };
         for (int i = 1; i < argc; ++i) {
             const std::string_view option = argv[i];
@@ -218,6 +223,8 @@ int main(int argc, char** argv) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {
                 options.strict_ipc = true;
+            } else if (option == "--ephemeral-save" && !options.ephemeral_save) {
+                options.ephemeral_save = true;
             } else if (option == "--include-prefix") {
                 if (i + 1 == argc || argv[i + 1][0] == '\0' || std::string_view(argv[i + 1]).starts_with("--")) {
                     std::cerr << "--include-prefix needs a RomFS path such as region_common/shader/\n";
@@ -242,13 +249,17 @@ int main(int argc, char** argv) {
                 options.romfs_limit = mib * biwa::game::kMiB;
             } else {
                 const auto path = std::ranges::find(paths, option, [](const auto& item) { return item.first; });
-                if (path == std::end(paths) || !path->second->empty() || i + 1 == argc || argv[i + 1][0] == '\0') {
+                if (path == std::end(paths) || !path->second->empty() || i + 1 == argc || argv[i + 1][0] == '\0' ||
+                    std::string_view(argv[i + 1]).starts_with("--")) {
                     return usage();
                 }
                 *path->second = std::filesystem::path(argv[++i]);
             }
         }
         if (!options.replay_romfs.empty() && (!options.romfs.empty() || !options.capture_romfs.empty())) {
+            return usage();
+        }
+        if (options.ephemeral_save && !options.save_directory.empty()) {
             return usage();
         }
         if ((!options.include_prefixes.empty() || !options.capture_bases.empty()) && options.capture_romfs.empty()) {

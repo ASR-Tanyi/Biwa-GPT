@@ -252,6 +252,23 @@ Result<OutputFile> OutputFile::Create(const std::filesystem::path& path, bool ex
 #endif
 }
 
+Result<OutputFile> OutputFile::OpenExisting(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return SystemFailure("cannot open for writing", path);
+    }
+    return OutputFile(path, FromHandle(handle));
+#else
+    const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return SystemFailure("cannot open for writing", path);
+    }
+    return OutputFile(path, fd);
+#endif
+}
+
 Status OutputFile::WriteAt(std::uint64_t offset, std::span<const std::byte> data) {
     if (handle_ == kNoHandle) {
         return Failf(Errc::kInternal, "{}: write after close", PathText(path_));
@@ -314,6 +331,26 @@ Status OutputFile::Close() {
 #else
     if (close(static_cast<int>(handle)) != 0) {
         return SystemFailure("cannot close", path_);
+    }
+#endif
+    return {};
+}
+
+Status OutputFile::Flush() {
+    if (handle_ == kNoHandle) {
+        return Failf(Errc::kInternal, "{}: flush after close", PathText(path_));
+    }
+#ifdef _WIN32
+    if (FlushFileBuffers(AsHandle(handle_)) == 0) {
+        return SystemFailure("cannot flush", path_);
+    }
+#else
+    int result;
+    do {
+        result = fsync(static_cast<int>(handle_));
+    } while (result == -1 && errno == EINTR);
+    if (result != 0) {
+        return SystemFailure("cannot flush", path_);
     }
 #endif
     return {};

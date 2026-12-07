@@ -77,6 +77,8 @@ struct BootOptions {
     std::filesystem::path romfs_image{};  // Optional read-only data storage for this process.
     std::shared_ptr<const nx::Storage> romfs_storage{};  // Use this storage in place of a file path.
     std::filesystem::path shared_fonts_directory{};  // Optional per-face TTF or BFTTF overrides.
+    std::filesystem::path save_directory{};  // Root for per-title and per-account save directories.
+    bool ephemeral_save = false;  // Create a private save root for this launch.
     std::ostream* debug_output = nullptr;  // Optional sink for guest OutputDebugString bytes.
     bool fastmem = false;  // Reserve the guest window before loading any images.
     bool cooperative_threads = false;  // Deterministic single-host-thread execution for tests.

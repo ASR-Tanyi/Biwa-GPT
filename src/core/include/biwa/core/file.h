@@ -51,6 +51,7 @@ class OutputFile {
    public:
     // Exclusive creation preserves an existing path.
     static Result<OutputFile> Create(const std::filesystem::path& path, bool exclusive = false);
+    static Result<OutputFile> OpenExisting(const std::filesystem::path& path);
 
     OutputFile(OutputFile&& other) noexcept;
     OutputFile& operator=(OutputFile&& other) noexcept;
@@ -63,6 +64,7 @@ class OutputFile {
     [[nodiscard]] Status WriteAt(std::uint64_t offset, std::span<const std::byte> data);
     // Extends with zeros or truncates.
     [[nodiscard]] Status SetSize(std::uint64_t size);
+    [[nodiscard]] Status Flush();
     [[nodiscard]] Status Close();
 
    private:

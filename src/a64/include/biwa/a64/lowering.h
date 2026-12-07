@@ -1133,6 +1133,12 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
                             dbl ? 64u : 32u, op == Op::UCVTF_int_2));
         return Lowered::kDone;
     }
+    if (op == Op::FCVTZS_int_2 || op == Op::FCVTZU_int_2) {
+        const auto value = b.FpCall(BIWA_SEM(biwa_fp_to_integer_exact), biwa_fp_to_integer_exact, dbl, b.ReadV(n),
+                                    SEM_ROUND_ZERO, dbl ? 64u : 32u, op == Op::FCVTZU_int_2, 0u);
+        b.WriteV(d, b.Call(BIWA_SEM(sem_vector_halves), value, 0u));
+        return Lowered::kDone;
+    }
     if (op == Op::SCVTF_float_int || op == Op::UCVTF_float_int) {
         if (type > 1) {
             return Lowered::kUndefined;

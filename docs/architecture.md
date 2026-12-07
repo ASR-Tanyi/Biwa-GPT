@@ -137,6 +137,8 @@ Service sessions such as `set` and `fsp-srv` can convert once to a CMIF domain. 
 
 HIPC parses X pointer and A map-alias input descriptors in wire order before B receive descriptors. It checks the full readable spans before service dispatch. The `fsp-srv` content-path open commands accept one fixed-size X descriptor with a NUL-terminated path and return the filesystem missing-target result for an unmounted path. RomFS remains available through the pinned read-only storage session. [HIPC descriptor layout](https://switchbrew.org/wiki/HIPC) · [libnx filesystem client](https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/services/fs.c)
 
+Account saves are separate from RomFS. `OpenSaveDataFileSystem` provisions the current title's primary save for the local account. Plain and domain `IFileSystem`, `IFile`, and `IDirectory` objects share a cross-process mount lock. Guest paths stay inside the working tree. The service copies committed `0/` into `1/` on mount. Commit refuses open writers, flushes a new snapshot in `_/next`, and retains the former snapshot in `_/previous` until publication. Mount recovery restores `_/previous` when an interruption left `0/` absent. [Filesystem service ABI](https://reswitched.github.io/SwIPC/ifaces.html#nnfssrvsfifilesystem)
+
 Start with a headless runtime so loader, CPU, and SVC failures are reproducible before graphics enters the picture. Add address mapping, basic process and thread state, and handles first. Parse HIPC/CMIF/TIPC once and route requests to services. Start with filesystem, settings, time, applet and HID behavior that the first port reaches. At an unsupported call, report the SVC number or service and command ID, the guest caller, and the selected revision.
 
 ### Graphics boundary

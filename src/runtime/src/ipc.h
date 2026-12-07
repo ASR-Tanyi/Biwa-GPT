@@ -15,6 +15,7 @@
 
 #include "biwa/nx/storage.h"
 #include "audio_renderer.h"
+#include "save_data.h"
 #include "shared_fonts.h"
 
 namespace biwa::runtime {
@@ -34,7 +35,7 @@ enum class IpcService {
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
     kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory, kAudioRendererManager,
-    kAudioRenderer, kAudioRendererEvent, kTransferMemory, kAudioDevice,
+    kAudioRenderer, kAudioRendererEvent, kTransferMemory, kAudioDevice, kSaveFilesystem, kSaveFile, kSaveDirectory,
 };
 
 struct IpcEvent {
@@ -70,7 +71,8 @@ class Ipc {
     };
 
     Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs,
-        std::uint64_t process_id, std::unique_ptr<const SharedFonts> font_overrides = {});
+        std::uint64_t process_id, std::unique_ptr<const SharedFonts> font_overrides = {},
+        std::uint64_t program_id = 0, std::filesystem::path save_directory = {}, bool ephemeral_save = false);
 
     [[nodiscard]] Connection ConnectToNamedPort(const GuestMemory& memory, std::uint64_t name_address);
     [[nodiscard]] std::uint32_t SendSyncRequest(GuestMemory& memory, std::uint32_t handle, std::uint64_t buffer,
@@ -95,6 +97,7 @@ class Ipc {
         std::weak_ptr<HeadlessAudioRenderer> renderer_event;
         std::uint64_t transfer_address = 0;
         std::uint64_t transfer_size = 0;
+        SaveObject save{};
     };
 
     struct Session {
@@ -106,6 +109,7 @@ class Ipc {
         std::uint32_t id = 0;
         std::uint32_t owner = 0;
         IpcService service = IpcService::kManager;
+        SaveObject save{};
     };
 
     struct Layer {
@@ -119,11 +123,12 @@ class Ipc {
     [[nodiscard]] bool HasHandle(std::uint32_t handle, IpcService service) const;
     [[nodiscard]] bool CloseLocked(std::uint32_t handle);
     void Detach(Session& session);
-    [[nodiscard]] Connection Open(IpcService service, bool registered = false);
+    [[nodiscard]] Connection Open(IpcService service, bool registered = false, SaveObject save = {});
     [[nodiscard]] Connection Open(SessionObject& object);
     [[nodiscard]] DomainObject* FindDomainObject(std::uint32_t owner, std::uint32_t id);
     [[nodiscard]] Layer* FindLayer(std::uint64_t id);
-    [[nodiscard]] IpcReply StageDomainObject(IpcService service) const;
+    [[nodiscard]] IpcReply StageDomainObject(IpcService service, SaveObject save = {}) const;
+    [[nodiscard]] IpcReply OpenSaveObject(const IpcRequest& request, IpcService service, SaveObject save);
     void CloseDomainObjects(std::uint32_t owner);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> Dispatch(
         SessionObject& object, const IpcRequest& request, GuestMemory& memory, std::uint64_t address,
@@ -133,6 +138,8 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSettings(const IpcRequest& request) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFilesystem(
         const SessionObject& object, const IpcRequest& request, const GuestMemory& memory);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchSave(
+        IpcService service, const SaveObject& save, const IpcRequest& request, GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
                                                                         GuestMemory& memory, IpcCall* call) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);
@@ -150,6 +157,8 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 
     mutable std::mutex mutex_;
+    SaveStore saves_;
+    std::uint64_t program_id_;
     static constexpr std::size_t kMaxSessions = 64;
     std::array<Session, kMaxSessions> sessions_{};
     std::array<SessionObject, kMaxSessions> session_objects_{};

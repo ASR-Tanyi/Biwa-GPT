@@ -144,9 +144,11 @@ bool Compare(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_
     sem_fp_fold(&reference);
     biwa_fp_restore(&host_fp);
     const bool scalar_integer_conversion = (word & UINT32_C(0x7f20fc00)) == UINT32_C(0x1e200000);
+    const bool scalar_simd_conversion = (word & 0xdfbffc00u) == 0x5ea1b800u;
     const bool conditional_fp_compare = (word & 0xff200c00u) == 0x1e200400u;
     if (!ran || !SameCpu(compiled, reference) || arena.bytes != output ||
-        ((scalar_integer_conversion || conditional_fp_compare) && compiled.fpsr != reference.fpsr)) {
+        ((scalar_integer_conversion || scalar_simd_conversion || conditional_fp_compare) &&
+         compiled.fpsr != reference.fpsr)) {
         return false;
     }
     if (memory) {

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "biwa/core/file.h"
 #include "biwa/runtime/boot.h"
 #include "biwa/runtime/memory.h"
 #include "horizon_result.h"
@@ -68,6 +69,7 @@ struct IpcReply {
     std::optional<bool> registration{};
     std::optional<NewDomainObject> new_object{};
     std::span<const std::byte> output{};
+    SaveObject new_save{};
 };
 
 namespace {
@@ -157,6 +159,7 @@ constexpr std::uint32_t kSetCurrentProcess = 1;
 constexpr std::uint32_t kOpenFileSystem = 0;
 constexpr std::uint32_t kOpenFileSystemWithId = 8;
 constexpr std::uint32_t kOpenFileSystemWithAttributes = 10;
+constexpr std::uint32_t kOpenSaveDataFileSystem = 51;
 constexpr std::uint32_t kOpenDataStorageByCurrentProcess = 200;
 constexpr std::uint32_t kGetGlobalAccessLogMode = 1005;
 constexpr std::uint32_t kStorageRead = 0;
@@ -165,6 +168,8 @@ constexpr std::uint32_t kMapAliasNormal = 0;
 constexpr std::uint32_t kMapAliasNonSecure = 1;
 constexpr std::uint32_t kMapAliasInvalid = 2;
 constexpr std::size_t kFsPathSize = 0x301;
+// Allow the SDK to marshal both fixed-size paths of a filesystem rename.
+constexpr std::uint32_t kFsPointerBufferSize = 0x800;
 constexpr std::uint32_t kDefaultDisplayId = 1;
 constexpr auto kVsyncPeriod = std::chrono::nanoseconds(16666667);
 constexpr std::uint32_t kManagedLayerId = 1;
@@ -210,8 +215,9 @@ std::string_view ServiceName(IpcService service) {
         "vi/KDisplayVsyncEvent",
         "pl:u", "pl:u/KSharedMemory",
         "audren:u", "audren:u/IAudioRenderer", "audren:u/KReadableEvent", "KTransferMemory", "audren:u/IAudioDevice",
+        "fsp-srv/IFileSystem", "fsp-srv/IFile", "fsp-srv/IDirectory",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kAudioDevice) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kSaveDirectory) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -486,7 +492,7 @@ std::optional<std::array<std::uint32_t, 3>> ReadProducerArguments(const GuestMem
     return arguments;
 }
 
-constexpr CommandBuffer EncodeReply(const IpcRequest& request, const IpcReply& reply, std::size_t& end) {
+constexpr CommandBuffer EncodeReply(const IpcRequest& request, const auto& reply, std::size_t& end) {
     CommandBuffer buffer{};
     const bool returns_object = request.domain_object && reply.new_object;
     std::size_t raw_start = kHipcHeaderWords;
@@ -525,8 +531,12 @@ constexpr CommandBuffer EncodeReply(const IpcRequest& request, const IpcReply& r
 // domain output count and IDs in the aligned raw section.
 static_assert([] {
     const IpcRequest request{.protocol = IpcProtocol::kCmif, .type = IpcRequestType::kRequest, .domain_object = 7};
-    const IpcReply reply{.copy_handle = 0x10002, .payload = {42}, .payload_words = 1,
-                         .new_object = NewDomainObject{0, 8, IpcService::kAppletProxy}};
+    const struct {
+        std::uint32_t move_handle = 0, copy_handle = 0x10002, result = 0;
+        std::array<std::uint32_t, 1> payload{42};
+        std::size_t payload_words = 1;
+        std::optional<NewDomainObject> new_object{NewDomainObject{0, 8, IpcService::kAppletProxy}};
+    } reply;
     std::size_t end;
     const auto words = EncodeReply(request, reply, end);
     return end == 14 && words[1] == (kHasSpecialHeader | 10) && words[2] == kCopyOneHandle &&
@@ -573,8 +583,11 @@ std::string_view IpcCall::Issue(std::uint32_t transport) const {
 }
 
 Ipc::Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_code, nx::StoragePtr romfs,
-         std::uint64_t process_id, std::unique_ptr<const SharedFonts> font_overrides)
-    : language_code_(std::bit_cast<decltype(language_code_)>(language_code)),
+         std::uint64_t process_id, std::unique_ptr<const SharedFonts> font_overrides,
+         std::uint64_t program_id, std::filesystem::path save_directory, bool ephemeral_save)
+    : saves_(std::move(save_directory), ephemeral_save),
+      program_id_(program_id),
+      language_code_(std::bit_cast<decltype(language_code_)>(language_code)),
       romfs_(std::move(romfs)),
       font_overrides_(std::move(font_overrides)),
       process_id_(process_id),
@@ -585,14 +598,14 @@ Ipc::Session* Ipc::Find(std::uint32_t handle) {
     return handle != 0 && session != sessions_.end() ? &*session : nullptr;
 }
 
-Ipc::Connection Ipc::Open(IpcService service, bool registered) {
+Ipc::Connection Ipc::Open(IpcService service, bool registered, SaveObject save) {
     const auto object = std::ranges::find(session_objects_, 0u, &SessionObject::id);
     if (object == session_objects_.end()) {
         return {kOutOfHandles};
     }
     const auto opened = Open(*object);
     if (opened.handle != 0) {
-        *object = {.id = opened.handle, .service = service, .registered = registered};
+        *object = {.id = opened.handle, .service = service, .registered = registered, .save = std::move(save)};
     }
     return opened;
 }
@@ -744,14 +757,22 @@ Ipc::DomainObject* Ipc::FindDomainObject(std::uint32_t owner, std::uint32_t id) 
     return id != 0 && found != objects_.end() && found->owner == owner ? &*found : nullptr;
 }
 
-IpcReply Ipc::StageDomainObject(IpcService service) const {
+IpcReply Ipc::StageDomainObject(IpcService service, SaveObject save) const {
     const auto free = std::ranges::find(objects_, 0u, &DomainObject::id);
     if (free == objects_.end() || next_domain_id_ == 0) {
         return IpcReply{.result = kOutOfDomains};
     }
     return IpcReply{.new_object = NewDomainObject{
         .slot = static_cast<std::size_t>(free - objects_.begin()), .id = next_domain_id_, .service = service,
-    }};
+    }, .new_save = std::move(save)};
+}
+
+IpcReply Ipc::OpenSaveObject(const IpcRequest& request, IpcService service, SaveObject save) {
+    if (request.domain_object) {
+        return StageDomainObject(service, std::move(save));
+    }
+    const auto opened = Open(service, false, std::move(save));
+    return IpcReply{.result = opened.result, .move_handle = opened.handle};
 }
 
 void Ipc::CloseDomainObjects(std::uint32_t owner) {
@@ -767,7 +788,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(SessionObject& sessi
         if (request.sends_pid || !request.payload.empty()) {
             return std::unexpected(kInvalidArgument);
         }
-        const auto size = session.service == IpcService::kHid ? kHidPointerBufferSize : 0;
+        const auto size = session.service == IpcService::kHid ? kHidPointerBufferSize :
+                          session.service == IpcService::kFilesystem || session.service == IpcService::kSaveFilesystem
+                          ? kFsPointerBufferSize : 0;
         return IpcReply{.payload = {size}, .payload_words = 1};
     }
     if (session.service == IpcService::kManager) {
@@ -781,7 +804,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(SessionObject& sessi
             if (session.domain) {
                 return IpcReply{.result = kPreconditionViolation};
             }
-            auto reply = StageDomainObject(session.service);
+            auto reply = StageDomainObject(session.service, session.save);
             if (reply.new_object) {
                 reply.payload[0] = reply.new_object->id;
                 reply.payload_words = 1;
@@ -799,7 +822,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(SessionObject& sessi
             if (!object) {
                 return IpcReply{.result = kDomainObjectNotFound};
             }
-            const auto copy = Open(object->service, object->service == IpcService::kFilesystem && session.registered);
+            const auto copy = Open(object->service, object->service == IpcService::kFilesystem && session.registered,
+                                   object->save);
             return IpcReply{.result = copy.result, .move_handle = copy.handle};
         }
         case kCloneCurrentObject: {
@@ -886,6 +910,24 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const SessionObje
                 return std::unexpected(kInvalidArgument);
             }
             return session.registered ? IpcReply{.payload_words = 1} : IpcReply{.result = kFsNotInitialized};
+        case kOpenSaveDataFileSystem: {
+            if (request.sends_pid || request.payload.size() != 18) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (!session.registered) {
+                return IpcReply{.result = kFsNotInitialized};
+            }
+            const auto program = ReadU64(request.payload, 2);
+            const save::AccountId uid{ReadU64(request.payload, 4), ReadU64(request.payload, 6)};
+            // Application ID zero selects the running title. The local account owns a primary account save.
+            if ((request.payload[0] & 255u) != 1 || request.payload[10] != 1 ||
+                ReadU64(request.payload, 8) != 0 || (program != 0 && program != program_id_) || uid != kLocalUserId) {
+                return IpcReply{.result = save::kTargetNotFound};
+            }
+            auto mount = saves_.Open(program_id_, uid);
+            return mount ? OpenSaveObject(request, IpcService::kSaveFilesystem, std::move(*mount))
+                         : IpcReply{.result = mount.error()};
+        }
         case kOpenDataStorageByCurrentProcess: {
             if (request.sends_pid || !request.payload.empty()) {
                 return std::unexpected(kInvalidArgument);
@@ -904,6 +946,347 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchFilesystem(const SessionObje
         }
         default:
             return IpcReply{.result = kUnknownCommand};
+    }
+}
+
+namespace {
+
+bool SavePaths(const IpcRequest& request, const GuestMemory& memory,
+               std::span<std::array<char, kFsPathSize>> paths) {
+    const auto pointers = request.send_pointer_words.size() / kPointerWords;
+    const auto aliases = request.send_alias_words.size() / kMapAliasWords;
+    if ((pointers != 0 && pointers != paths.size()) || (aliases != 0 && aliases != paths.size())) {
+        return false;
+    }
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const auto x = pointers ? DecodePointer(request.send_pointer_words.subspan(i * kPointerWords).first<kPointerWords>())
+                                : PointerBuffer{};
+        const auto a = aliases ? DecodeMapAlias(request.send_alias_words.subspan(i * kMapAliasWords).first<kMapAliasWords>())
+                               : MapAliasBuffer{};
+        const auto size = x.size ? x.size : a.size;
+        if (size != kFsPathSize || (x.size && (x.index != i || a.size)) || (a.size && a.mode != kMapAliasNormal) ||
+            !memory.Read(x.size ? x.address : a.address, std::as_writable_bytes(std::span(paths[i]))) ||
+            std::ranges::find(paths[i], '\0') == paths[i].end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+IpcReply SaveSize(std::uint64_t size) {
+    return {.payload = {static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(size >> 32)}, .payload_words = 2};
+}
+
+IpcReply SaveStatus(const save::Result<void>& result) {
+    return {.result = result ? 0u : result.error()};
+}
+
+std::uint32_t SaveFileError(const Error& error) {
+    return error.code() == Errc::kNotFound ? save::kPathNotFound : save::kIoError;
+}
+
+std::expected<IpcReply, std::uint32_t> SaveFileRequest(
+    const SaveFile& file, const IpcRequest& request, GuestMemory& memory) {
+    if (!request.send_pointer_words.empty()) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (request.command > 4) {
+        return IpcReply{.result = kUnknownCommand};
+    }
+    const bool reading = request.command == 0;
+    const bool writing = request.command == 1;
+    const auto words = (reading || writing) ? 6u : request.command == 3 ? 2u : 0u;
+    if (request.payload.size() != words || request.receive_count != (reading ? 1u : 0u) ||
+        request.send_alias_words.size() != (writing ? kMapAliasWords : 0u)) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (request.command == 4) {
+        return SaveSize(std::filesystem::file_size(file.path));
+    }
+
+    const auto offset = (reading || writing) ? ReadU64(request.payload, 2) : 0;
+    auto length = (reading || writing) ? ReadU64(request.payload, 4) :
+                  request.command == 3 ? ReadU64(request.payload, 0) : 0;
+    if (offset > INT64_MAX) {
+        return IpcReply{.result = save::kInvalidOffset};
+    }
+    if (length > INT64_MAX - offset) {
+        return IpcReply{.result = save::kInvalidSize};
+    }
+    constexpr std::size_t chunk_size = 64 * 1024;
+    if (reading) {
+        const auto& output = *request.Output();
+        if (request.payload[0] != 0 || length > output.size) {
+            return std::unexpected(kInvalidArgument);
+        }
+        if ((file.mode & save::kRead) == 0) {
+            return IpcReply{.result = save::kPermissionDenied};
+        }
+        auto source = InputFile::Open(file.path);
+        if (!source) {
+            return IpcReply{.result = SaveFileError(source.error())};
+        }
+        if (offset > source->Size()) {
+            return IpcReply{.result = save::kInvalidOffset};
+        }
+        length = std::min(length, source->Size() - offset);
+        std::array<std::byte, chunk_size> buffer{};
+        for (std::uint64_t position = 0; position < length;) {
+            auto chunk = std::span(buffer).first(static_cast<std::size_t>(std::min<std::uint64_t>(chunk_size, length - position)));
+            if (const auto status = source->ReadAt(offset + position, chunk); !status) {
+                return IpcReply{.result = SaveFileError(status.error())};
+            }
+            if (!memory.Write(output.address + position, chunk)) {
+                return std::unexpected(kInvalidCurrentMemory);
+            }
+            position += chunk.size();
+        }
+        return SaveSize(length);
+    }
+
+    if ((file.mode & save::kWrite) == 0) {
+        return request.command == 2 ? IpcReply{} : IpcReply{.result = save::kPermissionDenied};
+    }
+    MapAliasBuffer input{};
+    if (writing) {
+        input = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+        if (request.payload[0] > 1 || (input.mode != kMapAliasNormal && input.mode != kMapAliasNonSecure) ||
+            length > input.size) {
+            return std::unexpected(kInvalidArgument);
+        }
+        if (length != 0 && (file.mode & save::kAppend) == 0 && offset + length > std::filesystem::file_size(file.path)) {
+            return IpcReply{.result = save::kInvalidSize};
+        }
+    }
+
+    auto output = OutputFile::OpenExisting(file.path);
+    if (!output) {
+        return IpcReply{.result = SaveFileError(output.error())};
+    }
+    if (writing) {
+        std::array<std::byte, chunk_size> buffer{};
+        for (std::uint64_t position = 0; position < length;) {
+            auto chunk = std::span(buffer).first(static_cast<std::size_t>(std::min<std::uint64_t>(chunk_size, length - position)));
+            if (!memory.Read(input.address + position, chunk)) {
+                return std::unexpected(kInvalidCurrentMemory);
+            }
+            if (const auto status = output->WriteAt(offset + position, chunk); !status) {
+                return IpcReply{.result = SaveFileError(status.error())};
+            }
+            position += chunk.size();
+        }
+    }
+    if (request.command == 3) {
+        if (const auto status = output->SetSize(length); !status) {
+            return IpcReply{.result = SaveFileError(status.error())};
+        }
+    }
+    if (request.command == 2 || (writing && request.payload[0] == 1)) {
+        if (const auto status = output->Flush(); !status) {
+            return IpcReply{.result = SaveFileError(status.error())};
+        }
+    }
+    const auto status = output->Close();
+    return IpcReply{.result = status ? 0u : SaveFileError(status.error())};
+}
+
+std::expected<IpcReply, std::uint32_t> SaveDirectoryRequest(SaveDirectory& directory,
+                                                           const IpcRequest& request, GuestMemory& memory) {
+    if (!request.payload.empty() || !request.send_pointer_words.empty() || !request.send_alias_words.empty()) {
+        return std::unexpected(kInvalidArgument);
+    }
+    if (request.command == 1 && !request.Output()) {
+        return SaveSize(directory.entries.size());
+    }
+    if (request.command != 0) {
+        return IpcReply{.result = kUnknownCommand};
+    }
+    const auto* output = request.Output();
+    if (!output || output->size % sizeof(SaveDirectoryEntry) != 0) {
+        return std::unexpected(kInvalidArgument);
+    }
+    const auto unread = std::span(directory.entries).subspan(directory.position);
+    const auto count = std::min<std::uint64_t>(unread.size(), output->size / sizeof(SaveDirectoryEntry));
+    if (count && !memory.Write(output->address, std::as_bytes(unread.first(count)))) {
+        return std::unexpected(kInvalidCurrentMemory);
+    }
+    directory.position += count;
+    return SaveSize(count);
+}
+
+}  // namespace
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchSave(
+    IpcService service, const SaveObject& object, const IpcRequest& request, GuestMemory& memory) {
+    if (request.sends_pid) {
+        return std::unexpected(kInvalidArgument);
+    }
+    namespace fs = std::filesystem;
+    try {
+        if (service == IpcService::kSaveFile) {
+            return SaveFileRequest(*std::get<std::shared_ptr<SaveFile>>(object), request, memory);
+        }
+        if (service == IpcService::kSaveDirectory) {
+            return SaveDirectoryRequest(*std::get<std::shared_ptr<SaveDirectory>>(object), request, memory);
+        }
+
+        const auto& mount = std::get<std::shared_ptr<SaveMount>>(object);
+        const auto command = request.command;
+        if (command > 13) {
+            return IpcReply{.result = kUnknownCommand};
+        }
+        const auto words = command == 0 ? 4u : command == 8 || command == 9 ? 1u : 0u;
+        if (request.payload.size() != words) {
+            return std::unexpected(kInvalidArgument);
+        }
+        std::array<std::array<char, kFsPathSize>, 2> paths{};
+        const auto path_count = command == 10 ? 0u : command == 5 || command == 6 ? 2u : 1u;
+        if (!SavePaths(request, memory, std::span(paths).first(path_count))) {
+            return std::unexpected(kInvalidArgument);
+        }
+        if (command == 10) {  // Commit
+            return SaveStatus(mount->Commit());
+        }
+        auto resolved = mount->Resolve(paths[0].data());
+        if (!resolved) {
+            return IpcReply{.result = resolved.error()};
+        }
+        const auto& path = *resolved;
+        const auto type = fs::symlink_status(path).type();
+        const bool file = type == fs::file_type::regular;
+        const bool directory = type == fs::file_type::directory;
+        switch (command) {
+            case 0:  // CreateFile
+            case 2: {  // CreateDirectory
+                if (type != fs::file_type::not_found) {
+                    return IpcReply{.result = save::kPathAlreadyExists};
+                }
+                if (!fs::is_directory(path.parent_path())) {
+                    return IpcReply{.result = save::kPathNotFound};
+                }
+                if (command == 2) {
+                    return IpcReply{.result = fs::create_directory(path) ? 0u : save::kPathAlreadyExists};
+                }
+                const auto length = ReadU64(request.payload, 2);
+                if (request.payload[0] != 0) {
+                    return std::unexpected(kInvalidArgument);
+                }
+                if (length > INT64_MAX) {
+                    return IpcReply{.result = save::kInvalidSize};
+                }
+                auto created = OutputFile::Create(path, true);
+                if (!created) {
+                    return IpcReply{.result = SaveFileError(created.error())};
+                }
+                const auto resized = created->SetSize(length);
+                const auto closed = created->Close();
+                if (!resized || !closed) {
+                    std::error_code ignored;
+                    fs::remove(path, ignored);
+                    return IpcReply{.result = save::kIoError};
+                }
+                return IpcReply{};
+            }
+            case 1:  // DeleteFile
+            case 3:  // DeleteDirectory
+            case 4:  // DeleteDirectoryRecursively
+            case 13:  // CleanDirectoryRecursively
+                if (command == 1 ? !file : !directory) {
+                    return IpcReply{.result = save::kPathNotFound};
+                }
+                if ((path == mount->root() && command != 13) || mount->InUse(path)) {
+                    return IpcReply{.result = save::kTargetLocked};
+                }
+                if (command == 4) {
+                    fs::remove_all(path);
+                } else if (command == 13) {
+                    for (const auto& entry : fs::directory_iterator(path)) {
+                        fs::remove_all(entry);
+                    }
+                } else {
+                    fs::remove(path);
+                }
+                return IpcReply{};
+            case 5:  // RenameFile
+            case 6: {  // RenameDirectory
+                if (command == 5 ? !file : !directory) {
+                    return IpcReply{.result = save::kPathNotFound};
+                }
+                auto target = mount->Resolve(paths[1].data());
+                if (!target) {
+                    return IpcReply{.result = target.error()};
+                }
+                if (path == mount->root() || mount->InUse(path)) {
+                    return IpcReply{.result = save::kTargetLocked};
+                }
+                if (fs::exists(*target)) {
+                    return IpcReply{.result = save::kPathAlreadyExists};
+                }
+                fs::rename(path, *target);
+                return IpcReply{};
+            }
+            case 7:  // GetEntryType
+                return file || directory ? IpcReply{.payload = {file ? 1u : 0u}, .payload_words = 1}
+                                         : IpcReply{.result = save::kPathNotFound};
+            case 8: {  // OpenFile
+                const auto mode = request.payload[0];
+                if ((mode & ~(save::kRead | save::kWrite | save::kAppend)) || !(mode & (save::kRead | save::kWrite)) ||
+                    ((mode & save::kAppend) && !(mode & save::kWrite))) {
+                    return std::unexpected(kInvalidArgument);
+                }
+                if (!file) {
+                    return IpcReply{.result = save::kPathNotFound};
+                }
+                return OpenSaveObject(request, IpcService::kSaveFile, std::make_shared<SaveFile>(mount, path, mode));
+            }
+            case 9: {  // OpenDirectory
+                const auto mode = request.payload[0];
+                if ((mode & ~(3u | save::kDirectoryNoSize)) || !(mode & 3u)) {
+                    return std::unexpected(kInvalidArgument);
+                }
+                if (!directory) {
+                    return IpcReply{.result = save::kPathNotFound};
+                }
+                auto snapshot = std::make_shared<SaveDirectory>();
+                snapshot->owner = mount;
+                for (const auto& entry : fs::directory_iterator(path)) {
+                    const auto entry_type = entry.symlink_status().type();
+                    const bool is_file = entry_type == fs::file_type::regular;
+                    if ((is_file && !(mode & 2u)) || (!is_file && (entry_type != fs::file_type::directory || !(mode & 1u)))) {
+                        continue;
+                    }
+                    const auto name = entry.path().filename().u8string();
+                    if (name.size() >= save::kMaxPath) {
+                        return IpcReply{.result = save::kIoError};
+                    }
+                    SaveDirectoryEntry result{.type = is_file ? 1u : 0u,
+                                              .size = is_file && !(mode & save::kDirectoryNoSize) ? entry.file_size() : 0};
+                    std::memcpy(result.name.data(), name.data(), name.size());
+                    snapshot->entries.push_back(result);
+                }
+                std::ranges::sort(snapshot->entries, {}, &SaveDirectoryEntry::name);
+                return OpenSaveObject(request, IpcService::kSaveDirectory, std::move(snapshot));
+            }
+            case 11:  // GetFreeSpaceSize
+            case 12: {  // GetTotalSpaceSize
+                if (!file && !directory) {
+                    return IpcReply{.result = save::kPathNotFound};
+                }
+                const auto info = fs::space(path);
+                return SaveSize(command == 11 ? info.available : info.capacity);
+            }
+            default:
+                return IpcReply{.result = kUnknownCommand};
+        }
+    } catch (const fs::filesystem_error& error) {
+        const auto code = error.code();
+        if (code == std::errc::no_such_file_or_directory || code == std::errc::not_a_directory) {
+            return IpcReply{.result = save::kPathNotFound};
+        }
+        if (code == std::errc::file_exists) {
+            return IpcReply{.result = save::kPathAlreadyExists};
+        }
+        return IpcReply{.result = save::kIoError};
     }
 }
 
@@ -1726,6 +2109,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         return DispatchControl(session, request);
     }
     auto service = session.service;
+    const auto* save_object = &session.save;
     if (request.domain_object) {
         const auto* object = FindDomainObject(session.id, *request.domain_object);
         if (!object) {
@@ -1735,6 +2119,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             return IpcReply{};
         }
         service = object->service;
+        save_object = &object->save;
     }
     if (!request.copied_handles.empty() &&
         ((service != IpcService::kAppletRoot && service != IpcService::kAudioRendererManager) || request.command != 0)) {
@@ -1746,7 +2131,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
     const bool audio_update = service == IpcService::kAudioRenderer && (request.command == 4 || request.command == 10);
     const bool audio_device_volume = service == IpcService::kAudioDevice &&
                                      (request.command == kSetAudioDeviceVolume || request.command == kGetAudioDeviceVolume);
-    if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update &&
+    const bool save_send = service == IpcService::kSaveFilesystem || service == IpcService::kSaveFile;
+    if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update && !save_send &&
         !audio_device_volume &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
         !(service == IpcService::kHid && request.command == kSetSupportedNpadIds) &&
@@ -1763,6 +2149,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                                       request.command == kGetAvailableLanguageCodes2 &&
                                       output->mode == kMapAliasNormal;
         const bool storage_receive = service == IpcService::kStorage && request.command == kStorageRead;
+        const bool save_receive = (service == IpcService::kSaveFile || service == IpcService::kSaveDirectory) &&
+                                  request.command == 0;
         const bool applet_receive = service == IpcService::kAppletStorageAccessor && request.command == 11 &&
                                     output->mode == kMapAliasNormal;
         const bool display_receive = ((IsViApplication(service) && request.command == 2020) ||
@@ -1771,7 +2159,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         const bool font_receive = font_list && output->mode == kMapAliasNormal;
         const bool audio_device_receive = service == IpcService::kAudioDevice &&
                                           request.command == kListAudioDeviceNames && output->mode == kMapAliasNormal;
-        if (!settings_receive && !storage_receive && !applet_receive && !display_receive && !font_receive &&
+        if (!settings_receive && !storage_receive && !save_receive && !applet_receive && !display_receive && !font_receive &&
             !audio_device_receive && !audio_update) {
             return std::unexpected(kUnsupported);
         }
@@ -1793,6 +2181,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             return DispatchSettings(request);
         case IpcService::kFilesystem:
             return DispatchFilesystem(session, request, memory);
+        case IpcService::kSaveFilesystem:
+        case IpcService::kSaveFile:
+        case IpcService::kSaveDirectory:
+            return DispatchSave(service, *save_object, request, memory);
         case IpcService::kStorage:
             // The pinned storage and parsed request outlive the session lookup. Host I/O can block here.
             lock.unlock();
@@ -2126,7 +2518,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         Detach(*transport);
         return kSessionClosed;
     }
-    const auto reply = Dispatch(*session, *request, memory, address, lock, call);
+    auto reply = Dispatch(*session, *request, memory, address, lock, call);
     if (!reply) {
         return reply.error();
     }
@@ -2148,7 +2540,11 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
     }
     session->registered = reply->registration.value_or(session->registered);
     if (const auto& object = reply->new_object) {
-        objects_[object->slot] = DomainObject{.id = object->id, .owner = session->id, .service = object->service};
+        objects_[object->slot] = DomainObject{.id = object->id, .owner = session->id, .service = object->service,
+                                             .save = std::move(reply->new_save)};
+        if (request->type == IpcRequestType::kControl && request->command == kConvertCurrentObjectToDomain) {
+            session->save = {};
+        }
         ++next_domain_id_;
         session->domain = true;
         if (object->service == IpcService::kAppletStorage) {

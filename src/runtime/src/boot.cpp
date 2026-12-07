@@ -1141,7 +1141,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .memory = process->memory, .options = options,
         .total_memory = process->memory.AccessibleBytes() + options.heap_capacity,
         .ipc = Ipc(options.identity.thread_handle, language_code, std::move(romfs), options.identity.process_id,
-                   std::move(*fonts)),
+                   std::move(*fonts), options.identity.program_id, options.save_directory, options.ephemeral_save),
         .trace = GuestTrace(options, process->memory, process->trace_modules),
         .control = {.remaining = options.max_blocks, .limited = options.max_blocks != 0},
         .coverage = {},

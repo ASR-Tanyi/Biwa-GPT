@@ -33,6 +33,10 @@ target_include_directories(biwa_boot_ipc_test PRIVATE "${CMAKE_CURRENT_SOURCE_DI
     "${PROJECT_SOURCE_DIR}/src/runtime/src")
 target_link_libraries(biwa_boot_ipc_test PRIVATE biwa_boot_fixture biwa_boot biwa_nx)
 
+add_executable(biwa_save_data_test save_data.cpp)
+target_include_directories(biwa_save_data_test PRIVATE "${PROJECT_SOURCE_DIR}/src/runtime/src")
+target_link_libraries(biwa_save_data_test PRIVATE biwa_boot biwa_nx)
+
 add_executable(biwa_audio_renderer_test audio_renderer.cpp)
 target_include_directories(biwa_audio_renderer_test PRIVATE "${PROJECT_SOURCE_DIR}/src/runtime/src")
 target_link_libraries(biwa_audio_renderer_test PRIVATE biwa_boot)
@@ -111,6 +115,7 @@ add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
 add_test(NAME boot_runtime COMMAND biwa_boot_runtime_test "${biwa_boot_fixture}" "${biwa_peer_fixture}"
     "${CMAKE_CURRENT_BINARY_DIR}/boot-invalid-fallback.nso")
 add_test(NAME boot_ipc COMMAND biwa_boot_ipc_test "${biwa_boot_fixture}" "${CMAKE_CURRENT_BINARY_DIR}/romfs-stream.bin")
+add_test(NAME save_data COMMAND biwa_save_data_test "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME audio_renderer COMMAND biwa_audio_renderer_test)
 add_test(NAME fastmem COMMAND biwa_fastmem_test)
 add_test(NAME threads_checked COMMAND biwa_thread_test "${biwa_boot_fixture}" checked)

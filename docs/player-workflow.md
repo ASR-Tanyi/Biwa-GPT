@@ -114,6 +114,12 @@ The executable embeds open-source shared fonts. Install your own dumped font fil
 
 To use the Switch controller glyphs while keeping the bundled text face, place `nintendo-extended.ttf` or `nintendo-extended.bfttf` in the selected directory. The six faces together must fit inside the 17 MiB shared-memory region.
 
+### Save data and clean replays
+
+The launcher stores an account save under `save/<program-id>/account/<uid>/` beside the game executable. The first mount for the local account creates an empty save. Use `--save-dir <directory>` to select a different save root. For a clean run, use `--ephemeral-save` to start with a private temporary directory that Biwa removes on normal exit.
+
+The guest's save commit publishes the working files to `0/`. Biwa reconstructs the working directory `1/` from the committed files on each mount. When copying a save between runs, close the game and copy `0/`. A mount may stay active while any of its file or directory handles are open.
+
 ### Share a RomFS startup capture
 
 The game can read the original RomFS in place with `--romfs`. Reuse the ExeFS-only play folder. This PowerShell command records the startup trace and captures the bytes returned by RomFS reads.
