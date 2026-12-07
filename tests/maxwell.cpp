@@ -12,15 +12,56 @@ namespace {
 using biwa::graphics::ShaderStage;
 using biwa::graphics::TranslateMaxwell;
 
+bool HasOpcode(std::span<const std::uint32_t> spirv, unsigned opcode) {
+    for (std::size_t i = 5; i < spirv.size();) {
+        const auto words = spirv[i] >> 16;
+        if (words == 0 || words > spirv.size() - i) {
+            return false;
+        }
+        if ((spirv[i] & 0xffff) == opcode) {
+            return true;
+        }
+        i += words;
+    }
+    return false;
+}
+
+bool CheckForwardBranch(std::span<const std::byte> header) {
+    constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
+    std::array<std::uint64_t, 8> code{
+        0,
+        0x010000000007f000,  // MOV32I R0, 0.0
+        0x5b6503800ff7ff07,  // ISETP.EQ.AND P0, PT, RZ, RZ, PT
+        0xe24000000100000f,  // @P0 BRA +0x30
+        0,
+        0x0103f8000007f000,  // MOV32I R0, 1.0
+        0xeff07f800707ff00,  // AST a[0x70], R0
+        0xe30000000007000f,  // EXIT
+    };
+    std::array<std::byte, header_size + sizeof(code)> image{};
+    std::memcpy(image.data(), header.data(), header_size);
+    std::memcpy(image.data() + header_size, code.data(), sizeof(code));
+    const auto shader = TranslateMaxwell(image);
+    if (!shader || !HasOpcode(shader->spirv, 247) || HasOpcode(shader->spirv, 246)) {
+        return false;
+    }
+    code[3] |= UINT64_C(0x1000) << 20;
+    std::memcpy(image.data() + header_size, code.data(), sizeof(code));
+    const auto invalid = TranslateMaxwell(image);
+    return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
+}
+
 bool Check(const char* path, ShaderStage stage, const char* dump) {
     auto read = biwa::ReadFileBytes(path);
     if (!read) {
         std::cerr << read.error() << '\n';
         return false;
     }
-    constexpr std::array<std::uint32_t, 1> bank_one{0x3f400000};  // 0.75 from make_maxwell_nso.py
-    const auto constants = stage == ShaderStage::kFragment
-        ? std::as_bytes(std::span<const std::uint32_t>(bank_one)) : std::span<const std::byte>{};
+    // Constants from make_maxwell_nso.py: the two vertex jump targets and fragment literal 0.75.
+    constexpr std::array<std::uint32_t, 2> vertex_table{0x88, 0x98};
+    constexpr std::array<std::uint32_t, 1> fragment_constants{0x3f400000};
+    const auto constants = std::as_bytes(stage == ShaderStage::kFragment
+        ? std::span<const std::uint32_t>(fragment_constants) : std::span<const std::uint32_t>(vertex_table));
     const auto shader = TranslateMaxwell(*read, constants);
     if (!shader) {
         std::cerr << shader.error() << '\n';
@@ -29,6 +70,8 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     if (shader->stage != stage || !shader->reads_base_instance ||
         shader->reads_frame_height != (stage == ShaderStage::kFragment) || shader->spirv.front() != 0x07230203 ||
         shader->uniform_words.size() != (stage == ShaderStage::kFragment ? 1u : 0u) ||
+        shader->indexed_uniform_slot != (stage == ShaderStage::kFragment ? std::optional{0u} : std::nullopt) ||
+        shader->varyings.count() != 1 || !shader->varyings[0] ||
         (stage == ShaderStage::kFragment &&
          shader->uniform_words.front() != biwa::graphics::MaxwellUniformWord{0, 4})) {
         return false;
@@ -43,6 +86,13 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     auto bytes = std::span(*read);
     if (TranslateMaxwell(bytes.first(biwa::graphics::kMaxwellHeaderSize)) || TranslateMaxwell(bytes.first(bytes.size() - 1))) {
         return false;
+    }
+    if (stage == ShaderStage::kVertex) {
+        // The BRX table must contain every reachable entry. Its dispatcher uses OpLoopMerge and OpSwitch.
+        if (TranslateMaxwell(bytes, constants.first(4)) || !HasOpcode(shader->spirv, 246) ||
+            !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes)) {
+            return false;
+        }
     }
 
     // The I2F is in slot two of the first scheduled bundle in both stages.
@@ -59,7 +109,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     const auto predicated = instruction & ~(UINT64_C(7) << 16);
     std::memcpy(bytes.data() + offset, &predicated, sizeof(predicated));
     const auto conditional = TranslateMaxwell(bytes, constants);
-    return !conditional && conditional.error().code() == biwa::Errc::kUnsupported;
+    return conditional.has_value();
 }
 
 }  // namespace

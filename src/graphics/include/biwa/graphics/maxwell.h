@@ -2,8 +2,10 @@
 
 #pragma once
 
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -15,6 +17,8 @@ namespace biwa::graphics {
 enum class ShaderStage : std::uint32_t { kVertex = 0, kFragment = 1 };
 
 inline constexpr unsigned kMaxwellUniformSlots = 14;
+inline constexpr unsigned kMaxwellUniformBytes = 64 * 1024;
+inline constexpr unsigned kMaxwellVaryingComponents = 32 * 4;
 
 struct MaxwellUniformWord {
     std::uint32_t slot;
@@ -28,6 +32,8 @@ struct MaxwellShader {
     bool reads_base_instance;
     bool reads_frame_height;
     std::vector<MaxwellUniformWord> uniform_words{};
+    std::optional<unsigned> indexed_uniform_slot{};
+    std::bitset<kMaxwellVaryingComponents> varyings{};
 };
 
 struct DriverConstants {

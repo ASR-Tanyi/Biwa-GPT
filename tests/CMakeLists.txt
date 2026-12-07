@@ -143,7 +143,7 @@ add_test(NAME maxwell_frame COMMAND "${CMAKE_COMMAND}"
     "-DFRAME=$<TARGET_FILE:biwa_maxwell_frame_test>"
     "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
     "-DNSO=${maxwell_nso}"
-    "-DEXPECTED=ExitProcess frames=1 center=0,128,191,255 corner=64,128,191,255"
+    "-DEXPECTED=ExitProcess frames=1 center=0,128,191,255 corner=64,128,191,128"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/frame_readback.cmake")
 set_tests_properties(maxwell_frame PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
 

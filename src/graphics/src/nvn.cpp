@@ -67,7 +67,6 @@ constexpr std::size_t kShaderCacheBytes = 16 * 1024 * 1024;
 using CounterData = std::array<std::uint64_t, 2>;
 constexpr std::uint32_t kCounterAlignment = 16;
 constexpr std::uint32_t kUniformBufferAlignment = 256;
-constexpr std::uint32_t kMaxUniformBufferSize = 64 * 1024;
 
 // NVNdeviceInfo is a guest ABI enum. Report Switch limits for sizing and
 // allocation queries, while advertising only implemented optional features.
@@ -76,7 +75,7 @@ constexpr auto kDeviceIntegers = [] {
     values[0x00] = 53;                  // API major version
     values[0x01] = 312;                 // API minor version
     values[0x02] = 14;                  // Uniform buffer bindings per stage
-    values[0x03] = kMaxUniformBufferSize;
+    values[0x03] = kMaxwellUniformBytes;
     values[0x04] = kUniformBufferAlignment;
     values[0x05] = 8;                   // Color buffer bindings
     values[0x06] = 16;                  // Vertex buffer bindings
@@ -2342,7 +2341,7 @@ BiwaNsoResult NvnFrame::BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     const auto slot = W(cpu, 2);
     const auto address = cpu.x[3];
     const auto size = cpu.x[4];
-    if (!state || stage >= kNvnShaderStages || slot >= kMaxwellUniformSlots || size > kMaxUniformBufferSize) {
+    if (!state || stage >= kNvnShaderStages || slot >= kMaxwellUniformSlots || size > kMaxwellUniformBytes) {
         return Stop(name, "invalid shader stage, slot, size, or recording state");
     }
     auto& range = state->uniforms[stage][slot];
@@ -2845,6 +2844,14 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 if (!snapshot(address, std::as_writable_bytes(std::span(&values[j], 1)))) {
                                     return MemoryFault(context, address);
                                 }
+                            }
+                        }
+                        if (const auto slot = (*shader)->indexed_uniform_slot) {
+                            const auto& range = draw.uniforms[i][*slot];
+                            auto& bytes = submitted.indexed_uniforms[i];
+                            bytes.resize(range.size & ~3u);
+                            if (!bytes.empty() && !snapshot(range.address, bytes)) {
+                                return MemoryFault(context, range.address);
                             }
                         }
                         submitted.shaders[i] = std::move(*shader);

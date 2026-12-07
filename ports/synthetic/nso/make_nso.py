@@ -526,7 +526,7 @@ def build_frame_nso(shaders=None, shader_constants=None):
             emit(zero)
 
     configure("Buffer", buffer_builder)
-    buffer_bytes = uniform_offset + 8 if shaders else vertex_bytes
+    buffer_bytes = uniform_offset + 12 if shaders else vertex_bytes
     call("nvnBufferBuilderSetStorage", ((0, buffer_builder), (1, pool)), ((2, vertex_offset), (3, buffer_bytes)))
     initialize("Buffer", buffer, buffer_builder)
     call("nvnBufferGetAddress", ((0, buffer),))
@@ -588,7 +588,7 @@ def build_frame_nso(shaders=None, shader_constants=None):
                 call("nvnCommandBufferBindVertexAttribState", ((0, command), (2, attrib_copy)), ((1, 1),))
                 call("nvnCommandBufferBindVertexStreamState", ((0, command), (2, stream_copy)), ((1, 1),))
                 call("nvnCommandBufferBindProgram", ((0, command), (1, program)), ((2, 0x1F),))
-                call("nvnCommandBufferBindUniformBuffer", ((0, command),), ((1, 1), (2, 0), (4, 8)), ((3, 25),))
+                call("nvnCommandBufferBindUniformBuffer", ((0, command),), ((1, 1), (2, 0), (4, 12)), ((3, 25),))
                 # Instances 0 and 1 shade disjoint pixels. Instance 2 must clip before overwriting the center.
                 for first, base_instance in ((0, 0), (3, 1), (0, 2)):
                     # Recorded writes before and after the corner draw must stay in order at submission.
@@ -663,6 +663,7 @@ def build_frame_nso(shaders=None, shader_constants=None):
                          0, y, 224, 48, 16, 255)
     if shaders:
         struct.pack_into("<2f", extra_data, uniform_values - extra_base, 0.25, 0.75)
+        struct.pack_into("<2f", extra_data, pool_storage + vertex_offset + uniform_offset + 4 - extra_base, 1.0, 1.0)
         for i, shader in enumerate(shaders):
             code_start = shader_storage - extra_base + 0x200 * i
             constants = shader_constants[i] if shader_constants else b""
