@@ -1277,8 +1277,76 @@ bool CheckPrefixedRomfsCapture(std::filesystem::path path) {
     }
     auto nested_file = std::span(read).first(small.size());
     const auto skipped = (*replay)->CheckRead(outside, 1);
-    return (*replay)->Read(nested, nested_file) && std::ranges::equal(nested_file, small) &&
-           !skipped && skipped.error().code() == biwa::Errc::kNotFound;
+    if (!(*replay)->Read(nested, nested_file) || !std::ranges::equal(nested_file, small) ||
+        skipped || skipped.error().code() != biwa::Errc::kNotFound) {
+        return false;
+    }
+    auto delta = path;
+    delta += ".delta";
+    std::filesystem::remove(delta);
+    const std::array bases{path};
+    const auto packed_delta = CaptureRomfs(storage, delta, identity, biwa::nx::kRomfsCaptureLimit,
+                                           prefixes, &summary, bases);
+    return packed_delta && summary.files == 2 && summary.packed_bytes == 48 && std::filesystem::file_size(delta) == 48;
+}
+
+bool CheckLayeredRomfsCapture(const std::filesystem::path& image) {
+    using biwa::nx::CaptureRomfs;
+    using biwa::nx::ReplayRomfs;
+    const auto path = [&](std::string_view suffix) {
+        auto result = image;
+        result += suffix;
+        std::filesystem::remove(result);
+        return result;
+    };
+    const auto base = path(".base.brfs");
+    const auto delta = path(".delta.brfs");
+    const auto overlap = path(".overlap.brfs");
+    const auto wrong = path(".wrong.brfs");
+    const auto refused = path(".refused.brfs");
+    std::vector<std::byte> data(128);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<std::byte>(i);
+    }
+    const auto source = biwa::nx::MakeMemoryStorage(data);
+    const biwa::Sha256Digest identity{72};
+    std::array<std::byte, 64> read{};
+    const auto record = [&](biwa::nx::StoragePtr input, const auto& output, std::uint64_t offset, std::size_t size) {
+        const auto capture = CaptureRomfs(std::move(input), output, identity);
+        return capture && (*capture)->Read(offset, std::span(read).first(size));
+    };
+    if (!record(source, base, 16, 32) || !record(source, overlap, 40, 32)) {
+        return false;
+    }
+    const std::array bases{base};
+    {
+        const auto capture = CaptureRomfs(source, delta, identity, biwa::nx::kRomfsCaptureLimit, {}, nullptr, bases);
+        if (!capture || !(*capture)->Read(0, read) || !std::ranges::equal(read, std::span(data).first(64))) {
+            return false;
+        }
+    }
+    // The delta contains only [0,16) and [48,64). Replaying can cross both seams in a single read.
+    const auto delta_only = ReplayRomfs(delta, identity);
+    const std::array layers{base, delta, overlap};
+    const auto joined = ReplayRomfs(layers, identity);
+    const std::array reversed{overlap, delta, base};
+    const auto reversed_join = ReplayRomfs(reversed, identity);
+    if (std::filesystem::file_size(delta) != 48 + 2 * 48 + 32 || !delta_only || (*delta_only)->CheckRead(0, 64) ||
+        !joined || !(*joined)->Read(0, read) || !std::ranges::equal(read, std::span(data).first(64)) ||
+        !(*joined)->CheckRead(0, 72) || (*joined)->CheckRead(0, 73) ||
+        !reversed_join || !(*reversed_join)->Read(0, read) || !std::ranges::equal(read, std::span(data).first(64))) {
+        return false;
+    }
+    data[40] ^= std::byte{1};
+    const auto different = biwa::nx::MakeMemoryStorage(std::move(data));
+    if (!record(different, wrong, 40, 32)) {
+        return false;
+    }
+    const std::array conflicting{base, wrong};
+    const auto mismatch = ReplayRomfs(conflicting, identity);
+    const auto wrong_base = CaptureRomfs(different, refused, identity, biwa::nx::kRomfsCaptureLimit, {}, nullptr, bases);
+    return !mismatch && mismatch.error().code() == biwa::Errc::kCorrupt &&
+           !wrong_base && wrong_base.error().code() == biwa::Errc::kCorrupt && !std::filesystem::exists(refused);
 }
 
 BiwaNsoResult RequestMissingService(BiwaCpu* cpu, BiwaNsoContext* context) {
@@ -1407,6 +1475,10 @@ int main(int argc, char** argv) {
     }
     if (!CheckPrefixedRomfsCapture(argv[2])) {
         std::cerr << "RomFS prefix packing must capture files and metadata, deduplicate reads, and enforce the limit\n";
+        return 1;
+    }
+    if (!CheckLayeredRomfsCapture(argv[2])) {
+        std::cerr << "Layered RomFS must omit covered reads and reject conflicting captures\n";
         return 1;
     }
     return 0;

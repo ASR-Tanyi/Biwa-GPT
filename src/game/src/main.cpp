@@ -45,8 +45,9 @@ struct LaunchOptions {
     std::filesystem::path trace;
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
-    std::filesystem::path replay_romfs;
     std::filesystem::path shared_fonts;
+    std::vector<std::filesystem::path> replay_romfs;
+    std::vector<std::filesystem::path> capture_bases;
     std::vector<std::string_view> include_prefixes;
     std::optional<std::uint64_t> romfs_limit;
 };
@@ -76,19 +77,21 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
                                  const LaunchOptions& launch) {
     const auto bundled = workspace.romfs ? data / "romfs.bin" : std::filesystem::path{};
     const auto& image = launch.romfs.empty() ? bundled : launch.romfs;
-    const auto& source = launch.replay_romfs.empty() ? image : launch.replay_romfs;
-    if (SameFile(launch.trace, source) || SameFile(launch.trace, bundled) || SameFile(launch.trace, launch.capture_romfs)) {
+    const auto aliases_trace = [&](const auto& path) { return SameFile(launch.trace, path); };
+    if (aliases_trace(image) || aliases_trace(bundled) || aliases_trace(launch.capture_romfs) ||
+        std::ranges::any_of(launch.replay_romfs, aliases_trace) ||
+        std::ranges::any_of(launch.capture_bases, aliases_trace)) {
         return Fail(Errc::kInvalidArgument, "The trace must use a separate path from the RomFS image or capture");
     }
-    if (source.empty()) {
+    if (image.empty() && launch.replay_romfs.empty()) {
         if (!launch.capture_romfs.empty()) {
             return Fail(Errc::kInvalidArgument, "--capture-romfs needs an image from --romfs or the workspace");
         }
         return nx::StoragePtr{};
     }
     const auto limit = launch.romfs_limit.value_or(nx::kRomfsCaptureLimit);
-    auto storage = launch.replay_romfs.empty() ? nx::OpenFileStorage(source)
-                                               : nx::ReplayRomfs(source, CaptureIdentity(workspace), limit);
+    auto storage = launch.replay_romfs.empty() ? nx::OpenFileStorage(image)
+                                               : nx::ReplayRomfs(launch.replay_romfs, CaptureIdentity(workspace), limit);
     if (!storage) {
         return std::unexpected(std::move(storage).error());
     }
@@ -98,7 +101,7 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
     if (!launch.capture_romfs.empty()) {
         nx::RomfsCaptureSummary summary;
         auto capture = nx::CaptureRomfs(std::move(*storage), launch.capture_romfs, CaptureIdentity(workspace),
-                                        limit, launch.include_prefixes, &summary);
+                                        limit, launch.include_prefixes, &summary, launch.capture_bases);
         if (capture && !launch.include_prefixes.empty()) {
             std::cerr << std::format("RomFS pre-pack included {} files ({} file bytes). "
                                      "Capture starts at {} of {} bytes ({:.2f} MiB).\n",
@@ -197,13 +200,13 @@ int main(int argc, char** argv) {
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
                       << "       [--shared-fonts <directory>]\n"
-                      << "       [ [--romfs <file>] [--capture-romfs <file> [--include-prefix <RomFS path>]...]\n"
-                      << "         | --replay-romfs <file> ] [--romfs-limit-mib <MiB>]\n";
+                      << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
+                      << "                            [--include-prefix <RomFS path>]...]\n"
+                      << "         | [--replay-romfs <file>]... ] [--romfs-limit-mib <MiB>]\n";
             return 2;
         };
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
-            {"--replay-romfs", &options.replay_romfs},
             {"--shared-fonts", &options.shared_fonts},
         };
         for (int i = 1; i < argc; ++i) {
@@ -221,6 +224,12 @@ int main(int argc, char** argv) {
                     return usage();
                 }
                 options.include_prefixes.emplace_back(argv[++i]);
+            } else if (option == "--replay-romfs" || option == "--capture-base") {
+                if (i + 1 == argc || argv[i + 1][0] == '\0' || std::string_view(argv[i + 1]).starts_with("--")) {
+                    return usage();
+                }
+                auto& layers = option == "--replay-romfs" ? options.replay_romfs : options.capture_bases;
+                layers.emplace_back(argv[++i]);
             } else if (option == "--romfs-limit-mib" && !options.romfs_limit && i + 1 < argc) {
                 const std::string_view value = argv[++i];
                 std::uint64_t mib = 0;
@@ -242,7 +251,7 @@ int main(int argc, char** argv) {
         if (!options.replay_romfs.empty() && (!options.romfs.empty() || !options.capture_romfs.empty())) {
             return usage();
         }
-        if (!options.include_prefixes.empty() && options.capture_romfs.empty()) {
+        if ((!options.include_prefixes.empty() || !options.capture_bases.empty()) && options.capture_romfs.empty()) {
             return usage();
         }
         if (options.romfs_limit && options.capture_romfs.empty() && options.replay_romfs.empty()) {

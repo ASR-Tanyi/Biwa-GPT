@@ -34,6 +34,7 @@ constexpr std::uint32_t kR11G11B10FloatFormat = 0x3f;
 constexpr std::uint32_t kBc1RgbaSrgb = 0x46;
 constexpr std::uint32_t kBc4Unorm = 0x49;
 constexpr std::uint32_t kBc5Snorm = 0x4c;
+constexpr std::uint32_t kBc7Srgb = 0x4e;
 constexpr std::uint32_t kTextureDisplay = 0x01;
 constexpr std::uint32_t kTextureImage = 0x04;
 constexpr std::uint32_t kTextureCompressible = 0x08;
@@ -1249,8 +1250,9 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
                            kTextureLinearRenderTarget | kTextureMinimalLayout;
     const bool four_byte_format = IsRgba8(texture.format) || texture.format == kR11G11B10FloatFormat ||
                                   texture.format == kDepth24Stencil8Format || texture.format == kR32FloatFormat;
-    const bool compressed = texture.format == kBc1RgbaSrgb || texture.format == kBc4Unorm ||
-                            texture.format == kBc5Snorm;
+    const auto compressed_block_bytes = texture.format == kBc1RgbaSrgb || texture.format == kBc4Unorm ? 8u
+                                      : texture.format == kBc5Snorm || texture.format == kBc7Srgb ? 16u : 0u;
+    const bool compressed = compressed_block_bytes != 0;
     const auto bytes_per_texel = four_byte_format ? 4u
         : texture.format == kR8UnormFormat ? 1u : texture.format == kRgba32FloatFormat ? 16u : 0u;
     const bool layered = texture.target == kTexture2DArray;
@@ -1284,7 +1286,7 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     constexpr std::uint64_t gob_rows = 8;
     constexpr std::uint64_t gob_bytes = gob_width * gob_rows;
     const auto pixels_per_block = compressed ? 4u : 1u;
-    const auto bytes_per_block = compressed ? (texture.format == kBc5Snorm ? 16u : 8u) : bytes_per_texel;
+    const auto bytes_per_block = compressed ? compressed_block_bytes : bytes_per_texel;
     const auto blocks = [pixels_per_block](std::uint32_t pixels) {
         return (pixels + pixels_per_block - 1) / pixels_per_block;
     };

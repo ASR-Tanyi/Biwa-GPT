@@ -218,7 +218,7 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         return false;
     }
     for (const auto& [format, size] : std::array{std::pair{0x46u, 4096u}, std::pair{0x49u, 4096u},
-                                                std::pair{0x4cu, 8192u}}) {
+                                                std::pair{0x4cu, 8192u}, std::pair{0x4eu, 8192u}}) {
         if (call("nvnTextureBuilderSetFormat", {texture_builder, format}) != BIWA_NSO_OK ||
             call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
             call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != size ||
@@ -261,7 +261,22 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         return false;
     }
 
-    if (call("nvnTextureBuilderSetTarget", {texture_builder, 2}) != BIWA_NSO_OK ||
+    constexpr std::uint64_t pictogram_layout = 0x1000700000004;
+    if (!Write(&memory, packaged_address, &pictogram_layout, sizeof(pictogram_layout)) ||
+        call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, packaged_address}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x4e}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 1024, 1024}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetDepth", {texture_builder, 4}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0x400000 ||
+        call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512) {
+        std::cerr << "The packaged BC7 sRGB pictogram array must occupy four 1 MiB layers\n";
+        return false;
+    }
+
+    if (call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, 0}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetTarget", {texture_builder, 2}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetSize2D", {texture_builder, 32, 16}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetDepth", {texture_builder, 20}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK ||

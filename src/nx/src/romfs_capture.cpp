@@ -33,6 +33,22 @@ struct RomfsRange {
     std::uint64_t size;
 };
 
+struct Extent {
+    std::uint64_t end;
+    std::uint64_t file_offset;
+    std::size_t layer = 0;
+};
+
+using Extents = std::map<std::uint64_t, Extent>;
+
+Extents::const_iterator FirstExtent(const Extents& extents, std::uint64_t offset) {
+    const auto next = extents.upper_bound(offset);
+    if (next != extents.begin() && std::prev(next)->second.end > offset) {
+        return std::prev(next);
+    }
+    return next;
+}
+
 struct RomfsHeader {
     std::uint64_t size;
     std::array<RomfsRange, 4> tables;
@@ -99,7 +115,8 @@ struct CapturePlan {
 
 // Walk the directory/file sibling chains, as in the original Biwa RomFS reader. Keep the
 // hash tables too, so the guest filesystem can find the captured files by their original paths.
-Result<CapturePlan> PlanCapture(const Storage& source, std::span<const std::string_view> prefixes, std::uint64_t limit) {
+Result<CapturePlan> PlanCapture(const Storage& source, std::span<const std::string_view> prefixes,
+                                std::uint64_t limit, const Extents& bases) {
     for (const auto prefix : prefixes) {
         if (!IsPathPrefix(prefix)) {
             return Failf(Errc::kInvalidArgument, "invalid RomFS path prefix '{}'. Use a RomFS path such as "
@@ -222,6 +239,24 @@ Result<CapturePlan> PlanCapture(const Storage& source, std::span<const std::stri
         }
     }
     plan.ranges.resize(merged);
+    if (!bases.empty()) {
+        std::vector<RomfsRange> uncovered;
+        for (const auto range : plan.ranges) {
+            const auto end = range.offset + range.size;
+            auto extent = FirstExtent(bases, range.offset);
+            for (auto cursor = range.offset; cursor < end;) {
+                if (extent != bases.end() && extent->first <= cursor) {
+                    cursor = extent->second.end;
+                    ++extent;
+                } else {
+                    const auto gap_end = extent == bases.end() ? end : std::min(end, extent->first);
+                    uncovered.push_back({cursor, gap_end - cursor});
+                    cursor = gap_end;
+                }
+            }
+        }
+        plan.ranges = std::move(uncovered);
+    }
     for (const auto range : plan.ranges) {
         const auto overhead = sizeof(Record) * ((range.size - 1) / kRecordBytes + 1);
         auto& packed = plan.summary.packed_bytes;
@@ -243,25 +278,10 @@ Sha256Digest Digest(std::uint64_t offset, std::span<const std::byte> bytes) {
     return hash.Finish();
 }
 
-struct Extent {
-    std::uint64_t end;
-    std::uint64_t file_offset;
-};
-
-using Extents = std::map<std::uint64_t, Extent>;
-
-Extents::const_iterator FirstExtent(const Extents& extents, std::uint64_t offset) {
-    const auto next = extents.upper_bound(offset);
-    if (next != extents.begin() && std::prev(next)->second.end > offset) {
-        return std::prev(next);
-    }
-    return next;
-}
-
 class Capture final : public Storage {
    public:
-    Capture(StoragePtr source, OutputFile output, std::uint64_t limit)
-        : source_(std::move(source)), output_(std::move(output)), limit_(limit) {}
+    Capture(StoragePtr source, OutputFile output, std::uint64_t limit, Extents bases)
+        : source_(std::move(source)), output_(std::move(output)), limit_(limit), extents_(std::move(bases)) {}
 
     std::uint64_t Size() const override { return source_->Size(); }
 
@@ -314,8 +334,8 @@ class Capture final : public Storage {
 
 class Replay final : public Storage {
    public:
-    Replay(InputFile file, std::uint64_t size, Extents extents)
-        : file_(std::move(file)), size_(size), extents_(std::move(extents)) {}
+    Replay(std::vector<InputFile> files, std::uint64_t size, Extents extents)
+        : files_(std::move(files)), size_(size), extents_(std::move(extents)) {}
 
     std::uint64_t Size() const override { return size_; }
 
@@ -338,30 +358,150 @@ class Replay final : public Storage {
         BIWA_RETURN_IF_ERROR(CheckRead(offset, out.size()));
         for (auto extent = FirstExtent(extents_, offset); !out.empty(); ++extent) {
             const auto count = std::min<std::uint64_t>(extent->second.end - offset, out.size());
-            BIWA_RETURN_IF_ERROR(file_.ReadAt(extent->second.file_offset + offset - extent->first, out.first(count)));
+            const auto& record = extent->second;
+            BIWA_RETURN_IF_ERROR(files_[record.layer].ReadAt(record.file_offset + offset - extent->first,
+                                                           out.first(count)));
             offset += count;
             out = out.subspan(count);
         }
         return {};
     }
 
+    Result<Extents> ValidateBase(const Storage& source) const {
+        if (source.Size() != size_) {
+            return Fail(Errc::kCorrupt, "Base capture and raw RomFS have different sizes");
+        }
+        std::array<std::byte, kRecordBytes> captured, raw;
+        for (const auto& [offset, extent] : extents_) {
+            const auto bytes = static_cast<std::size_t>(extent.end - offset);
+            BIWA_RETURN_IF_ERROR(files_[extent.layer].ReadAt(extent.file_offset, std::span(captured).first(bytes)));
+            BIWA_RETURN_IF_ERROR(source.Read(offset, std::span(raw).first(bytes)));
+            if (!std::equal(captured.begin(), captured.begin() + bytes, raw.begin())) {
+                return Failf(Errc::kCorrupt, "Base capture differs from the raw RomFS at offset {:#x}", offset);
+            }
+        }
+        return extents_;
+    }
+
    private:
-    InputFile file_;
+    const std::vector<InputFile> files_;
     const std::uint64_t size_;
     const Extents extents_;
 };
+
+Status MergeRecord(Extents& extents, std::span<const InputFile> files, std::uint64_t offset,
+                   std::uint64_t file_offset, std::span<const std::byte> data) {
+    std::array<std::byte, kRecordBytes> previous;
+    const auto end = offset + data.size();
+    auto next = FirstExtent(extents, offset);
+    for (auto cursor = offset; cursor < end;) {
+        if (next != extents.end() && next->first <= cursor) {
+            const auto& extent = next->second;
+            const auto count = std::min(end, extent.end) - cursor;
+            auto covered = std::span(previous).first(count);
+            BIWA_RETURN_IF_ERROR(files[extent.layer].ReadAt(extent.file_offset + cursor - next->first, covered));
+            if (!std::ranges::equal(covered, data.subspan(cursor - offset, count))) {
+                return Failf(Errc::kCorrupt, "RomFS capture layers disagree at offset {:#x}", cursor);
+            }
+            cursor += count;
+            ++next;
+        } else {
+            const auto gap_end = next == extents.end() ? end : std::min(end, next->first);
+            extents.emplace_hint(next, cursor, Extent{gap_end, file_offset + cursor - offset, files.size() - 1});
+            cursor = gap_end;
+        }
+    }
+    return {};
+}
+
+Status IndexLayer(Extents& extents, std::span<const InputFile> files, std::uint64_t size) {
+    const auto& file = files.back();
+    Extents layer;
+    std::array<std::byte, kRecordBytes> buffer;
+    for (auto pos = std::uint64_t{sizeof(Header)}; pos < file.Size();) {
+        Record record;
+        BIWA_RETURN_IF_ERROR(file.ReadAt(pos, std::as_writable_bytes(std::span(&record, 1))));
+        pos += sizeof(record);
+        if (record.size == 0 || record.size > buffer.size() || !RangeFits(pos, record.size, file.Size()) ||
+            !RangeFits(record.offset, record.size, size)) {
+            return Fail(Errc::kCorrupt, "RomFS capture has an invalid record range");
+        }
+        const auto end = record.offset + record.size;
+        const auto next = FirstExtent(layer, record.offset);
+        if (next != layer.end() && next->first < end) {
+            return Fail(Errc::kCorrupt, "RomFS capture has overlapping record ranges");
+        }
+        const auto data = std::span(buffer).first(record.size);
+        BIWA_RETURN_IF_ERROR(file.ReadAt(pos, data));
+        if (record.digest != Digest(record.offset, data)) {
+            return Failf(Errc::kCorrupt, "RomFS record at offset {:#x} failed its SHA-256 check", record.offset);
+        }
+        layer.emplace_hint(next, record.offset, Extent{end, pos});
+        BIWA_RETURN_IF_ERROR(MergeRecord(extents, files, record.offset, pos, data));
+        pos += record.size;
+    }
+    return {};
+}
+
+Result<std::shared_ptr<Replay>> OpenReplay(std::span<const std::filesystem::path> paths, const Sha256Digest& manifest,
+                                           std::uint64_t limit) {
+    if (paths.empty() || limit < sizeof(Header)) {
+        return Fail(Errc::kInvalidArgument, "RomFS replay needs capture paths and a valid byte limit");
+    }
+    Extents extents;
+    std::vector<InputFile> files;
+    files.reserve(paths.size());
+    std::uint64_t size = 0;
+    for (const auto& path : paths) {
+        auto file = InputFile::Open(path);
+        if (!file) {
+            return std::unexpected(std::move(file).error());
+        }
+        if (file->Size() < sizeof(Header)) {
+            return Fail(Errc::kCorrupt, "RomFS capture has an invalid size");
+        }
+        if (file->Size() > limit) {
+            return Failf(Errc::kUnsupported, "RomFS capture has {} bytes, exceeding the {}-byte replay limit",
+                         file->Size(), limit);
+        }
+        Header header;
+        BIWA_RETURN_IF_ERROR(file->ReadAt(0, std::as_writable_bytes(std::span(&header, 1))));
+        if (header.magic != kMagic || header.manifest != manifest) {
+            return Fail(Errc::kCorrupt, "RomFS capture format or game manifest does not match");
+        }
+        if (!files.empty() && header.romfs_size != size) {
+            return Fail(Errc::kCorrupt, "RomFS capture layers have different logical sizes");
+        }
+        size = header.romfs_size;
+        files.push_back(std::move(*file));
+        BIWA_RETURN_IF_ERROR(IndexLayer(extents, files, size));
+    }
+    return std::make_shared<Replay>(std::move(files), size, std::move(extents));
+}
 
 }  // namespace
 
 Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& path, const Sha256Digest& manifest,
                                 std::uint64_t limit, std::span<const std::string_view> include_prefixes,
-                                RomfsCaptureSummary* summary) {
+                                RomfsCaptureSummary* summary, std::span<const std::filesystem::path> base_captures) {
     if (!source || limit < sizeof(Header)) {
         return Fail(Errc::kInvalidArgument, "RomFS capture needs a source and a valid byte limit");
     }
+    Extents bases;
+    if (!base_captures.empty()) {
+        auto base = OpenReplay(base_captures, manifest, limit);
+        if (!base) {
+            return std::unexpected(std::move(base).error());
+        }
+        auto covered = (*base)->ValidateBase(*source);
+        if (!covered) {
+            return std::unexpected(std::move(covered).error());
+        }
+        bases = std::move(*covered);
+    }
     CapturePlan plan;
     if (!include_prefixes.empty()) {
-        auto planned = PlanCapture(*source, include_prefixes, limit);
+        auto planned = PlanCapture(*source, include_prefixes, limit, bases);
         if (!planned) {
             return std::unexpected(std::move(planned).error());
         }
@@ -373,7 +513,7 @@ Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& 
     }
     const Header header{kMagic, source->Size(), manifest};
     BIWA_RETURN_IF_ERROR(file->WriteAt(0, std::as_bytes(std::span(&header, 1))));
-    auto capture = std::make_shared<Capture>(std::move(source), std::move(*file), limit);
+    auto capture = std::make_shared<Capture>(std::move(source), std::move(*file), limit, std::move(bases));
     std::array<std::byte, kRecordBytes> buffer;
     for (const auto range : plan.ranges) {
         for (std::uint64_t copied = 0; copied < range.size;) {
@@ -395,49 +535,16 @@ Result<StoragePtr> CaptureRomfs(StoragePtr source, const std::filesystem::path& 
 }
 
 Result<StoragePtr> ReplayRomfs(const std::filesystem::path& path, const Sha256Digest& manifest, std::uint64_t limit) {
-    if (limit < sizeof(Header)) {
-        return Fail(Errc::kInvalidArgument, "RomFS replay needs a valid byte limit");
+    return ReplayRomfs(std::span(&path, 1), manifest, limit);
+}
+
+Result<StoragePtr> ReplayRomfs(std::span<const std::filesystem::path> paths, const Sha256Digest& manifest,
+                               std::uint64_t limit) {
+    auto replay = OpenReplay(paths, manifest, limit);
+    if (!replay) {
+        return std::unexpected(std::move(replay).error());
     }
-    auto file = InputFile::Open(path);
-    if (!file) {
-        return std::unexpected(std::move(file).error());
-    }
-    if (file->Size() < sizeof(Header)) {
-        return Fail(Errc::kCorrupt, "RomFS capture has an invalid size");
-    }
-    if (file->Size() > limit) {
-        return Failf(Errc::kUnsupported, "RomFS capture has {} bytes, exceeding the {}-byte replay limit",
-                     file->Size(), limit);
-    }
-    Header header;
-    BIWA_RETURN_IF_ERROR(file->ReadAt(0, std::as_writable_bytes(std::span(&header, 1))));
-    if (header.magic != kMagic || header.manifest != manifest) {
-        return Fail(Errc::kCorrupt, "RomFS capture format or game manifest does not match");
-    }
-    Extents extents;
-    std::array<std::byte, kRecordBytes> buffer;
-    for (auto pos = std::uint64_t{sizeof(Header)}; pos < file->Size();) {
-        Record record;
-        BIWA_RETURN_IF_ERROR(file->ReadAt(pos, std::as_writable_bytes(std::span(&record, 1))));
-        pos += sizeof(record);
-        if (record.size == 0 || record.size > buffer.size() || !RangeFits(pos, record.size, file->Size()) ||
-            !RangeFits(record.offset, record.size, header.romfs_size)) {
-            return Fail(Errc::kCorrupt, "RomFS capture has an invalid record range");
-        }
-        const auto end = record.offset + record.size;
-        const auto next = FirstExtent(extents, record.offset);
-        if (next != extents.end() && next->first < end) {
-            return Fail(Errc::kCorrupt, "RomFS capture has overlapping record ranges");
-        }
-        const auto data = std::span(buffer).first(record.size);
-        BIWA_RETURN_IF_ERROR(file->ReadAt(pos, data));
-        if (record.digest != Digest(record.offset, data)) {
-            return Failf(Errc::kCorrupt, "RomFS record at offset {:#x} failed its SHA-256 check", record.offset);
-        }
-        extents.emplace_hint(next, record.offset, Extent{end, pos});
-        pos += record.size;
-    }
-    return std::make_shared<Replay>(std::move(*file), header.romfs_size, std::move(extents));
+    return std::move(*replay);
 }
 
 }  // namespace biwa::nx

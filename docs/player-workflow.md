@@ -144,6 +144,19 @@ Replay from an executable built for the same ExeFS revision.
 
 A read beyond the captured ranges reports the first missing byte range and its guest caller. A prepared play folder can also use its bundled `data/romfs.bin` as the capture source by omitting `--romfs`.
 
+For follow-up captures, pass the previous bundle with `--capture-base`. Biwa checks its bytes against the raw RomFS and writes only newly covered ranges, including files selected with `--include-prefix`. Keep the base bundle alongside the delta to replay them together.
+
+```powershell
+.\eow-play\echoes-of-wisdom.exe --offscreen --strict-ipc `
+  --romfs "D:\Dumps\romfs.bin" --capture-base eow-boot.brfs `
+  --capture-romfs eow-delta.brfs --trace eow-delta.jsonl --romfs-limit-mib 256
+
+.\eow-play\echoes-of-wisdom.exe --offscreen --strict-ipc `
+  --replay-romfs eow-boot.brfs --replay-romfs eow-delta.brfs --romfs-limit-mib 256
+```
+
+Repeat `--capture-base` or `--replay-romfs` to stack more layers. Each layer uses the same game manifest and logical RomFS size, and overlapping bytes must match. The limit applies to each file.
+
 ## Which executables ship
 
 | Package | Executables exposed to its user |
