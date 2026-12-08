@@ -35,6 +35,7 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kR8Unorm: return VK_FORMAT_R8_UNORM;
         case FrameColorFormat::kR32Float: return VK_FORMAT_R32_SFLOAT;
         case FrameColorFormat::kRgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case FrameColorFormat::kBc1Unorm: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
         case FrameColorFormat::kBc1Srgb: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
         case FrameColorFormat::kBc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
         case FrameColorFormat::kBc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
@@ -43,8 +44,18 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
     }
     return VK_FORMAT_UNDEFINED;
 }
+constexpr std::array kBc1Formats{VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK};
+
+bool CompatibleSampledView(VkFormat base, VkFormat view) {
+    const auto contains_pair = [&](const auto& formats) {
+        return std::ranges::find(formats, base) != formats.end() && std::ranges::find(formats, view) != formats.end();
+    };
+    return base == view || contains_pair(kColorFormats) || contains_pair(kBc1Formats);
+}
+
 unsigned CompressedBytes(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
         case VK_FORMAT_BC4_UNORM_BLOCK: return 8;
         case VK_FORMAT_BC5_UNORM_BLOCK:
@@ -804,12 +815,13 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     }
     VkImageFormatListCreateInfo formats{};
     formats.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
-    formats.viewFormatCount = kColorFormats.size();
-    formats.pViewFormats = kColorFormats.data();
+    const bool bc1 = std::ranges::find(kBc1Formats, format) != kBc1Formats.end();
+    formats.viewFormatCount = bc1 ? kBc1Formats.size() : kColorFormats.size();
+    formats.pViewFormats = bc1 ? kBc1Formats.data() : kColorFormats.data();
     VkImageCreateInfo target{};
     target.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     target.imageType = type;
-    if (std::ranges::find(kColorFormats, format) != kColorFormats.end()) {
+    if (bc1 || std::ranges::find(kColorFormats, format) != kColorFormats.end()) {
         target.pNext = &formats;
         target.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
@@ -1842,8 +1854,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             const auto& bound = *it;
             const auto format = ColorFormat(bound.view_format);
             const auto base = ColorFormat(bound.format);
-            if (base != format && (std::ranges::find(kColorFormats, base) == kColorFormats.end() ||
-                                   std::ranges::find(kColorFormats, format) == kColorFormats.end())) {
+            if (!CompatibleSampledView(base, format)) {
                 return Fail(Errc::kUnsupported, "incompatible sampled image view format");
             }
             auto allocation = TargetImage(bound.texture, bound.extent, base, format, false, bound.levels, bound.layers);

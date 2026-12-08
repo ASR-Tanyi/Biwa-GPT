@@ -279,9 +279,15 @@ class NvnFrame {
 
     struct SampledBinding {
         unsigned slot;
+        std::uint32_t handle;
         std::shared_ptr<Texture> texture;
-        TextureView view;
-        SamplerState sampler;
+        TextureView view{};
+        SamplerState sampler{};
+    };
+
+    struct DescriptorPoolBind {
+        Object kind;
+        std::uint64_t address;
     };
 
     struct DrawRange {
@@ -345,7 +351,7 @@ class NvnFrame {
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
-                                 CopyTextures, FrameBarrier, DispatchRange>;
+                                 CopyTextures, FrameBarrier, DispatchRange, DescriptorPoolBind>;
 
     struct Recording {
         std::uint64_t device;
@@ -523,6 +529,7 @@ class NvnFrame {
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
     BiwaNsoResult BindTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    void ResolveSampled(SampledBinding& binding, const Resource* texture_pool, const Resource* sampler_pool) const;
     Result<FrameSampledTexture> SampledTexture(const SampledBinding& binding, BiwaNsoContext& context);
     Result<std::vector<std::byte>> SampledTexels(const Texture& texture, BiwaNsoContext& context,
                                                 std::uint32_t level, std::uint32_t layer);

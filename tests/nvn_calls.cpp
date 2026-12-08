@@ -870,6 +870,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto sampler_builder = kMemory + 0x800;
     constexpr auto view = kMemory + 0x840;
     constexpr auto data = kMemory + 0x880;
+    constexpr auto secondary = kMemory + 0xe650;
     constexpr auto gpu = kMemory + 0xe000, packaged = kMemory + 0xe100;
     constexpr auto sampler = kMemory + 0xe200, descriptors = kMemory + 0xe300, samplers = kMemory + 0xe340;
     constexpr auto shader_pool = kMemory + 0xe380, program = kMemory + 0xe500;
@@ -947,7 +948,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kGpuOffset}) ||
         !call("nvnTextureInitialize", {gpu, texture_builder}) ||
-        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x46}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x42}) ||
         !call("nvnTextureBuilderSetLevels", {texture_builder, 2}) ||
         !call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, data + 0x40}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kBcOffset}) ||
@@ -964,29 +965,39 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnVertexStreamStateSetStride", {stream, sizeof(triangle[0])}) ||
         !call("nvnTextureViewSetDefaults", {view}) ||
         !call("nvnTextureViewSetLevels", {view, 1, 1}) ||
+        !call("nvnTextureViewSetFormat", {view, 0x46}) ||
         !call("nvnTextureViewSetSwizzle", {view, red_to_blue[0], red_to_blue[1], red_to_blue[2], red_to_blue[3]}) ||
         !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
-        !call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0})) {
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0}) ||
+        !call("nvnCommandBufferInitialize", {secondary, kDevice})) {
         return false;
     }
     const auto run = [&](unsigned texture_id, bool clear_gpu) {
         if (!call("nvnCommandBufferBeginRecording", {kCommand}) ||
             (clear_gpu && !call("nvnCommandBufferClearTexture", {kCommand, gpu, 0, data + 0x80, data + 0x60, 15})) ||
-            !call("nvnCommandBufferSetRenderTargets", {kCommand, 1, data + 0xa0, 0, 0, 0}) ||
-            !call("nvnCommandBufferClearColor", {kCommand, 0, data + 0xb0, 15}) ||
             !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors}) ||
             !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers}) ||
-            !call("nvnCommandBufferBindProgram", {kCommand, program, 3}) ||
-            !call("nvnCommandBufferBindVertexAttribState", {kCommand, 1, attrib}) ||
-            !call("nvnCommandBufferBindVertexStreamState", {kCommand, 1, stream}) ||
-            !call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, sizeof(triangle)}) ||
+            !call("nvnCommandBufferBeginRecording", {secondary}) ||
+            !call("nvnCommandBufferSetRenderTargets", {secondary, 1, data + 0xa0, 0, 0, 0}) ||
+            !call("nvnCommandBufferClearColor", {secondary, 0, data + 0xb0, 15}) ||
+            !call("nvnCommandBufferBindProgram", {secondary, program, 3}) ||
+            !call("nvnCommandBufferBindVertexAttribState", {secondary, 1, attrib}) ||
+            !call("nvnCommandBufferBindVertexStreamState", {secondary, 1, stream}) ||
+            !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)}) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
             return false;
         }
         const auto texture_handle = cpu.x[0];
         if (!Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
-            !call("nvnCommandBufferBindTextures", {kCommand, 1, 0, 1, data + 0xc0}) ||
-            !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) ||
+            !call("nvnCommandBufferBindTextures", {secondary, 1, 0, 1, data + 0xc0}) ||
+            !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3}) ||
+            !call("nvnCommandBufferEndRecording", {secondary})) {
+            return false;
+        }
+        const auto called = cpu.x[0];
+        if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
+            !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
+            !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
         }
