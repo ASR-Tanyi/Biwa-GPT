@@ -2263,7 +2263,13 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                     (copy->linear ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
                 if ((from.optimalTilingFeatures & required) != required ||
                     !(to.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
-                    return Fail(Errc::kUnsupported, "Vulkan device cannot blit these texture formats");
+                    return Failf(Errc::kUnsupported,
+                        "Vulkan device cannot blit with {} filtering from format {} ({}x{}, features {:#x}) "
+                        "to format {} ({}x{}, features {:#x})",
+                        copy->linear ? "linear" : "nearest", static_cast<int>(from_format),
+                        copy->source.size.width, copy->source.size.height, from.optimalTilingFeatures,
+                        static_cast<int>(to_format), copy->destination.size.width, copy->destination.size.height,
+                        to.optimalTilingFeatures);
                 }
             }
             written.insert(destination->image);
