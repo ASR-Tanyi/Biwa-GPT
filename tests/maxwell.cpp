@@ -72,9 +72,17 @@ bool CheckComputeResources(const char* dump) {
         !shader->buffers[kMaxwellStorageSlots].read || !shader->buffers[kMaxwellStorageSlots + 1].write) {
         return false;
     }
+    const auto rejected_address = [&] {
+        const auto unknown = translate();
+        return !unknown && unknown.error().message().find("single c[0] buffer slot") != std::string::npos;
+    };
     code[2] = 0x5c9807800ff70001;  // MOV R1, RZ loses the high word's c[0] provenance.
-    const auto unknown = translate();
-    return !unknown && unknown.error().message().find("single c[0] buffer slot") != std::string::npos &&
+    if (!rejected_address()) {
+        return false;
+    }
+    code = biwa::test::kResourcesCode;
+    code[code.size() - 2] |= UINT64_C(1) << 16;  // @P1 cannot use the address defined under @P0.
+    return rejected_address() &&
            (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
 }
 

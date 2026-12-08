@@ -42,20 +42,26 @@ inline constexpr auto kResourcesCode = std::to_array<std::uint64_t>({
     0,
     0x4c9807800c470000,    // MOV R0, c[0][0x310]
     0x4c9807800c570001,    // MOV R1, c[0][0x314]
-    0x4c9807800c870002,    // MOV R2, c[0][0x320]
+    0x010000000017f00e,    // MOV32I R14, 1
     0,
-    0x4c9807800c970003,    // MOV R3, c[0][0x324]
+    0x36f807000057ff0f,    // SHF.L R15, RZ, 5, R14
+    0x5b007f8000e70f10,    // XMAD R16, R15, R14, RZ
+    0x5c10000001070000,    // IADD R0, R0, R16 (32 bytes)
+    0,
     0x0103f8000007f004,    // MOV32I R4, 1.0 (positive X face)
     0x5c9807800ff70005,    // MOV R5, RZ
-    0,
     0x5c9807800ff70006,    // MOV R6, RZ
+    0,
     0x0103f8000007f007,    // MOV32I R7, 1.0 (mip 1)
     0xd9b20080a0670408,    // TEXS.CUBE.LL RGBA R8:R9,R10:R11, R4:R5,R6:R7, c[2][0x20]
+    0xeed420000007000c,    // LDG.E.B32 R12, [R0]
     0,
-    0xeed420000207000c,    // LDG.E.B32 R12, [R0+32]
     0x5c58000000870c0d,    // FADD R13, R12, R8
-    0xeedc20000007020d,    // STG.E.B32 [R2], R13
+    0x5b6403800ff7ff07,    // ISETP.EQ P0, PT, RZ, RZ, PT
+    0x4c1880000c80ff02,    // @P0 ISCADD.CC R2, RZ, c[0][0x320], 0
     0,
+    0x4c1008000c90ff03,    // @P0 IADD.X R3, RZ, c[0][0x324]
+    0xeedc20000000020d,    // @P0 STG.E.B32 [R2], R13
     0xe30000000007000f,
 });
 

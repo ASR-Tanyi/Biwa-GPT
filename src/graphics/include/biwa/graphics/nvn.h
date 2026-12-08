@@ -25,6 +25,11 @@ class NvnFrame {
    public:
     explicit NvnFrame(FrameMode mode, FramePipeline pipeline = FramePipeline::kClearOnly);
 
+    // Ports can identify optional, unbound inputs for a known compute variant.
+    using OptionalComputeCube = bool (*)(const Sha256Digest& shader, unsigned slot,
+        std::span<const MaxwellUniformWord> words, std::span<const std::uint32_t> values);
+    void SetOptionalComputeCube(OptionalComputeCube policy);
+
     static std::span<const BiwaGuestThunk> Thunks();
     static BiwaNsoResult Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context);
 
@@ -547,6 +552,7 @@ class NvnFrame {
     template <bool flush>
     BiwaNsoResult CubeTexels(BiwaCpu& cpu, BiwaNsoContext& context, const Resource& resource);
     Status OpenRenderer();
+    Result<FrameCube> ZeroCube();
     BiwaNsoResult CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RecordColorClear(BiwaNsoContext& context, Recording& recording, std::shared_ptr<Texture> texture,
                                    FrameColorFormat format, std::uint64_t values, std::uint32_t mask,
@@ -564,6 +570,8 @@ class NvnFrame {
     void TraceCall(const BiwaCpu& cpu, BiwaNsoContext& context, const char* name, BiwaNsoResult result) const;
 
     std::mutex mutex_;
+    OptionalComputeCube optional_compute_cube_ = nullptr;
+    bool zero_cube_uploaded_ = false;
     const FrameMode mode_;
     const FramePipeline pipeline_;
     std::vector<std::string> unimplemented_procedures_;

@@ -991,7 +991,35 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         std::cerr << "Expected two aliasing dispatches to accumulate into the bound word, got " << actual << '\n';
         return false;
     }
-    return true;
+
+    // A port may supply a neutral value for an intentionally omitted cube. An
+    // explicit bad handle must still fail, even when the port opts in.
+    nvn.SetOptionalComputeCube([](const biwa::Sha256Digest&, unsigned slot,
+                                  std::span<const biwa::graphics::MaxwellUniformWord> words,
+                                  std::span<const std::uint32_t>) { return slot == 0 && words.empty(); });
+    const auto record = [&](bool invalid_handle) {
+        return call("nvnCommandBufferBeginRecording", {command}) &&
+            call("nvnCommandBufferBindProgram", {command, program, 0x20}) &&
+            (!invalid_handle || call("nvnCommandBufferBindTexture", {command, 5, 0, 0x100000ff})) &&
+            call("nvnCommandBufferBindStorageBuffer", {command, 5, 0, kResourceStorage, 64}) &&
+            call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) &&
+            call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) &&
+            call("nvnCommandBufferEndRecording", {command}) &&
+            Write(&memory, data, &cpu.x[0], sizeof(cpu.x[0]));
+    };
+    if (!record(false) || !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !Read(&memory, kResourceStorage + 32, &actual, sizeof(actual)) || actual != 12.f || !record(true)) {
+        std::cerr << "Optional cube must sample zero for an omitted descriptor\n";
+        return false;
+    }
+    cpu = {};
+    cpu.pc = Resolve(memory, context, lookup, "nvnQueueSubmitCommands");
+    const auto submit = Slot(context, cpu.pc);
+    cpu.x[0] = kQueue;
+    cpu.x[1] = 1;
+    cpu.x[2] = data;
+    return submit && submit(&cpu, &context) == BIWA_NSO_HOST_CALLBACK_FAILED && nvn.failure() &&
+           nvn.failure()->message().find("unsupported texture/sampler handle") != std::string::npos;
 }
 
 }  // namespace

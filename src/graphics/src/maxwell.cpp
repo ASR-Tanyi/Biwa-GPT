@@ -30,11 +30,11 @@ enum class Op : std::uint16_t {
     kImageRead = 98, kImageWrite = 99, kImage = 100, kImageQuerySizeLod = 103,
     kImageQuerySize = 104, kImageQueryLevels = 106,
     kConvertFToS = 110, kConvertSToF = 111, kConvertUToF = 112, kBitcast = 124, kFNegate = 127,
-    kIAdd = 128, kFAdd = 129, kISub = 130, kFSub = 131, kFMul = 133, kFDiv = 136, kIsNan = 156,
+    kIAdd = 128, kFAdd = 129, kISub = 130, kFSub = 131, kIMul = 132, kFMul = 133, kFDiv = 136, kIsNan = 156,
     kLogicalEqual = 164, kLogicalNotEqual = 165, kLogicalOr = 166, kLogicalAnd = 167,
     kLogicalNot = 168, kSelect = 169, kIEqual = 170, kINotEqual = 171, kULessThan = 176, kULessThanEqual = 178,
     kFOrdEqual = 180, kFOrdLessThan = 184, kFOrdGreaterThanEqual = 190, kShiftRightLogical = 194,
-    kShiftLeftLogical = 196, kBitwiseOr = 197, kBitwiseAnd = 199, kBitFieldUExtract = 203,
+    kShiftLeftLogical = 196, kBitwiseOr = 197, kBitwiseAnd = 199, kBitFieldSExtract = 202, kBitFieldUExtract = 203,
     kControlBarrier = 224, kPhi = 245, kLoopMerge = 246, kSelectionMerge = 247, kLabel = 248,
     kBranch = 249, kBranchConditional = 250,
     kSwitch = 251, kReturn = 253,
@@ -178,6 +178,8 @@ class Translator {
     Status Compare(std::uint64_t word, bool floating);
     Id CubeSampler(unsigned slot);
     Status IntegerAdd(std::uint64_t word);
+    Status ShiftFunnelLeft(std::uint64_t word);
+    Status MultiplyHalfWords(std::uint64_t word);
     Id BufferVariable(unsigned slot);
     Id ComputeBuiltin(unsigned index, unsigned component);
     Result<Id> StorageImage(unsigned slot);
@@ -246,6 +248,7 @@ class Translator {
     bool provenance_probe_ = false;
     Pc current_pc_ = 0;
     std::map<Pc, std::vector<unsigned>> register_writes_;
+    std::map<Pc, std::bitset<7>> predicate_writes_;
     std::map<Pc, unsigned> buffer_addresses_;
     std::array<MaxwellImageAccess, kMaxwellBufferSlots> buffer_access_{};
     std::array<Id, kMaxwellBufferSlots> buffer_vars_{};
@@ -397,6 +400,9 @@ Id Translator::PredicateValue(unsigned predicate) {
 
 void Translator::WritePredicate(unsigned predicate, Id condition) {
     if (predicate != kAlways) {
+        if (provenance_probe_) {
+            predicate_writes_[current_pc_].set(predicate);
+        }
         auto& variable = predicate_registers_[predicate];
         if (!variable) {
             variable = FunctionWord(Constant(0));
@@ -1157,6 +1163,64 @@ Status Translator::Compare(std::uint64_t word, bool floating) {
     return {};
 }
 
+Status Translator::ShiftFunnelLeft(std::uint64_t word) {
+    constexpr auto operands = kDestination | kSourceA | Field(20, 6) | Field(39, 8) | Field(50, 1);
+    if (!Matches(word, UINT64_C(0x36f8000000070000), operands)) {
+        return Fail(Errc::kUnsupported, "unsupported Maxwell SHF.L modifiers");
+    }
+    const auto immediate = static_cast<unsigned>((word >> 20) & 63);
+    const auto count = word & Field(50, 1) ? immediate & 31 : std::min(immediate, 32u);
+    const auto low = ReadRegister(SourceA(word));
+    const auto high = ReadRegister((word >> 39) & 255);
+    if (!low || !high) {
+        return Fail(Errc::kCorrupt, "Maxwell SHF.L reads an undefined register");
+    }
+    const auto value = count == 0 ? high : count == 32 ? low :
+        Binary(Op::kBitwiseOr, uint_, Binary(Op::kShiftLeftLogical, uint_, high, Constant(count)),
+               Binary(Op::kShiftRightLogical, uint_, low, Constant(32 - count)));
+    WriteRegister(Destination(word), value);
+    return {};
+}
+
+Status Translator::MultiplyHalfWords(std::uint64_t word) {
+    constexpr auto operands = kDestination | kSourceA | kSourceB | Field(35, 3) | Field(39, 8) |
+                              Field(48, 5) | Field(53, 1);
+    const auto mode = static_cast<unsigned>((word >> 50) & 7);
+    if (!Matches(word, UINT64_C(0x5b00000000070000), operands) || (mode > 2 && mode != 4)) {
+        return Fail(Errc::kUnsupported, "unsupported Maxwell XMAD modifiers");
+    }
+    const auto a = ReadRegister(SourceA(word));
+    const auto b = ReadRegister((word >> 20) & 255);
+    auto c = ReadRegister((word >> 39) & 255);
+    if (!a || !b || !c) {
+        return Fail(Errc::kCorrupt, "Maxwell XMAD reads an undefined register");
+    }
+    const auto half = [&](Id bits, bool high, bool is_signed) {
+        const auto value = NewId();
+        const auto type = is_signed ? int_ : uint_;
+        Emit(body_, is_signed ? Op::kBitFieldSExtract : Op::kBitFieldUExtract,
+             {type, value, is_signed ? Bitcast(int_, bits) : bits, Constant(high ? 16 : 0), Constant(16)});
+        return is_signed ? Bitcast(uint_, value) : value;
+    };
+    auto product = Binary(Op::kIMul, uint_, half(a, (word >> 53) & 1, (word >> 48) & 1),
+                          half(b, (word >> 35) & 1, (word >> 49) & 1));
+    const auto high_b = Binary(Op::kShiftLeftLogical, uint_, b, Constant(16));
+    if (word & Field(36, 1)) {
+        product = Binary(Op::kShiftLeftLogical, uint_, product, Constant(16));
+    }
+    if (mode == 1 || mode == 2) {
+        c = half(c, mode == 2, false);
+    } else if (mode == 4) {
+        c = Binary(Op::kIAdd, uint_, c, high_b);
+    }
+    auto result = Binary(Op::kIAdd, uint_, product, c);
+    if (word & Field(37, 1)) {
+        result = Binary(Op::kBitwiseOr, uint_, half(result, false, false), high_b);
+    }
+    WriteRegister(Destination(word), result);
+    return {};
+}
+
 Status Translator::IntegerAdd(std::uint64_t word) {
     const auto encoding = word & UINT64_C(0xfff8000000000000);
     const bool scaled = (encoding & Field(51, 1)) != 0;
@@ -1320,12 +1384,17 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
     probe.provenance_probe_ = true;
     BIWA_RETURN_IF_ERROR(probe.LowerFlow(graph));
     using Origins = std::array<std::uint8_t, 256>;
+    struct GuardedOrigin {
+        unsigned predicate = kAlways;
+        std::uint8_t value = 0;
+    };
     std::map<Pc, Origins> incoming{{kEntry, {}}};
     std::vector<Pc> pending{kEntry};
     while (!pending.empty()) {
         const auto entry = pending.back();
         pending.pop_back();
         auto origins = incoming.at(entry);
+        std::array<GuardedOrigin, 256> guarded{};
         const auto forward = [&](Pc next) {
             if (next == kExit) {
                 return;
@@ -1362,10 +1431,14 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
             }
             const auto word = (node.word & ~kPredicate) | (kAlways << 16);
             const auto op = word & UINT64_C(0xfff8000000000000);
+            const auto value_under_predicate = [&](unsigned reg) {
+                return pred != kAlways && guarded[reg].predicate == pred ? guarded[reg].value : origins[reg];
+            };
             if (pred != kNever && IsGlobalAccess(word)) {
                 const auto reg = SourceA(word);
-                if (reg < 254 && origins[reg] % 4 == 1 && origins[reg + 1] == origins[reg] + 1) {
-                    buffer_addresses_[pc] = (origins[reg] - 1) / 4;
+                const auto low = value_under_predicate(reg);
+                if (reg < 254 && low % 4 == 1 && value_under_predicate(reg + 1) == low + 1) {
+                    buffer_addresses_[pc] = (low - 1) / 4;
                 } else {
                     buffer_addresses_.erase(pc);
                 }
@@ -1378,15 +1451,25 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
                         origin = static_cast<std::uint8_t>(*member + 1);
                     }
                 } else if (op == UINT64_C(0x5c98000000000000)) {
-                    origin = origins[(word >> 20) & 255];
+                    origin = value_under_predicate((word >> 20) & 255);
                 } else if (op == UINT64_C(0x5c10000000000000)) {
-                    const auto a = origins[SourceA(word)];
-                    const auto b = origins[(word >> 20) & 255];
+                    const auto a = value_under_predicate(SourceA(word));
+                    const auto b = value_under_predicate((word >> 20) & 255);
                     origin = a && b ? 0 : (a | b);
                 }
                 for (auto reg : written->second) {
-                    const auto value = reg == Destination(word) ? origin : 0;
+                    const std::uint8_t value = reg == Destination(word) ? origin : 0;
                     origins[reg] = pred == kAlways || origins[reg] == value ? value : 0;
+                    guarded[reg] = {pred, value};
+                }
+            }
+            // A later predicate write invalidates the path-local proof even if
+            // the later instruction tests the same predicate register number.
+            if (const auto predicates = probe.predicate_writes_.find(pc); predicates != probe.predicate_writes_.end()) {
+                for (auto& origin : guarded) {
+                    if ((origin.predicate & 7) != kAlways && predicates->second.test(origin.predicate & 7)) {
+                        origin = {};
+                    }
                 }
             }
             pc = node.next;
@@ -1412,6 +1495,12 @@ std::optional<Status> Translator::LowerComputeInstruction(std::uint64_t word) {
     if ((word & UINT64_C(0xfef0000000000000)) == UINT64_C(0x3660000000000000) ||
         (word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x5b60000000000000)) {
         return Compare(word, false);
+    }
+    if ((word & UINT64_C(0xfef8000000000000)) == UINT64_C(0x36f8000000000000)) {
+        return ShiftFunnelLeft(word);
+    }
+    if ((word & UINT64_C(0xffc0000000000000)) == UINT64_C(0x5b00000000000000)) {
+        return MultiplyHalfWords(word);
     }
     constexpr auto opcode = UINT64_C(0xfff8000000000000);
     switch (word & opcode) {

@@ -237,6 +237,11 @@ BiwaNsoResult MemoryFault(BiwaNsoContext& context, std::uint64_t address) {
 
 NvnFrame::NvnFrame(FrameMode mode, FramePipeline pipeline) : mode_(mode), pipeline_(pipeline) {}
 
+void NvnFrame::SetOptionalComputeCube(OptionalComputeCube policy) {
+    const std::lock_guard lock(mutex_);
+    optional_compute_cube_ = policy;
+}
+
 template <NvnFrame::Handler handler>
 BiwaNsoResult NvnFrame::Invoke(BiwaCpu* cpu, BiwaNsoContext* context) {
     auto* self = static_cast<NvnFrame*>(context->port_data);
@@ -2397,6 +2402,20 @@ Status NvnFrame::OpenRenderer() {
     return {};
 }
 
+Result<FrameCube> NvnFrame::ZeroCube() {
+    // ID zero is reserved for the renderer. Guest texture IDs start at one.
+    constexpr FrameCube cube{0, {1, 1}, FrameColorFormat::kRgba8, FrameColorFormat::kRgba8,
+        1, 6, 0, 1, 0, {7, 7, 7}, 0, 0, 0, 0, 0};
+    if (!zero_cube_uploaded_) {
+        constexpr std::array<Rgba8, 6> texels{};
+        BIWA_RETURN_IF_ERROR(OpenRenderer());
+        BIWA_RETURN_IF_ERROR(renderer_->UploadCube(cube.texture, cube.extent, cube.format, 1, 6, 0, 0, 6,
+                                                   std::as_bytes(std::span(texels))));
+        zero_cube_uploaded_ = true;
+    }
+    return cube;
+}
+
 template <bool flush>
 BiwaNsoResult NvnFrame::CubeTexels(BiwaCpu& cpu, BiwaNsoContext& context, const Resource& resource) {
     constexpr auto name = flush ? "nvnTextureFlushTexels" : "nvnTextureWriteTexels";
@@ -3168,19 +3187,6 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         job.images[slot] = image.view;
                     }
                 }
-                for (std::size_t slot = 0; slot < job.cubes.size(); ++slot) {
-                    if ((*shader)->cubes[slot]) {
-                        if (!dispatch->cubes[slot]) {
-                            if (const auto handle = dispatch->texture_handles[slot]) {
-                                return Stop("nvnQueueSubmitCommands", std::format(
-                                    "compute cube texture slot {} has unsupported texture/sampler handle {:#x}", slot, *handle));
-                            }
-                            return Stop("nvnQueueSubmitCommands", std::format(
-                                "compute cube texture slot {} has no command-buffer binding", slot));
-                        }
-                        job.cubes[slot] = dispatch->cubes[slot]->view;
-                    }
-                }
                 const bool after_write = std::ranges::any_of(words, [&](const MaxwellUniformWord& word) {
                     const auto& range = dispatch->uniforms[word.slot];
                     return word.offset + 4 <= range.size && overlaps(storage_dirty, range.address + word.offset, 4);
@@ -3251,6 +3257,37 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     job.indexed_constants.resize(range.size & ~3u);
                     if (!job.indexed_constants.empty() && !snapshot(range.address, job.indexed_constants)) {
                         return MemoryFault(context, range.address);
+                    }
+                }
+                for (unsigned slot = 0; slot < job.cubes.size(); ++slot) {
+                    if (!(*shader)->cubes.test(slot)) {
+                        continue;
+                    }
+                    if (dispatch->cubes[slot]) {
+                        job.cubes[slot] = dispatch->cubes[slot]->view;
+                        continue;
+                    }
+                    if (const auto handle = dispatch->texture_handles[slot]) {
+                        return Stop("nvnQueueSubmitCommands", std::format(
+                            "compute cube texture slot {} has unsupported texture/sampler handle {:#x}", slot, *handle));
+                    }
+                    const auto values = std::span(job.constants).subspan(kMaxwellComputeDriverWords);
+                    if (!optional_compute_cube_ ||
+                        !std::ranges::all_of(words, [&](const MaxwellUniformWord& word) {
+                            return word.offset + 4 <= dispatch->uniforms[word.slot].size;
+                        }) || !optional_compute_cube_(dispatch->shader->digest, slot, words, values)) {
+                        return Stop("nvnQueueSubmitCommands", std::format(
+                            "compute cube texture slot {} has no command-buffer binding", slot));
+                    }
+                    auto cube = ZeroCube();
+                    if (!cube) {
+                        failure_ = std::move(cube.error()).WithContext("nvnQueueSubmitCommands");
+                        return BIWA_NSO_HOST_CALLBACK_FAILED;
+                    }
+                    job.cubes[slot] = *cube;
+                    if (context.trace_nvn && context.trace_nvn_calls) {
+                        const auto reason = std::format("Biwa optional zero compute cubemap slot {}", slot);
+                        context.trace_nvn(&cpu, &context, reason.c_str(), nullptr, false);
                     }
                 }
                 for (unsigned slot = 0; slot < job.images.size(); ++slot) {
