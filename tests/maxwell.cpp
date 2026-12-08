@@ -9,6 +9,7 @@
 
 #include "biwa/core/file.h"
 #include "biwa/graphics/maxwell.h"
+#include "support/maxwell_compute.h"
 
 namespace {
 
@@ -27,6 +28,33 @@ bool HasOpcode(std::span<const std::uint32_t> spirv, unsigned opcode) {
         i += words;
     }
     return false;
+}
+
+bool CheckCompute(const char* dump) {
+    using namespace biwa::graphics;
+    const auto code = std::as_bytes(std::span(biwa::test::kComputeCode));
+    std::array<MaxwellImageFormat, kMaxwellImageSlots> formats{};
+    formats[0] = formats[1] = MaxwellImageFormat::kRgba8Unorm;
+    const auto shader = TranslateMaxwellCompute(code, biwa::test::kComputeLayout, formats);
+    if (!shader) {
+        std::cerr << shader.error() << '\n';
+        return false;
+    }
+    if (shader->stage != ShaderStage::kCompute || !shader->compute || !shader->images[0].read ||
+        !shader->images[1].write || !shader->images[1].query || !HasOpcode(shader->spirv, 98) ||
+        !HasOpcode(shader->spirv, 99) || !HasOpcode(shader->spirv, 224)) {
+        return false;
+    }
+    formats[1] = MaxwellImageFormat::kUnbound;
+    if (TranslateMaxwellCompute(code, biwa::test::kComputeLayout, formats)) {
+        return false;
+    }
+    auto invalid_layout = biwa::test::kComputeLayout;
+    invalid_layout.local_size[2] = 0;
+    if (TranslateMaxwellCompute(code, invalid_layout, formats)) {
+        return false;
+    }
+    return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
 }
 
 bool CheckForwardBranch(std::span<const std::byte> header) {
@@ -155,11 +183,12 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5) {
+    if (argc != 3 && argc != 5 && argc != 6) {
         return 2;
     }
-    if (!Check(argv[1], ShaderStage::kVertex, argc == 5 ? argv[3] : nullptr) ||
-        !Check(argv[2], ShaderStage::kFragment, argc == 5 ? argv[4] : nullptr)) {
+    if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
+        !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
+        !CheckCompute(argc == 6 ? argv[5] : nullptr)) {
         std::cerr << "Maxwell translation, driver reflection, or malformed stage validation failed\n";
         return 1;
     }

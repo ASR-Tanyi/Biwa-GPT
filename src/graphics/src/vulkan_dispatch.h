@@ -106,12 +106,14 @@ struct VulkanLibrary {
     F(AllocateDescriptorSets)    \
     F(UpdateDescriptorSets)      \
     F(CreateGraphicsPipelines)   \
+    F(CreateComputePipelines)    \
     F(DestroyPipeline)           \
     F(CmdBeginRendering)         \
     F(CmdEndRendering)           \
     F(CmdClearAttachments)       \
     F(CmdBindPipeline)           \
     F(CmdBindDescriptorSets)     \
+    F(CmdDispatch)               \
     F(CmdSetViewport)            \
     F(CmdSetScissor)             \
     F(CmdSetBlendConstants)      \

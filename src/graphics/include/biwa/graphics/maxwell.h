@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -13,12 +14,31 @@
 
 namespace biwa::graphics {
 
-// These indices are also the Vulkan bindings for the two stage uniforms.
-enum class ShaderStage : std::uint32_t { kVertex = 0, kFragment = 1 };
+// Compute uses a separate Vulkan pipeline layout.
+enum class ShaderStage : std::uint32_t { kVertex = 0, kFragment = 1, kCompute = 2 };
 
 inline constexpr unsigned kMaxwellUniformSlots = 14;
 inline constexpr unsigned kMaxwellUniformBytes = 64 * 1024;
 inline constexpr unsigned kMaxwellVaryingComponents = 32 * 4;
+inline constexpr unsigned kMaxwellImageSlots = 8;
+inline constexpr unsigned kMaxwellComputeDriverWords = 2 + kMaxwellImageSlots;
+inline constexpr unsigned kMaxwellComputeConstantsBinding = 2;
+inline constexpr unsigned kMaxwellComputeIndexedBinding = 4;
+inline constexpr unsigned kMaxwellStorageImageBinding = 8;
+
+enum class MaxwellImageFormat : std::uint8_t { kUnbound, kRgba32Float, kR32Float, kRgba8Unorm, kR8Unorm };
+
+struct MaxwellComputeLayout {
+    std::array<std::uint32_t, 3> local_size;
+    std::uint32_t shared_bytes;
+};
+
+struct MaxwellImageAccess {
+    bool read = false;
+    bool write = false;
+    bool query = false;
+    [[nodiscard]] bool used() const { return read || write || query; }
+};
 
 struct MaxwellUniformWord {
     std::uint32_t slot;
@@ -34,6 +54,8 @@ struct MaxwellShader {
     std::vector<MaxwellUniformWord> uniform_words{};
     std::optional<unsigned> indexed_uniform_slot{};
     std::bitset<kMaxwellVaryingComponents> varyings{};
+    std::optional<MaxwellComputeLayout> compute;
+    std::array<MaxwellImageAccess, kMaxwellImageSlots> images{};
 };
 
 struct DriverConstants {
@@ -53,5 +75,9 @@ Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image);
 // Reports unsupported stages, instructions, and resource accesses at translation time.
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        std::span<const std::byte> constants = {});
+
+// Compute programs contain scheduled instructions without a graphics program header.
+Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,
+    const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, std::span<const std::byte> constants = {});
 
 }  // namespace biwa::graphics

@@ -30,6 +30,8 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kRgba8Srgb: return kColorFormats[1];
         case FrameColorFormat::kR11G11B10Float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
         case FrameColorFormat::kR8Unorm: return VK_FORMAT_R8_UNORM;
+        case FrameColorFormat::kR32Float: return VK_FORMAT_R32_SFLOAT;
+        case FrameColorFormat::kRgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
     return VK_FORMAT_UNDEFINED;
 }
@@ -121,6 +123,7 @@ struct ImageAllocation {
     VkImageType type = VK_IMAGE_TYPE_2D;
     std::uint32_t depth = 1;
     VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::map<ImageViewKey, VkImageView> views;
@@ -134,6 +137,19 @@ struct BufferAllocation {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
     bool coherent = false;
+};
+
+struct ComputePipeline {
+    VkDescriptorSetLayout descriptors = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline handle = VK_NULL_HANDLE;
+};
+
+struct PreparedDispatch {
+    const ComputePipeline* pipeline = nullptr;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    struct ImageUse { ImageAllocation* image; VkAccessFlags access; };
+    std::vector<ImageUse> images;
 };
 
 struct DeviceChoice {
@@ -231,6 +247,12 @@ struct VulkanFrame::Impl {
     Status UploadVolume(std::uint64_t key, FrameExtent extent, std::uint32_t slices,
                         std::span<const std::byte> rgba8);
     Status CreateDrawLayout();
+    Result<const ComputePipeline*> ComputeProgram(const std::shared_ptr<const MaxwellShader>& shader);
+    void ReleaseComputePipeline(ComputePipeline& pipeline);
+    struct ComputeBatch;
+    Result<PreparedDispatch> PrepareDispatch(const FrameDispatch& dispatch, ComputeBatch& batch,
+                                             std::set<const ImageAllocation*>& written);
+    void RecordDispatch(const FrameDispatch& command, const PreparedDispatch& prepared);
     Status UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
     Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format);
     Result<VkImageView> View(ImageAllocation& image, ImageViewKey key);
@@ -288,6 +310,7 @@ struct VulkanFrame::Impl {
     VkPhysicalDeviceLimits limits{};
     VkBool32 depth_clamp_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
+    VkBool32 storage_formats_supported = VK_FALSE;
     std::map<std::uint64_t, ImageAllocation> images;
     BufferAllocation readback;
     BufferAllocation vertex_upload;
@@ -302,6 +325,7 @@ struct VulkanFrame::Impl {
     VkDescriptorSet driver_set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     std::vector<DrawPipeline> pipelines;
+    std::map<std::shared_ptr<const MaxwellShader>, ComputePipeline, std::owner_less<>> compute_pipelines;
 #ifdef _WIN32
     std::map<std::uint64_t, Display> displays;
     std::uint64_t last_display = 0;
@@ -313,6 +337,9 @@ VulkanFrame::Impl::~Impl() {
         vk.DeviceWaitIdle(device);
         for (const auto& pipeline : pipelines) {
             vk.DestroyPipeline(device, pipeline.handle, nullptr);
+        }
+        for (auto& [shader, pipeline] : compute_pipelines) {
+            ReleaseComputePipeline(pipeline);
         }
         if (pipeline_layout) {
             vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -413,19 +440,14 @@ Status VulkanFrame::Impl::ChooseDevice() {
             default_extent.height > properties.limits.maxImageDimension2D) {
             continue;
         }
-        VkBool32 can_clamp_depth = VK_FALSE, can_clamp_bias = VK_FALSE;
-        if (draw_enabled) {
-            VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
-            dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
-            VkPhysicalDeviceFeatures2 features{};
-            features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-            features.pNext = &dynamic;
-            vk.GetPhysicalDeviceFeatures2(candidate, &features);
-            if (!dynamic.dynamicRendering) {
-                continue;
-            }
-            can_clamp_depth = features.features.depthClamp;
-            can_clamp_bias = features.features.depthBiasClamp;
+        VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
+        dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        VkPhysicalDeviceFeatures2 features{};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &dynamic;
+        vk.GetPhysicalDeviceFeatures2(candidate, &features);
+        if (draw_enabled && !dynamic.dynamicRendering) {
+            continue;
         }
         const bool discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         if (choice.device && (choice.discrete || !discrete)) {
@@ -452,7 +474,8 @@ Status VulkanFrame::Impl::ChooseDevice() {
         std::vector<VkQueueFamilyProperties> families(count);
         vk.GetPhysicalDeviceQueueFamilyProperties(candidate, &count, families.data());
         for (std::uint32_t i = 0; i < count; ++i) {
-            if (families[i].queueCount == 0 || !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            constexpr auto required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if (families[i].queueCount == 0 || (families[i].queueFlags & required) != required) {
                 continue;
             }
 #ifdef _WIN32
@@ -462,8 +485,9 @@ Status VulkanFrame::Impl::ChooseDevice() {
 #endif
             choice = {candidate, i, discrete};
             limits = properties.limits;
-            depth_clamp_supported = can_clamp_depth;
-            bias_clamp_supported = can_clamp_bias;
+            depth_clamp_supported = features.features.depthClamp;
+            bias_clamp_supported = features.features.depthBiasClamp;
+            storage_formats_supported = features.features.shaderStorageImageExtendedFormats;
             break;
         }
     }
@@ -486,13 +510,14 @@ Status VulkanFrame::Impl::CreateDevice() {
     info.pQueueCreateInfos = &family;
     VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
     VkPhysicalDeviceFeatures features{};
+    features.shaderStorageImageExtendedFormats = storage_formats_supported;
+    info.pEnabledFeatures = &features;
     if (draw_enabled) {
         dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
         dynamic.dynamicRendering = VK_TRUE;
         info.pNext = &dynamic;
         features.depthClamp = depth_clamp_supported;
         features.depthBiasClamp = bias_clamp_supported;
-        info.pEnabledFeatures = &features;
     }
 #ifdef _WIN32
     const char* extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
@@ -677,12 +702,27 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                    (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT |
                     (draw_enabled && !volume ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0));
+    if (!depth) {
+        auto storage_features = properties.optimalTilingFeatures;
+        if (format == VK_FORMAT_R8G8B8A8_SRGB) {
+            VkFormatProperties unorm{};
+            vk.GetPhysicalDeviceFormatProperties(choice.device, VK_FORMAT_R8G8B8A8_UNORM, &unorm);
+            storage_features = unorm.optimalTilingFeatures;
+            if (storage_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
+                target.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            }
+        }
+        if (storage_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
+            target.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+    }
     target.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     target.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     image.extent = {extent.width, extent.height};
     image.type = type;
     image.depth = slices;
     image.format = format;
+    image.usage = target.usage;
     if (depth) {
         image.aspect = kDepthAspect;
     }
@@ -771,6 +811,12 @@ Result<VkImageView> VulkanFrame::Impl::View(ImageAllocation& image, ImageViewKey
     }
     VkImageViewCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    VkImageViewUsageCreateInfo usage{};
+    if (key.format == VK_FORMAT_R8G8B8A8_SRGB && (image.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        usage.usage = image.usage & ~VK_IMAGE_USAGE_STORAGE_BIT;
+        info.pNext = &usage;
+    }
     info.image = image.image;
     info.viewType = image.type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     info.format = key.format;
@@ -807,6 +853,241 @@ Status VulkanFrame::Impl::CreateDrawLayout() {
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &driver_layout;
     return VkCheck(vk.CreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout");
+}
+
+struct VulkanFrame::Impl::ComputeBatch {
+    explicit ComputeBatch(Impl& owner) : owner(owner) {}
+    ~ComputeBatch() {
+        if (pool) {
+            owner.vk.DestroyDescriptorPool(owner.device, pool, nullptr);
+        }
+        owner.ReleaseBuffer(uniforms);
+    }
+
+    Status Prepare(std::span<const FrameCommand> work) {
+        std::vector<std::byte> data;
+        std::uint64_t image_count = 0, uniform_count = 0;
+        const auto alignment = std::max<VkDeviceSize>(1, owner.limits.minUniformBufferOffsetAlignment);
+        const auto append = [&](std::span<const std::byte> input, std::size_t range) {
+            const auto offset = (data.size() + alignment - 1) & ~(alignment - 1);
+            data.resize(offset + range);
+            std::copy(input.begin(), input.end(), data.begin() + offset);
+            return offset;
+        };
+        for (const auto& entry : work) {
+            const auto* dispatch = std::get_if<FrameDispatch>(&entry);
+            if (!dispatch) {
+                continue;
+            }
+            const auto bytes = std::as_bytes(std::span(dispatch->constants));
+            if (!dispatch->shader || !dispatch->shader->compute || dispatch->shader->stage != ShaderStage::kCompute ||
+                dispatch->constants.size() != kMaxwellComputeDriverWords + dispatch->shader->uniform_words.size() ||
+                bytes.size() > owner.limits.maxUniformBufferRange ||
+                dispatch->indexed_constants.size() > kMaxwellUniformBytes) {
+                return Fail(Errc::kInvalidArgument, "invalid compute shader or constant buffer range");
+            }
+            auto& offsets = spans[dispatch];
+            offsets[0] = {VK_NULL_HANDLE, append(bytes, bytes.size()), bytes.size()};
+            ++uniform_count;
+            if (dispatch->shader->indexed_uniform_slot) {
+                if (kMaxwellUniformBytes > owner.limits.maxUniformBufferRange) {
+                    return Fail(Errc::kUnsupported, "indexed compute constants exceed the Vulkan uniform range");
+                }
+                offsets[1] = {VK_NULL_HANDLE, append(dispatch->indexed_constants, kMaxwellUniformBytes),
+                              kMaxwellUniformBytes};
+                ++uniform_count;
+            }
+            image_count += std::ranges::count_if(dispatch->shader->images, [](const MaxwellImageAccess& access) {
+                return access.used();
+            });
+        }
+        if (spans.empty()) {
+            return {};
+        }
+        if (image_count > UINT32_MAX || uniform_count > UINT32_MAX) {
+            return Fail(Errc::kInvalidArgument, "compute submission exceeds Vulkan descriptor counts");
+        }
+        BIWA_RETURN_IF_ERROR(owner.CreateBuffer(uniforms, data.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        BIWA_RETURN_IF_ERROR(owner.WriteBuffer(uniforms, data));
+        const std::array sizes{
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<std::uint32_t>(uniform_count)},
+            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<std::uint32_t>(image_count)},
+        };
+        const VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+            static_cast<std::uint32_t>(spans.size()), image_count ? 2u : 1u, sizes.data()};
+        return VkCheck(owner.vk.CreateDescriptorPool(owner.device, &info, nullptr, &pool), "create compute descriptor pool");
+    }
+
+    Impl& owner;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    BufferAllocation uniforms;
+    std::map<const FrameDispatch*, std::array<VkDescriptorBufferInfo, 2>> spans;
+};
+
+void VulkanFrame::Impl::ReleaseComputePipeline(ComputePipeline& pipeline) {
+    if (pipeline.handle) {
+        vk.DestroyPipeline(device, pipeline.handle, nullptr);
+    }
+    if (pipeline.layout) {
+        vk.DestroyPipelineLayout(device, pipeline.layout, nullptr);
+    }
+    if (pipeline.descriptors) {
+        vk.DestroyDescriptorSetLayout(device, pipeline.descriptors, nullptr);
+    }
+}
+
+Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shared_ptr<const MaxwellShader>& shader) {
+    const auto [entry, inserted] = compute_pipelines.try_emplace(shader);
+    auto& pipeline = entry->second;
+    if (!inserted) {
+        return &pipeline;
+    }
+    auto status = [&]() -> Status {
+        std::vector<VkDescriptorSetLayoutBinding> bindings{
+            {kMaxwellComputeConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        if (shader->indexed_uniform_slot) {
+            bindings.push_back({kMaxwellComputeIndexedBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        unsigned count = 0;
+        for (unsigned i = 0; i < shader->images.size(); ++i) {
+            if (shader->images[i].used()) {
+                ++count;
+                bindings.push_back({kMaxwellStorageImageBinding + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                    VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            }
+        }
+        if (count > limits.maxPerStageDescriptorStorageImages || count > limits.maxDescriptorSetStorageImages) {
+            return Fail(Errc::kUnsupported, "compute storage image count exceeds Vulkan limits");
+        }
+        const VkDescriptorSetLayoutCreateInfo descriptors{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+            static_cast<std::uint32_t>(bindings.size()), bindings.data()};
+        BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateDescriptorSetLayout(device, &descriptors, nullptr, &pipeline.descriptors),
+                                     "create compute descriptor layout"));
+        const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
+                                               1, &pipeline.descriptors, 0, nullptr};
+        BIWA_RETURN_IF_ERROR(VkCheck(vk.CreatePipelineLayout(device, &layout, nullptr, &pipeline.layout),
+                                     "create compute pipeline layout"));
+        const auto module = Shader(shader->spirv);
+        if (!module) {
+            return std::unexpected(module.error());
+        }
+        const VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+            VK_SHADER_STAGE_COMPUTE_BIT, *module, "main", nullptr};
+        const VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                               stage, pipeline.layout, VK_NULL_HANDLE, -1};
+        const auto result = vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline.handle);
+        vk.DestroyShaderModule(device, *module, nullptr);
+        return VkCheck(result, "create Maxwell compute pipeline");
+    }();
+    if (!status) {
+        ReleaseComputePipeline(pipeline);
+        compute_pipelines.erase(entry);
+        return std::unexpected(std::move(status.error()));
+    }
+    return &pipeline;
+}
+
+Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch& dispatch, ComputeBatch& batch,
+                                                            std::set<const ImageAllocation*>& written) {
+    const auto& meta = *dispatch.shader->compute;
+    std::uint64_t invocations = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (dispatch.groups[i] == 0 || dispatch.groups[i] > limits.maxComputeWorkGroupCount[i] ||
+            meta.local_size[i] == 0 || meta.local_size[i] > limits.maxComputeWorkGroupSize[i]) {
+            return Fail(Errc::kUnsupported, "Maxwell compute dimensions exceed Vulkan limits");
+        }
+        invocations *= meta.local_size[i];
+    }
+    if (invocations > limits.maxComputeWorkGroupInvocations || meta.shared_bytes > limits.maxComputeSharedMemorySize) {
+        return Fail(Errc::kUnsupported, "Maxwell compute workgroup resources exceed Vulkan limits");
+    }
+    PreparedDispatch prepared;
+    std::array<VkDescriptorImageInfo, kMaxwellImageSlots> views{};
+    for (unsigned i = 0; i < dispatch.images.size(); ++i) {
+        const auto access = dispatch.shader->images[i];
+        if (!access.used()) {
+            continue;
+        }
+        const auto& image = dispatch.images[i];
+        if (!image) {
+            return Failf(Errc::kInvalidArgument, "compute storage image slot {} is unbound", i);
+        }
+        const auto base = ColorFormat(image->format);
+        const auto format = ColorFormat(image->view_format);
+        VkFormatProperties features{};
+        vk.GetPhysicalDeviceFormatProperties(choice.device, format, &features);
+        if (!(features.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ||
+            (format == VK_FORMAT_R8_UNORM && !storage_formats_supported) ||
+            (base != format && (base != VK_FORMAT_R8G8B8A8_SRGB || format != VK_FORMAT_R8G8B8A8_UNORM))) {
+            return Failf(Errc::kUnsupported, "compute storage image slot {} has an unsupported Vulkan format or view", i);
+        }
+        const auto target = TargetImage(image->texture, image->extent, base, format, false);
+        if (!target) {
+            return std::unexpected(target.error());
+        }
+        auto* allocation = target->image;
+        if (access.read && allocation->layout == VK_IMAGE_LAYOUT_UNDEFINED && !written.contains(allocation)) {
+            return Failf(Errc::kInvalidArgument, "compute storage image slot {} has no initialized contents", i);
+        }
+        const auto view = View(*allocation, {format});
+        if (!view) {
+            return std::unexpected(view.error());
+        }
+        views[i] = {VK_NULL_HANDLE, *view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkAccessFlags flags = (access.read ? VK_ACCESS_SHADER_READ_BIT : 0u) |
+                                    (access.write ? VK_ACCESS_SHADER_WRITE_BIT : 0u);
+        const auto prior = std::ranges::find(prepared.images, allocation, &PreparedDispatch::ImageUse::image);
+        if (prior == prepared.images.end()) {
+            prepared.images.push_back({allocation, flags});
+        } else {
+            prior->access |= flags;
+        }
+    }
+    for (const auto& use : prepared.images) {
+        if (use.access & VK_ACCESS_SHADER_WRITE_BIT) {
+            written.insert(use.image);
+        }
+    }
+    const auto pipeline = ComputeProgram(dispatch.shader);
+    if (!pipeline) {
+        return std::unexpected(pipeline.error());
+    }
+    prepared.pipeline = *pipeline;
+    const VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, batch.pool,
+                                           1, &prepared.pipeline->descriptors};
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.AllocateDescriptorSets(device, &info, &prepared.set), "allocate compute descriptors"));
+    auto buffers = batch.spans.at(&dispatch);
+    std::array<VkWriteDescriptorSet, 2 + kMaxwellImageSlots> writes{};
+    unsigned count = 0;
+    for (unsigned i = 0; i < buffers.size(); ++i) {
+        if (buffers[i].range) {
+            buffers[i].buffer = batch.uniforms.buffer;
+            writes[count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, prepared.set,
+                i ? kMaxwellComputeIndexedBinding : kMaxwellComputeConstantsBinding, 0, 1,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &buffers[i], nullptr};
+        }
+    }
+    for (unsigned i = 0; i < views.size(); ++i) {
+        if (views[i].imageView) {
+            writes[count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, prepared.set,
+                kMaxwellStorageImageBinding + i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &views[i], nullptr, nullptr};
+        }
+    }
+    vk.UpdateDescriptorSets(device, count, writes.data(), 0, nullptr);
+    return prepared;
+}
+
+void VulkanFrame::Impl::RecordDispatch(const FrameDispatch& command, const PreparedDispatch& prepared) {
+    for (const auto& use : prepared.images) {
+        UseImage(*use.image, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, use.access);
+    }
+    vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, prepared.pipeline->handle);
+    vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, prepared.pipeline->layout, 0,
+                             1, &prepared.set, 0, nullptr);
+    vk.CmdDispatch(commands, command.groups[0], command.groups[1], command.groups[2]);
 }
 
 Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws) {
@@ -1590,12 +1871,22 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         ImageAllocation* source;
         ImageAllocation* destination;
     };
-    std::vector<std::variant<PreparedPass, PreparedCopy, FrameAttachment, FrameBarrier>> prepared;
+    std::vector<std::variant<PreparedPass, PreparedCopy, FrameAttachment, FrameBarrier, PreparedDispatch>> prepared;
     prepared.reserve(work.size());
     std::set<const ImageAllocation*> written;
+    ComputeBatch compute(*this);
+    BIWA_RETURN_IF_ERROR(compute.Prepare(work));
     for (const auto& command : work) {
         if (std::holds_alternative<FrameBarrier>(command)) {
             prepared.emplace_back(FrameBarrier{});
+            continue;
+        }
+        if (const auto* dispatch = std::get_if<FrameDispatch>(&command)) {
+            auto job = PrepareDispatch(*dispatch, compute, written);
+            if (!job) {
+                return std::unexpected(std::move(job.error()));
+            }
+            prepared.emplace_back(std::move(*job));
             continue;
         }
         if (const auto* copy = std::get_if<FrameCopy>(&command)) {
@@ -1715,6 +2006,10 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         }
         if (const auto* copy = std::get_if<PreparedCopy>(&prepared[i])) {
             CopyImage(*copy->source, *copy->destination, std::get<FrameCopy>(work[i]));
+            continue;
+        }
+        if (const auto* dispatch = std::get_if<PreparedDispatch>(&prepared[i])) {
+            RecordDispatch(std::get<FrameDispatch>(work[i]), *dispatch);
             continue;
         }
         if (const auto* depth = std::get_if<FrameAttachment>(&prepared[i])) {

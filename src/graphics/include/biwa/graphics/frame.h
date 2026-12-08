@@ -17,7 +17,7 @@ namespace biwa::graphics {
 
 enum class FrameMode { kOffscreen, kWindow };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
-enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm };
+enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
@@ -168,7 +168,23 @@ struct FrameCopy {
 };
 
 struct FrameBarrier {};
-using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier>;
+
+struct FrameStorageImage {
+    std::uint64_t texture;
+    FrameExtent extent;
+    FrameColorFormat format;
+    FrameColorFormat view_format;
+};
+
+struct FrameDispatch {
+    std::array<std::uint32_t, 3> groups;
+    std::shared_ptr<const MaxwellShader> shader;
+    std::array<std::optional<FrameStorageImage>, kMaxwellImageSlots> images{};
+    std::vector<std::uint32_t> constants;
+    std::vector<std::byte> indexed_constants;
+};
+
+using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier, FrameDispatch>;
 
 class VulkanFrame {
    public:
