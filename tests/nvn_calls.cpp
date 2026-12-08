@@ -787,6 +787,65 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     return true;
 }
 
+bool TestHdrBlit() {
+    using namespace biwa::graphics;
+    auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {8, 8});
+    if (!frame) {
+        if (frame.error().code() == biwa::Errc::kNotFound) {
+            return true;
+        }
+        std::cerr << frame.error() << '\n';
+        return false;
+    }
+    constexpr auto hdr = FrameColorFormat::kR11G11B10Float;
+    constexpr FrameExtent source_size{4, 2}, tile_size{2, 2}, output_size{8, 8};
+    constexpr FrameCopyRegion source{1, source_size, hdr, 1, 0, {2, 2}};
+    constexpr FrameCopyRegion destination{3, output_size, hdr, 2, 2, {4, 4}};
+    constexpr FrameCopy readback{{3, output_size, hdr, 0, 0, output_size},
+        {4, output_size, FrameColorFormat::kRgba8, 0, 0, output_size}};
+    const auto expect = [&](std::span<const FrameCommand> commands, bool linear) {
+        if (const auto submit = frame->SubmitCommands(commands, {}, {}); !submit) {
+            std::cerr << submit.error() << '\n';
+            return false;
+        }
+        const auto pixels = frame->PresentTexture(4);
+        if (!pixels) {
+            std::cerr << pixels.error() << '\n';
+            return false;
+        }
+        if (!*pixels) {
+            return false;
+        }
+        const auto center = (*pixels)->center;
+        const bool matching = linear
+            ? center[0] >= 127 && center[0] <= 128 && center[1] == 0 &&
+              center[2] >= 191 && center[2] <= 192 && center[3] == 255
+            : center == Rgba8{255, 255, 0, 255};
+        if (!matching || (*pixels)->corner != Rgba8{0, 255, 0, 255}) {
+            std::cerr << "HDR blit must scale the cropped source and preserve pixels outside the destination\n";
+            return false;
+        }
+        return true;
+    };
+    // The center sample sees one quarter of the 2.0 red texel and three
+    // quarters of blue. Clamping to UNORM before scaling would halve the red.
+    const std::array<FrameCommand, 6> linear{
+        FramePass{1, source_size, hdr, hdr, FrameClearColor{2, 0, 0, 1}},
+        FramePass{2, tile_size, hdr, hdr, FrameClearColor{0, 0, 1, 1}},
+        FramePass{3, output_size, hdr, hdr, FrameClearColor{0, 1, 0, 1}},
+        FrameCopy{{2, tile_size, hdr, 0, 0, tile_size}, {1, source_size, hdr, 2, 0, tile_size}},
+        FrameCopy{.source = source, .destination = destination, .linear = true},
+        readback,
+    };
+    const std::array<FrameCommand, 4> nearest{
+        FramePass{2, tile_size, hdr, hdr, FrameClearColor{1, 1, 0, 1}},
+        FrameCopy{{2, tile_size, hdr, 0, 0, {1, 1}}, {1, source_size, hdr, 1, 0, {1, 1}}},
+        FrameCopy{.source = source, .destination = destination, .flip_x = true, .flip_y = true},
+        readback,
+    };
+    return expect(linear, true) && expect(nearest, false);
+}
+
 bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
     if (!nvn.pixels()) {
         return true;  // The preceding tests already verified the ABI on a host without Vulkan.
@@ -1105,5 +1164,6 @@ int main() {
     }
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
+           TestHdrBlit() &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

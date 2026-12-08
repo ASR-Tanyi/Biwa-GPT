@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "blit_spirv.h"
 #include "position_color_spirv.h"
 #include "vulkan_dispatch.h"
 
@@ -128,6 +129,7 @@ struct ImageAllocation {
     std::uint32_t layers = 1;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageUsageFlags usage = 0;
+    VkFormatFeatureFlags features = 0;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::map<ImageViewKey, VkImageView> views;
@@ -157,6 +159,25 @@ struct PreparedDispatch {
     struct ImageUse { ImageAllocation* image; VkAccessFlags access; VkImageLayout layout; };
     std::vector<ImageUse> images;
 };
+
+struct BlitConstants {
+    std::array<float, 4> uv_bounds;
+    std::uint32_t manual_linear;
+};
+static_assert(sizeof(BlitConstants) == 20);
+
+struct PreparedBlit {
+    ImageAllocation* source;
+    FrameAttachment destination;
+    VkPipeline pipeline;
+    VkDescriptorSet set;
+    bool manual_linear;
+};
+
+bool ExactCopy(const FrameCopy& copy, VkFormat source, VkFormat destination) {
+    return !copy.linear && !copy.flip_x && !copy.flip_y && source == destination &&
+           copy.source.size == copy.destination.size;
+}
 
 struct DeviceChoice {
     VkPhysicalDevice device = VK_NULL_HANDLE;
@@ -287,6 +308,13 @@ struct VulkanFrame::Impl {
     void CopyVertices(std::size_t vertex_bytes) const;
     Status DrawCommands(std::span<const FrameCommand> work, std::span<const std::byte> vertices,
                          std::span<const FrameDraw> draws, std::vector<FrameBufferData>* writes);
+    Status CreateBlitLayout();
+    Result<VkPipeline> BlitPipeline(VkFormat format);
+    Result<VkSampler> BlitSampler(bool linear);
+    struct BlitBatch;
+    Result<PreparedBlit> PrepareBlit(ImageAllocation& source, ImageAllocation& destination, const FrameCopy& copy,
+                                     BlitBatch& batch);
+    void RecordShaderBlit(const PreparedBlit& prepared, const FrameCopy& copy);
     void CopyImage(ImageAllocation& source, ImageAllocation& destination, const FrameCopy& copy);
     Status ValidateDraws(FrameExtent extent, bool has_depth, std::span<const std::byte> vertices,
                          std::span<const FrameDraw> draws) const;
@@ -319,6 +347,7 @@ struct VulkanFrame::Impl {
     VkFence fence = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceLimits limits{};
+    VkBool32 dynamic_rendering_supported = VK_FALSE;
     VkBool32 depth_clamp_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
@@ -335,6 +364,10 @@ struct VulkanFrame::Impl {
     VkDescriptorPool driver_pool = VK_NULL_HANDLE;
     VkDescriptorSet driver_set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout blit_descriptor_layout = VK_NULL_HANDLE;
+    VkPipelineLayout blit_pipeline_layout = VK_NULL_HANDLE;
+    std::array<VkSampler, 2> blit_samplers{};
+    std::map<VkFormat, VkPipeline> blit_pipelines;
     std::vector<DrawPipeline> pipelines;
     std::map<std::shared_ptr<const MaxwellShader>, ComputePipeline, std::owner_less<>> compute_pipelines;
 #ifdef _WIN32
@@ -351,6 +384,20 @@ VulkanFrame::Impl::~Impl() {
         }
         for (auto& [shader, pipeline] : compute_pipelines) {
             ReleaseComputePipeline(pipeline);
+        }
+        for (const auto& [format, pipeline] : blit_pipelines) {
+            vk.DestroyPipeline(device, pipeline, nullptr);
+        }
+        for (const auto sampler : blit_samplers) {
+            if (sampler) {
+                vk.DestroySampler(device, sampler, nullptr);
+            }
+        }
+        if (blit_pipeline_layout) {
+            vk.DestroyPipelineLayout(device, blit_pipeline_layout, nullptr);
+        }
+        if (blit_descriptor_layout) {
+            vk.DestroyDescriptorSetLayout(device, blit_descriptor_layout, nullptr);
         }
         if (pipeline_layout) {
             vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -496,6 +543,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
 #endif
             choice = {candidate, i, discrete};
             limits = properties.limits;
+            dynamic_rendering_supported = dynamic.dynamicRendering;
             depth_clamp_supported = features.features.depthClamp;
             bias_clamp_supported = features.features.depthBiasClamp;
             storage_formats_supported = features.features.shaderStorageImageExtendedFormats;
@@ -523,10 +571,12 @@ Status VulkanFrame::Impl::CreateDevice() {
     VkPhysicalDeviceFeatures features{};
     features.shaderStorageImageExtendedFormats = storage_formats_supported;
     info.pEnabledFeatures = &features;
-    if (draw_enabled) {
+    if (dynamic_rendering_supported) {
         dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
         dynamic.dynamicRendering = VK_TRUE;
         info.pNext = &dynamic;
+    }
+    if (draw_enabled) {
         features.depthClamp = depth_clamp_supported;
         features.depthBiasClamp = bias_clamp_supported;
     }
@@ -719,7 +769,9 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     target.tiling = VK_IMAGE_TILING_OPTIMAL;
     target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                    (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT |
-                    (draw_enabled && !volume ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0));
+                    (!volume && dynamic_rendering_supported &&
+                     (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
+                        ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0));
     if (!depth) {
         auto storage_features = properties.optimalTilingFeatures;
         if (format == VK_FORMAT_R8G8B8A8_SRGB) {
@@ -743,6 +795,7 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     image.layers = layers;
     image.format = format;
     image.usage = target.usage;
+    image.features = properties.optimalTilingFeatures;
     if (depth) {
         image.aspect = kDepthAspect;
     }
@@ -2193,6 +2246,233 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
     return {};
 }
 
+struct VulkanFrame::Impl::BlitBatch {
+    explicit BlitBatch(Impl& owner, std::span<const FrameCommand> work) : owner(owner), work(work) {}
+    ~BlitBatch() {
+        if (pool) {
+            owner.vk.DestroyDescriptorPool(owner.device, pool, nullptr);
+        }
+    }
+
+    Result<VkDescriptorSet> Allocate() {
+        if (!pool) {
+            const auto copies = std::ranges::count_if(work, [](const FrameCommand& command) {
+                return std::holds_alternative<FrameCopy>(command);
+            });
+            if (static_cast<std::uint64_t>(copies) > UINT32_MAX) {
+                return Fail(Errc::kInvalidArgument, "too many copies in a Vulkan submission");
+            }
+            const auto count = static_cast<std::uint32_t>(copies);
+            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count};
+            const VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, count, 1, &size};
+            BIWA_RETURN_IF_ERROR(VkCheck(owner.vk.CreateDescriptorPool(owner.device, &info, nullptr, &pool),
+                                        "create shader blit descriptor pool"));
+        }
+        const VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+                                               pool, 1, &owner.blit_descriptor_layout};
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        BIWA_RETURN_IF_ERROR(VkCheck(owner.vk.AllocateDescriptorSets(owner.device, &info, &set),
+                                    "allocate shader blit descriptor"));
+        return set;
+    }
+
+    Impl& owner;
+    std::span<const FrameCommand> work;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+};
+
+Status VulkanFrame::Impl::CreateBlitLayout() {
+    if (blit_pipeline_layout) {
+        return {};
+    }
+    const VkDescriptorSetLayoutBinding sampler{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutCreateInfo descriptors{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                                       1, &sampler};
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateDescriptorSetLayout(device, &descriptors, nullptr, &blit_descriptor_layout),
+                                "create shader blit descriptor layout"));
+    const VkPushConstantRange constants{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(BlitConstants)};
+    const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
+                                            1, &blit_descriptor_layout, 1, &constants};
+    return VkCheck(vk.CreatePipelineLayout(device, &layout, nullptr, &blit_pipeline_layout), "create shader blit layout");
+}
+
+Result<VkPipeline> VulkanFrame::Impl::BlitPipeline(VkFormat format) {
+    if (const auto cached = blit_pipelines.find(format); cached != blit_pipelines.end()) {
+        return cached->second;
+    }
+    BIWA_RETURN_IF_ERROR(CreateBlitLayout());
+    auto vertex = Shader(kBlitVertex);
+    if (!vertex) {
+        return std::unexpected(vertex.error());
+    }
+    auto fragment = Shader(kBlitFragment);
+    if (!fragment) {
+        vk.DestroyShaderModule(device, *vertex, nullptr);
+        return std::unexpected(fragment.error());
+    }
+    const std::array stages{
+        VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                       VK_SHADER_STAGE_VERTEX_BIT, *vertex, "main", nullptr},
+        VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                       VK_SHADER_STAGE_FRAGMENT_BIT, *fragment, "main", nullptr},
+    };
+    const VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                          nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.lineWidth = 1.0f;
+    const VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                      nullptr, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+    constexpr std::array states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
+                                                    static_cast<std::uint32_t>(states.size()), states.data()};
+    VkPipelineRenderingCreateInfo rendering{};
+    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &format;
+    VkGraphicsPipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    info.pNext = &rendering;
+    info.stageCount = stages.size();
+    info.pStages = stages.data();
+    info.pVertexInputState = &input;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &samples;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = blit_pipeline_layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    auto created = VkCheck(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
+                           "create shader blit pipeline");
+    vk.DestroyShaderModule(device, *fragment, nullptr);
+    vk.DestroyShaderModule(device, *vertex, nullptr);
+    BIWA_RETURN_IF_ERROR(created);
+    blit_pipelines.emplace(format, pipeline);
+    return pipeline;
+}
+
+Result<VkSampler> VulkanFrame::Impl::BlitSampler(bool linear) {
+    auto& sampler = blit_samplers[linear];
+    if (!sampler) {
+        VkSamplerCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        info.minFilter = info.magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateSampler(device, &info, nullptr, &sampler), "create shader blit sampler"));
+    }
+    return sampler;
+}
+
+Result<PreparedBlit> VulkanFrame::Impl::PrepareBlit(ImageAllocation& source, ImageAllocation& destination,
+                                                    const FrameCopy& copy, BlitBatch& batch) {
+    if (source.aspect != VK_IMAGE_ASPECT_COLOR_BIT || destination.aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !(source.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(destination.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        return Failf(Errc::kUnsupported,
+            "Vulkan device cannot blit with {} filtering from format {} ({}x{}, features {:#x}) "
+            "to format {} ({}x{}, features {:#x}). Shader fallback requires a sampled color source and renderable color destination",
+            copy.linear ? "linear" : "nearest", static_cast<int>(source.format),
+            copy.source.size.width, copy.source.size.height, source.features,
+            static_cast<int>(destination.format), copy.destination.size.width, copy.destination.size.height,
+            destination.features);
+    }
+    const auto& target = copy.destination;
+    if (target.extent.width > limits.maxFramebufferWidth || target.extent.height > limits.maxFramebufferHeight ||
+        target.size.width > limits.maxViewportDimensions[0] || target.size.height > limits.maxViewportDimensions[1] ||
+        static_cast<float>(target.x + target.size.width) > limits.viewportBoundsRange[1] ||
+        static_cast<float>(target.y + target.size.height) > limits.viewportBoundsRange[1]) {
+        return Fail(Errc::kUnsupported, "shader blit rectangle exceeds the device framebuffer or viewport limits");
+    }
+    const bool manual = copy.linear && !(source.features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    const auto pipeline = BlitPipeline(destination.format);
+    if (!pipeline) {
+        return std::unexpected(pipeline.error());
+    }
+    const auto sampling = BlitSampler(copy.linear && !manual);
+    if (!sampling) {
+        return std::unexpected(sampling.error());
+    }
+    const auto from = View(source, {source.format});
+    if (!from) {
+        return std::unexpected(from.error());
+    }
+    const auto to = View(destination, {destination.format});
+    if (!to) {
+        return std::unexpected(to.error());
+    }
+    const auto set = batch.Allocate();
+    if (!set) {
+        return std::unexpected(set.error());
+    }
+    const VkDescriptorImageInfo image{*sampling, *from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, *set, 0, 0, 1,
+                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image, nullptr, nullptr};
+    vk.UpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    return PreparedBlit{&source, {&destination, *to, destination.extent}, *pipeline, *set, manual};
+}
+
+void VulkanFrame::Impl::RecordShaderBlit(const PreparedBlit& prepared, const FrameCopy& copy) {
+    const auto& src = copy.source;
+    const auto& dst = copy.destination;
+    const bool full = dst.x == 0 && dst.y == 0 && dst.size == dst.extent;
+    auto& source = *prepared.source;
+    auto& destination = *prepared.destination.image;
+    UseImage(source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+             VK_ACCESS_SHADER_READ_BIT);
+    UseImage(destination, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | (full ? 0 : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT));
+
+    VkRenderingAttachmentInfo color{};
+    color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color.imageView = prepared.destination.view;
+    color.imageLayout = destination.layout;
+    color.loadOp = full ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{};
+    rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    rendering.renderArea.extent = destination.extent;
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &color;
+    vk.CmdBeginRendering(commands, &rendering);
+
+    const VkViewport viewport{static_cast<float>(dst.x), static_cast<float>(dst.y),
+                              static_cast<float>(dst.size.width), static_cast<float>(dst.size.height), 0.0f, 1.0f};
+    const VkRect2D scissor{{static_cast<std::int32_t>(dst.x), static_cast<std::int32_t>(dst.y)},
+                           {dst.size.width, dst.size.height}};
+    vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, prepared.pipeline);
+    vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, blit_pipeline_layout, 0, 1, &prepared.set, 0, nullptr);
+    vk.CmdSetViewport(commands, 0, 1, &viewport);
+    vk.CmdSetScissor(commands, 0, 1, &scissor);
+    BlitConstants push{{static_cast<float>(src.x) / src.extent.width,
+                        static_cast<float>(src.y) / src.extent.height,
+                        static_cast<float>(src.x + src.size.width) / src.extent.width,
+                        static_cast<float>(src.y + src.size.height) / src.extent.height}, prepared.manual_linear};
+    if (copy.flip_x) {
+        std::swap(push.uv_bounds[0], push.uv_bounds[2]);
+    }
+    if (copy.flip_y) {
+        std::swap(push.uv_bounds[1], push.uv_bounds[3]);
+    }
+    vk.CmdPushConstants(commands, blit_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vk.CmdDraw(commands, 3, 1, 0, 0);
+    vk.CmdEndRendering(commands);
+}
+
 Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::span<const std::byte> vertices,
                                      std::span<const FrameDraw> draws, std::vector<FrameBufferData>* writes) {
     struct PreparedPass {
@@ -2205,10 +2485,11 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         ImageAllocation* source;
         ImageAllocation* destination;
     };
-    std::vector<std::variant<PreparedPass, PreparedCopy, FrameAttachment, FrameBarrier, PreparedDispatch>> prepared;
+    std::vector<std::variant<PreparedPass, PreparedCopy, PreparedBlit, FrameAttachment, FrameBarrier, PreparedDispatch>> prepared;
     prepared.reserve(work.size());
     std::set<ImageAllocation*> written;
     ComputeBatch compute(*this);
+    BlitBatch blit(*this, work);
     BIWA_RETURN_IF_ERROR(compute.Prepare(work));
     if (!compute.dirty_ranges.empty() && !writes) {
         return Fail(Errc::kInvalidArgument, "compute storage writes require a readback destination");
@@ -2254,26 +2535,20 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             if (!source->image->initialized && !written.contains(source->image)) {
                 return Fail(Errc::kUnsupported, "texture copy source has no rendered contents");
             }
-            if (copy->linear || source->image->format != destination->image->format ||
-                copy->source.size != copy->destination.size) {
-                VkFormatProperties from{}, to{};
-                vk.GetPhysicalDeviceFormatProperties(choice.device, source->image->format, &from);
-                vk.GetPhysicalDeviceFormatProperties(choice.device, destination->image->format, &to);
-                const auto required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-                    (copy->linear ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
-                if ((from.optimalTilingFeatures & required) != required ||
-                    !(to.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
-                    return Failf(Errc::kUnsupported,
-                        "Vulkan device cannot blit with {} filtering from format {} ({}x{}, features {:#x}) "
-                        "to format {} ({}x{}, features {:#x})",
-                        copy->linear ? "linear" : "nearest", static_cast<int>(from_format),
-                        copy->source.size.width, copy->source.size.height, from.optimalTilingFeatures,
-                        static_cast<int>(to_format), copy->destination.size.width, copy->destination.size.height,
-                        to.optimalTilingFeatures);
+            const auto source_features = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                (copy->linear ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
+            if (ExactCopy(*copy, from_format, to_format) ||
+                ((source->image->features & source_features) == source_features &&
+                 (destination->image->features & VK_FORMAT_FEATURE_BLIT_DST_BIT))) {
+                prepared.emplace_back(PreparedCopy{source->image, destination->image});
+            } else {
+                auto fallback = PrepareBlit(*source->image, *destination->image, *copy, blit);
+                if (!fallback) {
+                    return std::unexpected(fallback.error());
                 }
+                prepared.emplace_back(*fallback);
             }
             written.insert(destination->image);
-            prepared.emplace_back(PreparedCopy{source->image, destination->image});
             continue;
         }
         if (const auto* clear = std::get_if<FrameDepthClear>(&command)) {
@@ -2352,6 +2627,10 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             CopyImage(*copy->source, *copy->destination, std::get<FrameCopy>(work[i]));
             continue;
         }
+        if (const auto* fallback = std::get_if<PreparedBlit>(&prepared[i])) {
+            RecordShaderBlit(*fallback, std::get<FrameCopy>(work[i]));
+            continue;
+        }
         if (const auto* dispatch = std::get_if<PreparedDispatch>(&prepared[i])) {
             const auto& command = std::get<FrameDispatch>(work[i]);
             RecordDispatch(command, *dispatch);
@@ -2396,7 +2675,10 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         compute.Barrier(begin, end - begin, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                         VK_PIPELINE_STAGE_HOST_BIT);
     }
-    BIWA_RETURN_IF_ERROR(EndAndSubmit());
+    if (auto submitted = EndAndSubmit(); !submitted) {
+        vk.DeviceWaitIdle(device);
+        return submitted;
+    }
     BIWA_RETURN_IF_ERROR(compute.Readback(writes));
     for (auto* image : written) {
         image->initialized = true;
@@ -2413,7 +2695,7 @@ void VulkanFrame::Impl::CopyImage(ImageAllocation& source, ImageAllocation& dest
              VK_ACCESS_TRANSFER_WRITE_BIT);
     const VkOffset3D from{static_cast<std::int32_t>(copy.source.x), static_cast<std::int32_t>(copy.source.y), 0};
     const VkOffset3D to{static_cast<std::int32_t>(copy.destination.x), static_cast<std::int32_t>(copy.destination.y), 0};
-    const bool exact = !copy.linear && source.format == destination.format && copy.source.size == copy.destination.size;
+    const bool exact = ExactCopy(copy, source.format, destination.format);
     for (const auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
         if (!(source.aspect & aspect)) {
             continue;
@@ -2424,12 +2706,18 @@ void VulkanFrame::Impl::CopyImage(ImageAllocation& source, ImageAllocation& dest
             vk.CmdCopyImage(commands, source.image, source.layout, destination.image, destination.layout, 1, &region);
             continue;
         }
-        const VkImageBlit region{
+        VkImageBlit region{
             layers, {from, {from.x + static_cast<std::int32_t>(copy.source.size.width),
                             from.y + static_cast<std::int32_t>(copy.source.size.height), 1}},
             layers, {to, {to.x + static_cast<std::int32_t>(copy.destination.size.width),
                           to.y + static_cast<std::int32_t>(copy.destination.size.height), 1}},
         };
+        if (copy.flip_x) {
+            std::swap(region.srcOffsets[0].x, region.srcOffsets[1].x);
+        }
+        if (copy.flip_y) {
+            std::swap(region.srcOffsets[0].y, region.srcOffsets[1].y);
+        }
         vk.CmdBlitImage(commands, source.image, source.layout, destination.image, destination.layout, 1, &region,
                         copy.linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }

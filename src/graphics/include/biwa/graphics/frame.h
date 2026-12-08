@@ -165,6 +165,8 @@ struct FrameCopy {
     FrameCopyRegion source;
     FrameCopyRegion destination;
     bool linear = false;
+    bool flip_x = false;
+    bool flip_y = false;
 };
 
 struct FrameBarrier {};

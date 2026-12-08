@@ -115,6 +115,7 @@ struct VulkanLibrary {
     F(CmdClearAttachments)       \
     F(CmdBindPipeline)           \
     F(CmdBindDescriptorSets)     \
+    F(CmdPushConstants)         \
     F(CmdDispatch)               \
     F(CmdSetViewport)            \
     F(CmdSetScissor)             \
