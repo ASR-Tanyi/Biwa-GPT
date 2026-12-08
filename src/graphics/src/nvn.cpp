@@ -2495,9 +2495,13 @@ Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, B
                                                        std::uint32_t level, std::uint32_t layer) {
     const auto& builder = texture.builder;
     const auto* pool = FindObject(Object::kPool, builder.storage);
-    if (!pool || (pool->builder.flags & kCpuNoAccess)) {
-        return Failf(Errc::kUnsupported, "sampled GPU texture {} mip {} layer {} has no initialized contents",
-                     texture.id, level, layer);
+    // Packaged allocations can be backed by pre-populated bytes even when the
+    // pool does not expose a CPU mapping. Vulkan has already excluded GPU-written slices.
+    if (!pool || ((pool->builder.flags & kCpuNoAccess) && !texture.packaged.present)) {
+        return Failf(Errc::kUnsupported, "sampled texture {} mip {} layer {} has no initialized contents "
+                     "(format {:#x}, {}x{}, pool flags {:#x}, packaged {})", texture.id, level, layer,
+                     texture.format, texture.extent.width, texture.extent.height,
+                     pool ? pool->builder.flags : 0, texture.packaged.present);
     }
     const auto layout = GuestTextureLayout(builder, texture.packaged);
     if (!layout || level >= texture.levels || layer >= texture.layers) {

@@ -877,7 +877,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto vertex = kResourceStorage, fragment = vertex + 0x1000;
     constexpr auto vertices = kPoolStorage + 0x3000;
     constexpr auto attrib = kMemory + 0x980, stream = kMemory + 0x988;
-    constexpr auto kBcOffset = 0x3400, kGpuOffset = 0x3800;
+    constexpr auto packaged_pool = kMemory + 0xe780, packaged_storage = kResourceStorage + 0x5000;
+    constexpr auto kGpuOffset = 0x3800;
     constexpr std::array<std::uint32_t, 20> vertex_header{
         0x00060461, 0, 0, 0, 0x000ff000, 0, 3, 0, 0, 0, 0, 0, 0x00007000, 0, 0, 0, 0, 0, 0, 0};
     constexpr std::array<std::uint64_t, 8> vertex_code{0, 0xefd8ff800807ff00,
@@ -930,7 +931,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, data + 0xa0, &kTexture, sizeof(kTexture)) ||
         !Write(&memory, data + 0xb0, blue_clear.data(), sizeof(blue_clear)) ||
         !Write(&memory, vertices, triangle.data(), sizeof(triangle)) ||
-        !Write(&memory, kPoolStorage + kBcOffset + 512 + 24, &bc_red, sizeof(bc_red)) ||
+        !Write(&memory, packaged_storage + 512 + 24, &bc_red, sizeof(bc_red)) ||
         !call("nvnMemoryPoolBuilderSetDefaults", {pool_builder}) ||
         !call("nvnMemoryPoolBuilderSetDevice", {pool_builder, kDevice}) ||
         !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x52}) ||
@@ -948,10 +949,14 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kGpuOffset}) ||
         !call("nvnTextureInitialize", {gpu, texture_builder}) ||
+        !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x21}) ||
+        !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, packaged_storage, 0x1000}) ||
+        !call("nvnMemoryPoolInitialize", {packaged_pool, pool_builder}) ||
+        !call("nvnMemoryPoolMap", {packaged_pool}) || cpu.x[0] != 0 ||
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x42}) ||
         !call("nvnTextureBuilderSetLevels", {texture_builder, 2}) ||
         !call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, data + 0x40}) ||
-        !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kBcOffset}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, packaged_pool, 0}) ||
         !call("nvnTextureInitialize", {packaged, texture_builder}) ||
         !call("nvnSamplerBuilderSetDefaults", {sampler_builder}) ||
         !call("nvnSamplerBuilderSetDevice", {sampler_builder, kDevice}) ||
@@ -1271,7 +1276,7 @@ int main() {
         !memory.Map(kSecondStorage, kSecondSize, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead) ||
         !memory.Map(kShaderStorage, 0x5000, GuestAccess::kRead | GuestAccess::kWrite) ||
-        !memory.Map(kResourceStorage, 0x5000, GuestAccess::kRead | GuestAccess::kWrite)) {
+        !memory.Map(kResourceStorage, 0x6000, GuestAccess::kRead | GuestAccess::kWrite)) {
         return 1;
     }
     NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen, biwa::graphics::FramePipeline::kPositionColor);
