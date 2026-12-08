@@ -980,7 +980,8 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
                 return Stop("nvnTextureInitialize", "texture IDs exhausted");
             }
             object.state = std::make_shared<Texture>(Texture{next_texture_id_++, {texture.width, texture.height},
-                                                            texture.format, packaged.present != 0, texture.target});
+                texture.format, packaged.present != 0, texture.target, texture.levels,
+                texture.target == kTexture2DArray ? texture.depth : 1u});
         }
     }
     if constexpr (kind == Object::kWindow) {
@@ -1903,17 +1904,23 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
             }
             const auto& view = descriptor->second.view;
             auto texture = descriptor->second.texture.lock();
-            if (!texture || view.first_level || view.first_layer || view.layers > 1 || view.depth_stencil_mode ||
-                view.swizzle != TextureView::kIdentitySwizzle ||
-                (view.target != TextureView::kInheritTarget && view.target != kTexture2D)) {
+            if (!texture || view.first_level >= texture->levels || view.first_layer >= texture->layers ||
+                view.layers > 1 || view.depth_stencil_mode || view.swizzle != TextureView::kIdentitySwizzle) {
+                continue;
+            }
+            const auto target = view.target == TextureView::kInheritTarget ? texture->target : view.target;
+            if (target != kTexture2D || (texture->target != kTexture2D && texture->target != kTexture2DArray) ||
+                (texture->target == kTexture2DArray && view.layers != 1)) {
                 continue;
             }
             const auto format = view.format ? view.format : texture->format;
-            if (!CompatibleColorView(texture->format, format) || texture->target != kTexture2D) {
+            if (!CompatibleColorView(texture->format, format)) {
                 continue;
             }
             binding.format = StorageImageFormat(format);
-            binding.view = FrameStorageImage{texture->id, texture->extent, ColorFormat(texture->format), ColorFormat(format)};
+            // NVN writable image bindings address the view's first level.
+            binding.view = FrameStorageImage{texture->id, texture->extent, ColorFormat(texture->format), ColorFormat(format),
+                texture->levels, texture->layers, view.first_level, view.first_layer};
             binding.texture = std::move(texture);
         }
     }
@@ -2454,12 +2461,13 @@ BiwaNsoResult NvnFrame::RecordColorClear(BiwaNsoContext& context, Recording& rec
         return MemoryFault(context, address);
     }
     Clear command{.mask = mask};
+    const bool unorm = format == FrameColorFormat::kRgba8 || format == FrameColorFormat::kRgba8Srgb ||
+                       format == FrameColorFormat::kR8Unorm;
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (!std::isfinite(values[i])) {
             return Stop(operation, "non-finite RGBA component");
         }
-        command.color[i] = format == FrameColorFormat::kR11G11B10Float
-            ? values[i] : std::lround(std::clamp(values[i], 0.f, 1.f) * 255.f) / 255.f;
+        command.color[i] = unorm ? std::lround(std::clamp(values[i], 0.f, 1.f) * 255.f) / 255.f : values[i];
     }
     recording.commands.emplace_back(ClearTarget{std::move(texture), format, command});
     return BIWA_NSO_OK;

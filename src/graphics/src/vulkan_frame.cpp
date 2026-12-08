@@ -3,6 +3,7 @@
 #include "biwa/graphics/frame.h"
 
 #include <algorithm>
+#include <bit>
 #include <compare>
 #include <cmath>
 #include <cstring>
@@ -122,11 +123,15 @@ struct ImageAllocation {
     VkExtent2D extent{};
     VkImageType type = VK_IMAGE_TYPE_2D;
     std::uint32_t depth = 1;
+    std::uint32_t levels = 1;
+    std::uint32_t layers = 1;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageUsageFlags usage = 0;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::map<ImageViewKey, VkImageView> views;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> initialized_slices;
+    bool initialized = false;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkAccessFlags access = 0;
@@ -234,9 +239,10 @@ struct VulkanFrame::Impl {
     Status ChooseDevice();
     Status CreateDevice();
     Result<FrameAttachment> TargetImage(std::uint64_t key, FrameExtent extent, VkFormat format, VkFormat view_format,
-                                       bool use_view);
+                                       bool use_view, std::uint32_t levels = 1, std::uint32_t layers = 1);
     Status CreateTargetImage(ImageAllocation& image, FrameExtent extent, VkFormat format,
-                             VkImageType type = VK_IMAGE_TYPE_2D, std::uint32_t slices = 1);
+                             VkImageType type = VK_IMAGE_TYPE_2D, std::uint32_t slices = 1,
+                             std::uint32_t levels = 1, std::uint32_t layers = 1);
     void ReleaseImage(ImageAllocation& image);
     void ReleaseTexture(std::uint64_t key);
     Status CreateBuffer(BufferAllocation& out, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -251,7 +257,7 @@ struct VulkanFrame::Impl {
     void ReleaseComputePipeline(ComputePipeline& pipeline);
     struct ComputeBatch;
     Result<PreparedDispatch> PrepareDispatch(const FrameDispatch& dispatch, ComputeBatch& batch,
-                                             std::set<const ImageAllocation*>& written);
+                                             std::set<ImageAllocation*>& written);
     void RecordDispatch(const FrameDispatch& command, const PreparedDispatch& prepared);
     Status UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
     Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format);
@@ -269,7 +275,8 @@ struct VulkanFrame::Impl {
     void Transition(VkImage target, VkImageLayout before, VkImageLayout after,
                     VkPipelineStageFlags before_stage, VkPipelineStageFlags after_stage,
                     VkAccessFlags before_access, VkAccessFlags after_access,
-                    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) const;
+                    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                    std::uint32_t levels = 1, std::uint32_t layers = 1) const;
     void UseImage(ImageAllocation& target, VkImageLayout layout, VkPipelineStageFlags stage, VkAccessFlags access);
     Status BeginCommands();
     Status EndAndSubmit();
@@ -635,11 +642,12 @@ Status VulkanFrame::Impl::WriteBuffer(const BufferAllocation& buffer, std::span<
 }
 
 Result<FrameAttachment> VulkanFrame::Impl::TargetImage(std::uint64_t key, FrameExtent extent, VkFormat format,
-                                                      VkFormat view_format, bool use_view) {
+                                                      VkFormat view_format, bool use_view,
+                                                      std::uint32_t levels, std::uint32_t layers) {
     const auto [it, inserted] = images.try_emplace(key);
     auto& image = it->second;
     if (inserted) {
-        const auto created = CreateTargetImage(image, extent, format);
+        const auto created = CreateTargetImage(image, extent, format, VK_IMAGE_TYPE_2D, 1, levels, layers);
         if (!created) {
             ReleaseImage(image);
             images.erase(it);
@@ -647,7 +655,7 @@ Result<FrameAttachment> VulkanFrame::Impl::TargetImage(std::uint64_t key, FrameE
         }
     }
     if (image.type != VK_IMAGE_TYPE_2D || image.extent.width != extent.width || image.extent.height != extent.height ||
-        image.format != format) {
+        image.format != format || image.levels != levels || image.layers != layers) {
         return Fail(Errc::kInvalidArgument, "Vulkan texture layout changed without releasing its image");
     }
     FrameAttachment attachment{&image, VK_NULL_HANDLE, image.extent};
@@ -662,11 +670,14 @@ Result<FrameAttachment> VulkanFrame::Impl::TargetImage(std::uint64_t key, FrameE
 }
 
 Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent extent, VkFormat format,
-                                            VkImageType type, std::uint32_t slices) {
+                                            VkImageType type, std::uint32_t slices,
+                                            std::uint32_t levels, std::uint32_t layers) {
     const bool volume = type == VK_IMAGE_TYPE_3D;
     const auto max_extent = volume ? limits.maxImageDimension3D : limits.maxImageDimension2D;
     if (extent.width == 0 || extent.height == 0 || slices == 0 || extent.width > max_extent ||
-        extent.height > max_extent || slices > max_extent) {
+        extent.height > max_extent || slices > max_extent || !layers || layers > limits.maxImageArrayLayers ||
+        !levels || levels > static_cast<unsigned>(std::bit_width(std::max({extent.width, extent.height, slices}))) ||
+        (volume && layers != 1)) {
         return Fail(Errc::kInvalidArgument, "image extent exceeds the Vulkan device limits");
     }
     if (format == VK_FORMAT_UNDEFINED) {
@@ -693,10 +704,13 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
         target.pNext = &formats;
         target.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
+    if (!volume && layers >= 6 && extent.width == extent.height) {
+        target.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    }
     target.format = format;
     target.extent = {extent.width, extent.height, slices};
-    target.mipLevels = 1;
-    target.arrayLayers = 1;
+    target.mipLevels = levels;
+    target.arrayLayers = layers;
     target.samples = VK_SAMPLE_COUNT_1_BIT;
     target.tiling = VK_IMAGE_TILING_OPTIMAL;
     target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -721,6 +735,8 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     image.extent = {extent.width, extent.height};
     image.type = type;
     image.depth = slices;
+    image.levels = levels;
+    image.layers = layers;
     image.format = format;
     image.usage = target.usage;
     if (depth) {
@@ -923,6 +939,7 @@ struct VulkanFrame::Impl::ComputeBatch {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     BufferAllocation uniforms;
     std::map<const FrameDispatch*, std::array<VkDescriptorBufferInfo, 2>> spans;
+    std::map<ImageAllocation*, std::set<std::pair<std::uint32_t, std::uint32_t>>> written_slices;
 };
 
 void VulkanFrame::Impl::ReleaseComputePipeline(ComputePipeline& pipeline) {
@@ -991,7 +1008,7 @@ Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shar
 }
 
 Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch& dispatch, ComputeBatch& batch,
-                                                            std::set<const ImageAllocation*>& written) {
+                                                            std::set<ImageAllocation*>& written) {
     const auto& meta = *dispatch.shader->compute;
     std::uint64_t invocations = 1;
     for (unsigned i = 0; i < 3; ++i) {
@@ -1006,13 +1023,18 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
     }
     PreparedDispatch prepared;
     std::array<VkDescriptorImageInfo, kMaxwellImageSlots> views{};
+    struct SliceWrite {
+        ImageAllocation* image;
+        std::pair<std::uint32_t, std::uint32_t> slice;
+    };
+    std::vector<SliceWrite> writes_to_slices;
     for (unsigned i = 0; i < dispatch.images.size(); ++i) {
         const auto access = dispatch.shader->images[i];
         if (!access.used()) {
             continue;
         }
         const auto& image = dispatch.images[i];
-        if (!image) {
+        if (!image || image->level >= image->levels || image->layer >= image->layers) {
             return Failf(Errc::kInvalidArgument, "compute storage image slot {} is unbound", i);
         }
         const auto base = ColorFormat(image->format);
@@ -1024,15 +1046,21 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
             (base != format && (base != VK_FORMAT_R8G8B8A8_SRGB || format != VK_FORMAT_R8G8B8A8_UNORM))) {
             return Failf(Errc::kUnsupported, "compute storage image slot {} has an unsupported Vulkan format or view", i);
         }
-        const auto target = TargetImage(image->texture, image->extent, base, format, false);
+        const auto target = TargetImage(image->texture, image->extent, base, format, false, image->levels, image->layers);
         if (!target) {
             return std::unexpected(target.error());
         }
         auto* allocation = target->image;
-        if (access.read && allocation->layout == VK_IMAGE_LAYOUT_UNDEFINED && !written.contains(allocation)) {
+        const auto slice = std::pair{image->level, image->layer};
+        const bool layered = image->levels > 1 || image->layers > 1;
+        const auto prior_slices = batch.written_slices.find(allocation);
+        const bool initialized = layered ? allocation->initialized_slices.contains(slice) ||
+            (prior_slices != batch.written_slices.end() && prior_slices->second.contains(slice))
+            : allocation->initialized || written.contains(allocation);
+        if (access.read && !initialized) {
             return Failf(Errc::kInvalidArgument, "compute storage image slot {} has no initialized contents", i);
         }
-        const auto view = View(*allocation, {format});
+        const auto view = View(*allocation, {format, VK_IMAGE_ASPECT_COLOR_BIT, image->level, 1, image->layer, 1});
         if (!view) {
             return std::unexpected(view.error());
         }
@@ -1045,9 +1073,15 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
         } else {
             prior->access |= flags;
         }
+        if (access.write && layered) {
+            writes_to_slices.push_back({allocation, slice});
+        }
+    }
+    for (const auto& [image, slice] : writes_to_slices) {
+        batch.written_slices[image].insert(slice);
     }
     for (const auto& use : prepared.images) {
-        if (use.access & VK_ACCESS_SHADER_WRITE_BIT) {
+        if ((use.access & VK_ACCESS_SHADER_WRITE_BIT) && use.image->levels == 1 && use.image->layers == 1) {
             written.insert(use.image);
         }
     }
@@ -1487,7 +1521,8 @@ void VulkanFrame::Impl::ClearDepth(const FrameAttachment& target, const FrameDep
 
 void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImageLayout after,
                                    VkPipelineStageFlags before_stage, VkPipelineStageFlags after_stage,
-                                   VkAccessFlags before_access, VkAccessFlags after_access, VkImageAspectFlags aspect) const {
+                                   VkAccessFlags before_access, VkAccessFlags after_access, VkImageAspectFlags aspect,
+                                   std::uint32_t levels, std::uint32_t layers) const {
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.srcAccessMask = before_access;
@@ -1497,13 +1532,14 @@ void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImage
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = target;
-    barrier.subresourceRange = {aspect, 0, 1, 0, 1};
+    barrier.subresourceRange = {aspect, 0, levels, 0, layers};
     vk.CmdPipelineBarrier(commands, before_stage, after_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
 void VulkanFrame::Impl::UseImage(ImageAllocation& target, VkImageLayout layout, VkPipelineStageFlags stage,
                                  VkAccessFlags access) {
-    Transition(target.image, target.layout, layout, target.stage, stage, target.access, access, target.aspect);
+    Transition(target.image, target.layout, layout, target.stage, stage, target.access, access,
+               target.aspect, target.levels, target.layers);
     target.layout = layout;
     target.stage = stage;
     target.access = access;
@@ -1866,6 +1902,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         FrameAttachment target;
         std::optional<FrameAttachment> depth;
         std::vector<VkPipeline> pipelines;
+        bool preserve_contents;
     };
     struct PreparedCopy {
         ImageAllocation* source;
@@ -1873,7 +1910,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
     };
     std::vector<std::variant<PreparedPass, PreparedCopy, FrameAttachment, FrameBarrier, PreparedDispatch>> prepared;
     prepared.reserve(work.size());
-    std::set<const ImageAllocation*> written;
+    std::set<ImageAllocation*> written;
     ComputeBatch compute(*this);
     BIWA_RETURN_IF_ERROR(compute.Prepare(work));
     for (const auto& command : work) {
@@ -1914,7 +1951,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             if (!destination) {
                 return std::unexpected(destination.error());
             }
-            if (source->image->layout == VK_IMAGE_LAYOUT_UNDEFINED && !written.contains(source->image)) {
+            if (!source->image->initialized && !written.contains(source->image)) {
                 return Fail(Errc::kUnsupported, "texture copy source has no rendered contents");
             }
             if (copy->linear || source->image->format != destination->image->format ||
@@ -1983,8 +2020,9 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         if (!target) {
             return std::unexpected(target.error());
         }
+        const bool preserve_contents = target->image->initialized || written.contains(target->image);
         written.insert(target->image);
-        prepared.emplace_back(PreparedPass{*target, depth, std::move(*draw_pipelines)});
+        prepared.emplace_back(PreparedPass{*target, depth, std::move(*draw_pipelines), preserve_contents});
     }
     if (prepared.empty()) {
         return {};
@@ -2022,12 +2060,11 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         if (pass.target.view) {
             // Load prior output whenever this pass starts without a clear. An untouched image
             // has undefined contents and uses a discard load instead.
-            const bool undefined = image.layout == VK_IMAGE_LAYOUT_UNDEFINED;
             UseImage(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
             const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
             RecordDraws(pass.target, depth ? &*depth : nullptr, desc.clear, draws.subspan(desc.first_draw, desc.draw_count),
-                        pass.pipelines, desc.first_draw, undefined);
+                        pass.pipelines, desc.first_draw, !pass.preserve_contents);
         } else {
             UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                      VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2036,7 +2073,14 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             vk.CmdClearColorImage(commands, image.image, image.layout, &value, 1, &kColorRange);
         }
     }
-    return EndAndSubmit();
+    BIWA_RETURN_IF_ERROR(EndAndSubmit());
+    for (auto* image : written) {
+        image->initialized = true;
+    }
+    for (auto& [image, slices] : compute.written_slices) {
+        image->initialized_slices.merge(slices);
+    }
+    return {};
 }
 
 void VulkanFrame::Impl::CopyImage(ImageAllocation& source, ImageAllocation& destination, const FrameCopy& copy) {
@@ -2070,7 +2114,7 @@ void VulkanFrame::Impl::CopyImage(ImageAllocation& source, ImageAllocation& dest
 Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64_t key, std::uint64_t window,
                                                                      std::uint32_t count) {
     const auto it = images.find(key);
-    if (it == images.end() || it->second.layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+    if (it == images.end() || !it->second.initialized ||
         std::ranges::find(kColorFormats, it->second.format) == kColorFormats.end()) {
         return Fail(Errc::kInvalidArgument, "presentation requires a rendered RGBA8 image");
     }

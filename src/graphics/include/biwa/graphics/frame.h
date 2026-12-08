@@ -174,6 +174,10 @@ struct FrameStorageImage {
     FrameExtent extent;
     FrameColorFormat format;
     FrameColorFormat view_format;
+    std::uint32_t levels = 1;
+    std::uint32_t layers = 1;
+    std::uint32_t level = 0;
+    std::uint32_t layer = 0;
 };
 
 struct FrameDispatch {

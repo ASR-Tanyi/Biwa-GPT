@@ -792,7 +792,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
     }
     constexpr auto input = kMemory + 0x7300, output = kMemory + 0x7400;
     constexpr auto descriptors = kMemory + 0x7500, command = kMemory + 0x7640;
-    constexpr auto program = kMemory + 0x7800, shader_pool = kMemory + 0x7900;
+    constexpr auto program = kMemory + 0x7800, shader_pool = kMemory + 0x7900, image_pool = kMemory + 0x7a00;
     constexpr auto pool_builder = kMemory + 0x1c0, texture_builder = kMemory + 0x200;
     constexpr auto view = kMemory + 0x3c0, data = kMemory + 0x500;
     constexpr auto control = kShaderStorage + 0x400;
@@ -833,6 +833,9 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x52}) ||
         !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kShaderStorage, 0x1000}) ||
         !call("nvnMemoryPoolInitialize", {shader_pool, pool_builder}) || cpu.x[0] != 1 ||
+        !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x12}) ||
+        !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kShaderStorage + 0x1000, 0x2000}) ||
+        !call("nvnMemoryPoolInitialize", {image_pool, pool_builder}) || cpu.x[0] != 1 ||
         !call("nvnProgramInitialize", {program, kDevice}) || cpu.x[0] != 1 ||
         !call("nvnProgramSetShaders", {program, 1, args}) || cpu.x[0] != 1 ||
         !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
@@ -843,11 +846,17 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x3800}) ||
         !call("nvnTextureInitialize", {input, texture_builder}) || cpu.x[0] != 1 ||
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x38}) ||
-        !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x3a00}) ||
+        !call("nvnTextureBuilderSetTarget", {texture_builder, 4}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 2 * source[3], 2 * source[4]}) ||
+        !call("nvnTextureBuilderSetDepth", {texture_builder, 2}) ||
+        !call("nvnTextureBuilderSetLevels", {texture_builder, 2}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, image_pool, 0}) ||
         !call("nvnTextureInitialize", {output, texture_builder}) || cpu.x[0] != 1 ||
         !call("nvnTexturePoolInitialize", {descriptors, kPool, 0, output_id + 1}) || cpu.x[0] != 1 ||
         !call("nvnTexturePoolRegisterImage", {descriptors, input_id, input, 0}) ||
         !call("nvnTextureViewSetDefaults", {view}) || !call("nvnTextureViewSetFormat", {view, 0x25}) ||
+        !call("nvnTextureViewSetTarget", {view, 1}) || !call("nvnTextureViewSetLayers", {view, 1, 1}) ||
+        !call("nvnTextureViewSetLevels", {view, 1, 1}) ||
         !call("nvnTexturePoolRegisterImage", {descriptors, output_id, output, view}) ||
         !call("nvnCommandBufferInitialize", {command, kDevice}) || cpu.x[0] != 1) {
         return false;
@@ -895,7 +904,7 @@ int main() {
     if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kSecondStorage, kSecondSize, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead) ||
-        !memory.Map(kShaderStorage, 0x1000, GuestAccess::kRead | GuestAccess::kWrite)) {
+        !memory.Map(kShaderStorage, 0x3000, GuestAccess::kRead | GuestAccess::kWrite)) {
         return 1;
     }
     NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen, biwa::graphics::FramePipeline::kPositionColor);

@@ -334,6 +334,8 @@ class NvnFrame {
         std::uint32_t format;
         bool packaged = false;
         std::uint32_t target;
+        std::uint16_t levels;
+        std::uint32_t layers;
         std::optional<KnownClear> uniform_color;
         bool has_contents = false;
     };
