@@ -21,10 +21,17 @@ inline constexpr unsigned kMaxwellUniformSlots = 14;
 inline constexpr unsigned kMaxwellUniformBytes = 64 * 1024;
 inline constexpr unsigned kMaxwellVaryingComponents = 32 * 4;
 inline constexpr unsigned kMaxwellImageSlots = 8;
-inline constexpr unsigned kMaxwellComputeDriverWords = 2 + kMaxwellImageSlots;
+inline constexpr unsigned kMaxwellSampledSlots = 32;
+inline constexpr unsigned kMaxwellStorageSlots = 16;
+// Compute c[0] has 16 UBOs followed by 16 SSBOs.
+inline constexpr unsigned kMaxwellBufferSlots = 2 * kMaxwellStorageSlots;
+inline constexpr unsigned kMaxwellBufferBase = 2 + kMaxwellImageSlots;
+inline constexpr unsigned kMaxwellComputeDriverWords = kMaxwellBufferBase + 4 * kMaxwellBufferSlots;
 inline constexpr unsigned kMaxwellComputeConstantsBinding = 2;
 inline constexpr unsigned kMaxwellComputeIndexedBinding = 4;
 inline constexpr unsigned kMaxwellStorageImageBinding = 8;
+inline constexpr unsigned kMaxwellSampledImageBinding = 16;
+inline constexpr unsigned kMaxwellStorageBufferBinding = 48;
 
 enum class MaxwellImageFormat : std::uint8_t { kUnbound, kRgba32Float, kR32Float, kRgba8Unorm, kR8Unorm };
 
@@ -56,6 +63,8 @@ struct MaxwellShader {
     std::bitset<kMaxwellVaryingComponents> varyings{};
     std::optional<MaxwellComputeLayout> compute;
     std::array<MaxwellImageAccess, kMaxwellImageSlots> images{};
+    std::array<MaxwellImageAccess, kMaxwellBufferSlots> buffers{};
+    std::bitset<kMaxwellSampledSlots> cubes{};
 };
 
 struct DriverConstants {

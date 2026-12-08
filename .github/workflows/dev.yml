@@ -118,10 +118,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           build/tests/biwa_maxwell_test build/tests/maxwell.vert.sph build/tests/maxwell.frag.sph \
-            build/tests/maxwell.vert.spv build/tests/maxwell.frag.spv build/tests/maxwell.comp.spv
+            build/tests/maxwell.vert.spv build/tests/maxwell.frag.spv build/tests/maxwell.comp.spv build/tests/maxwell.resources.spv
           spirv-val --target-env vulkan1.3 build/tests/maxwell.vert.spv
           spirv-val --target-env vulkan1.3 build/tests/maxwell.frag.spv
           spirv-val --target-env vulkan1.3 build/tests/maxwell.comp.spv
+          spirv-val --target-env vulkan1.3 build/tests/maxwell.resources.spv
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:

@@ -77,6 +77,7 @@ struct Graph {
     std::map<Pc, Instruction> instructions;
     std::set<Pc> leaders{kEntry};
     bool dispatch = false;
+    std::map<Pc, std::vector<Pc>> indirect_targets;
 };
 
 inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const std::byte> constants) {
@@ -190,7 +191,9 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
             for (unsigned i = 0; i < count; ++i) {
                 std::uint32_t displacement;
                 std::memcpy(&displacement, constants.data() + load->offset + i * 4, 4);
-                BIWA_RETURN_IF_ERROR(enqueue(SkipSchedule(node.taken + displacement), stack, true));
+                const auto target = SkipSchedule(node.taken + displacement);
+                graph.indirect_targets[pc].push_back(target);
+                BIWA_RETURN_IF_ERROR(enqueue(target, stack, true));
             }
             if (!unconditional) {
                 BIWA_RETURN_IF_ERROR(enqueue(following, stack, true));

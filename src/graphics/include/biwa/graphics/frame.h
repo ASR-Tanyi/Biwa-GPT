@@ -180,12 +180,37 @@ struct FrameStorageImage {
     std::uint32_t layer = 0;
 };
 
+struct FrameBufferData {
+    std::uint64_t address;
+    std::vector<std::byte> bytes;
+};
+
+struct FrameCube {
+    std::uint64_t texture;
+    FrameExtent extent;
+    FrameColorFormat format;
+    FrameColorFormat view_format;
+    std::uint32_t levels;
+    std::uint32_t layers;
+    std::uint32_t first_level;
+    std::uint32_t level_count;
+    std::uint32_t first_layer;
+    std::array<std::uint8_t, 3> wrap;
+    std::uint8_t min_filter;
+    std::uint8_t mag_filter;
+    float min_lod;
+    float max_lod;
+    float bias;
+};
+
 struct FrameDispatch {
     std::array<std::uint32_t, 3> groups;
     std::shared_ptr<const MaxwellShader> shader;
     std::array<std::optional<FrameStorageImage>, kMaxwellImageSlots> images{};
     std::vector<std::uint32_t> constants;
     std::vector<std::byte> indexed_constants;
+    std::array<FrameBufferData, kMaxwellBufferSlots> buffers{};
+    std::array<std::optional<FrameCube>, kMaxwellSampledSlots> cubes{};
 };
 
 using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier, FrameDispatch>;
@@ -211,7 +236,10 @@ class VulkanFrame {
                                                     FrameColorFormat format = FrameColorFormat::kRgba8,
                                                     std::optional<FrameColorFormat> view_format = {});
     Status SubmitCommands(std::span<const FrameCommand> commands, std::span<const std::byte> vertices,
-                           std::span<const FrameDraw> draws);
+                           std::span<const FrameDraw> draws, std::vector<FrameBufferData>* writes = nullptr);
+    Status UploadCube(std::uint64_t texture, FrameExtent extent, FrameColorFormat format, std::uint32_t levels,
+                      std::uint32_t layers, std::uint32_t level, std::uint32_t first_layer,
+                      std::uint32_t count, std::span<const std::byte> rgba8);
     Status UploadVolume(std::uint64_t texture, FrameExtent extent, std::uint32_t depth,
                         std::span<const std::byte> rgba8);
     Result<std::optional<FramePixels>> PresentTexture(std::uint64_t texture, std::uint64_t window = 0,

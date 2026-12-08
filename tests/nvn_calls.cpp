@@ -34,6 +34,7 @@ constexpr std::uint64_t kPoolSize = 0x4000;
 constexpr std::uint64_t kSecondStorage = 0x40000;
 constexpr std::uint64_t kSecondSize = 0x6000;
 constexpr std::uint64_t kShaderStorage = 0x50000;
+constexpr std::uint64_t kResourceStorage = UINT64_C(0x5100000000);
 
 bool Probe(void* state, std::uint64_t address, std::size_t size, bool writable) {
     return static_cast<GuestMemory*>(state)->CanAccess(address, size,
@@ -834,7 +835,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kShaderStorage, 0x1000}) ||
         !call("nvnMemoryPoolInitialize", {shader_pool, pool_builder}) || cpu.x[0] != 1 ||
         !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x12}) ||
-        !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kShaderStorage + 0x1000, 0x2000}) ||
+        !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kShaderStorage + 0x1000, 0x4000}) ||
         !call("nvnMemoryPoolInitialize", {image_pool, pool_builder}) || cpu.x[0] != 1 ||
         !call("nvnProgramInitialize", {program, kDevice}) || cpu.x[0] != 1 ||
         !call("nvnProgramSetShaders", {program, 1, args}) || cpu.x[0] != 1 ||
@@ -852,7 +853,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnTextureBuilderSetLevels", {texture_builder, 2}) ||
         !call("nvnTextureBuilderSetStorage", {texture_builder, image_pool, 0}) ||
         !call("nvnTextureInitialize", {output, texture_builder}) || cpu.x[0] != 1 ||
-        !call("nvnTexturePoolInitialize", {descriptors, kPool, 0, output_id + 1}) || cpu.x[0] != 1 ||
+        !call("nvnTexturePoolInitialize", {descriptors, kPool, 0, output_id + 2}) || cpu.x[0] != 1 ||
         !call("nvnTexturePoolRegisterImage", {descriptors, input_id, input, 0}) ||
         !call("nvnTextureViewSetDefaults", {view}) || !call("nvnTextureViewSetFormat", {view, 0x25}) ||
         !call("nvnTextureViewSetTarget", {view, 1}) || !call("nvnTextureViewSetLayers", {view, 1, 1}) ||
@@ -893,8 +894,104 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         }
         return false;
     }
-    return nvn.pixels() && nvn.pixels()->center == biwa::graphics::Rgba8{255, 0, 255, 255} &&
-                           nvn.pixels()->corner == biwa::graphics::Rgba8{255, 0, 255, 255};
+    if (!nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 0, 255, 255} ||
+        nvn.pixels()->corner != biwa::graphics::Rgba8{255, 0, 255, 255}) {
+        return false;
+    }
+
+    constexpr auto cube = kMemory + 0x7b00, sampler = kMemory + 0x7c00, sampler_pool = kMemory + 0x7d00;
+    constexpr auto storage_pool = kMemory + 0x7e00, sampler_builder = kMemory + 0x280;
+    constexpr auto texels = kMemory + 0x8200;
+    constexpr std::uint64_t cube_offset = 0x1000;
+    constexpr unsigned cube_id = 258, sampler_id = 256;
+    constexpr unsigned cube_width = 4;
+    header[0x704 / 4] = 0x100 + sizeof(biwa::test::kResourcesCode);
+    std::ranges::copy(biwa::test::kResourcesLayout.local_size, header.begin() + 0x748 / 4);
+    header[0x754 / 4] = biwa::test::kResourcesLayout.shared_bytes;
+    if (!Write(&memory, kShaderStorage + 0x100, biwa::test::kResourcesCode.data(), sizeof(biwa::test::kResourcesCode)) ||
+        !Write(&memory, control, header.data(), sizeof(header)) ||
+        !call("nvnProgramInitialize", {program, kDevice}) || cpu.x[0] != 1 ||
+        !call("nvnProgramSetShaders", {program, 1, args}) || cpu.x[0] != 1 ||
+        !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kResourceStorage, 0x4000}) ||
+        !call("nvnMemoryPoolInitialize", {storage_pool, pool_builder}) || cpu.x[0] != 1 ||
+        !call("nvnTextureBuilderSetTarget", {texture_builder, 8}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, cube_width, cube_width}) ||
+        !call("nvnTextureBuilderSetDepth", {texture_builder, 1}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, image_pool, cube_offset}) ||
+        !call("nvnTextureBuilderGetStorageSize", {texture_builder}) || cpu.x[0] != 6 * 1024 ||
+        !call("nvnTextureInitialize", {cube, texture_builder}) || cpu.x[0] != 1 ||
+        !call("nvnSamplerBuilderSetDefaults", {sampler_builder}) ||
+        !call("nvnSamplerBuilderSetDevice", {sampler_builder, kDevice}) ||
+        !call("nvnSamplerBuilderSetMinMagFilter", {sampler_builder, 2, 0}) ||
+        !call("nvnSamplerInitialize", {sampler, sampler_builder}) || cpu.x[0] != 1 ||
+        !call("nvnSamplerPoolInitialize", {sampler_pool, storage_pool, 0x1000, sampler_id + 1}) || cpu.x[0] != 1 ||
+        !call("nvnSamplerPoolRegisterSampler", {sampler_pool, sampler_id, sampler}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, cube_id, cube, 0})) {
+        return false;
+    }
+
+    for (unsigned level = 0; level < 2; ++level) {
+        const auto width = cube_width >> level;
+        const std::array region{0u, 0u, 0u, width, width, 6u};
+        std::array<biwa::graphics::Rgba8, 6 * cube_width * cube_width> colors{};
+        const auto pixels = std::span(colors).first(6 * width * width);
+        for (unsigned face = 0; face < 6; ++face) {
+            const auto red = static_cast<std::uint8_t>(level == 1 && face == 0 ? 255 : face);
+            std::ranges::fill(pixels.subspan(face * width * width, width * width),
+                              biwa::graphics::Rgba8{red, 0, 0, 255});
+        }
+        if (!call("nvnTextureViewSetDefaults", {view}) ||
+            !call("nvnTextureViewSetLevels", {view, level, 1}) ||
+            !Write(&memory, data + 0x10, region.data(), sizeof(region)) ||
+            !Write(&memory, texels, pixels.data(), pixels.size_bytes()) ||
+            !call("nvnTextureWriteTexels", {cube, view, data + 0x10, texels}) ||
+            !call("nvnTextureFlushTexels", {cube, view, data + 0x10})) {
+            return false;
+        }
+        for (unsigned face = 0; face < 6; ++face) {
+            const auto offset = kShaderStorage + 0x1000 + cube_offset + 1024 * face + 512 * level;
+            biwa::graphics::Rgba8 pixel{};
+            if (!Read(&memory, offset, &pixel, sizeof(pixel)) || pixel != pixels[face * width * width]) {
+                std::cerr << "Cube face stride or mip offset is incorrect\n";
+                return false;
+            }
+        }
+    }
+
+    constexpr float initial = 10.f;
+    constexpr std::uint32_t sentinel = 0x12345678;
+    if (!Write(&memory, kResourceStorage + 32, &initial, sizeof(initial)) ||
+        !Write(&memory, kResourceStorage + 64, &sentinel, sizeof(sentinel)) ||
+        !call("nvnCommandBufferBeginRecording", {command}) ||
+        !call("nvnCommandBufferSetTexturePool", {command, descriptors}) ||
+        !call("nvnCommandBufferSetSamplerPool", {command, sampler_pool}) ||
+        !call("nvnCommandBufferBindProgram", {command, program, 0x20}) ||
+        !call("nvnDeviceGetTextureHandle", {kDevice, cube_id, sampler_id}) ||
+        !call("nvnCommandBufferBindTexture", {command, 5, 0, cpu.x[0]}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 0, kResourceStorage, 64}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) ||
+        !call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) ||
+        !call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) ||
+        !call("nvnCommandBufferEndRecording", {command})) {
+        return false;
+    }
+    const auto resource_handle = cpu.x[0];
+    if (!Write(&memory, data, &resource_handle, sizeof(resource_handle)) ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data}) || !call("nvnQueueFinish", {kQueue})) {
+        if (nvn.failure()) {
+            std::cerr << *nvn.failure() << '\n';
+        }
+        return false;
+    }
+    float actual{};
+    std::uint32_t untouched{};
+    if (!Read(&memory, kResourceStorage + 32, &actual, sizeof(actual)) || actual != 12.f ||
+        !Read(&memory, kResourceStorage + 64, &untouched, sizeof(untouched)) || untouched != sentinel) {
+        std::cerr << "Expected two aliasing dispatches to accumulate into the bound word, got " << actual << '\n';
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -904,7 +1001,8 @@ int main() {
     if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kSecondStorage, kSecondSize, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead) ||
-        !memory.Map(kShaderStorage, 0x3000, GuestAccess::kRead | GuestAccess::kWrite)) {
+        !memory.Map(kShaderStorage, 0x5000, GuestAccess::kRead | GuestAccess::kWrite) ||
+        !memory.Map(kResourceStorage, 0x4000, GuestAccess::kRead | GuestAccess::kWrite)) {
         return 1;
     }
     NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen, biwa::graphics::FramePipeline::kPositionColor);

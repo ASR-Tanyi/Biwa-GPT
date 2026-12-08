@@ -37,4 +37,26 @@ inline constexpr auto kComputeCode = std::to_array<std::uint64_t>({
     0,
 });
 
+inline constexpr graphics::MaxwellComputeLayout kResourcesLayout{{1, 1, 1}, 0};
+inline constexpr auto kResourcesCode = std::to_array<std::uint64_t>({
+    0,
+    0x4c9807800c470000,    // MOV R0, c[0][0x310]
+    0x4c9807800c570001,    // MOV R1, c[0][0x314]
+    0x4c9807800c870002,    // MOV R2, c[0][0x320]
+    0,
+    0x4c9807800c970003,    // MOV R3, c[0][0x324]
+    0x0103f8000007f004,    // MOV32I R4, 1.0 (positive X face)
+    0x5c9807800ff70005,    // MOV R5, RZ
+    0,
+    0x5c9807800ff70006,    // MOV R6, RZ
+    0x0103f8000007f007,    // MOV32I R7, 1.0 (mip 1)
+    0xd9b20080a0670408,    // TEXS.CUBE.LL RGBA R8:R9,R10:R11, R4:R5,R6:R7, c[2][0x20]
+    0,
+    0xeed420000207000c,    // LDG.E.B32 R12, [R0+32]
+    0x5c58000000870c0d,    // FADD R13, R12, R8
+    0xeedc20000007020d,    // STG.E.B32 [R2], R13
+    0,
+    0xe30000000007000f,
+});
+
 }  // namespace biwa::test

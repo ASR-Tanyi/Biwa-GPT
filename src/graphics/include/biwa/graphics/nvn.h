@@ -99,6 +99,9 @@ class NvnFrame {
     struct TextureLayout {
         std::uint64_t size;
         std::uint64_t alignment;
+        std::uint64_t layer_stride = 0;
+        struct Mip { std::uint64_t offset, size, gob_height; };
+        std::array<Mip, 16> mips{};
     };
     static std::optional<TextureLayout> GuestTextureLayout(const TextureBuilder& texture,
                                                            const PackagedTextureLayout& packaged);
@@ -307,11 +310,25 @@ class NvnFrame {
         std::uint32_t handle = 0;
     };
 
+    struct StorageRange {
+        std::uint64_t pool = 0;
+        std::uint64_t offset = 0;
+        std::uint32_t size = 0;
+    };
+    using StageStorage = std::array<StorageRange, kMaxwellStorageSlots>;
+    struct SampledCube {
+        std::shared_ptr<Texture> texture;
+        FrameCube view;
+    };
+
     struct DispatchRange {
         std::array<std::uint32_t, 3> groups;
         std::shared_ptr<const ShaderSource> shader;
         std::array<ComputeImage, kMaxwellImageSlots> images;
         StageUniforms uniforms;
+        StageStorage storage;
+        std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots> texture_handles;
+        std::array<std::optional<SampledCube>, kMaxwellSampledSlots> cubes{};
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
@@ -332,7 +349,7 @@ class NvnFrame {
         std::uint64_t id;
         FrameExtent extent;
         std::uint32_t format;
-        bool packaged = false;
+        PackagedTextureLayout packaged{};
         std::uint32_t target;
         std::uint16_t levels;
         std::uint32_t layers;
@@ -392,6 +409,8 @@ class NvnFrame {
         ProgramStages shaders{};
         std::array<StageUniforms, kNvnShaderStages> uniforms{};
         std::array<std::uint32_t, kMaxwellImageSlots> compute_images{};
+        std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots> compute_textures{};
+        std::array<StageStorage, kNvnShaderStages> storage{};
     };
 
     struct Device {
@@ -487,6 +506,8 @@ class NvnFrame {
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {});
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult BindTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult BindStorageBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RecordDispatch(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool with_queue> BiwaNsoResult AcquireTexture(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -523,6 +544,8 @@ class NvnFrame {
     BiwaNsoResult ClearTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool flush>
     BiwaNsoResult VolumeTexels(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool flush>
+    BiwaNsoResult CubeTexels(BiwaCpu& cpu, BiwaNsoContext& context, const Resource& resource);
     Status OpenRenderer();
     BiwaNsoResult CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RecordColorClear(BiwaNsoContext& context, Recording& recording, std::shared_ptr<Texture> texture,

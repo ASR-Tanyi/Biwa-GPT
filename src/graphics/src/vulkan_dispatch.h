@@ -95,6 +95,8 @@ struct VulkanLibrary {
     F(CmdCopyBuffer)              \
     F(CreateImageView)            \
     F(DestroyImageView)           \
+    F(CreateSampler)        \
+    F(DestroySampler)        \
     F(CreateShaderModule)        \
     F(DestroyShaderModule)       \
     F(CreatePipelineLayout)      \

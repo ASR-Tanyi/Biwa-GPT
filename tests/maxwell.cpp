@@ -57,6 +57,27 @@ bool CheckCompute(const char* dump) {
     return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
 }
 
+bool CheckComputeResources(const char* dump) {
+    using namespace biwa::graphics;
+    auto code = biwa::test::kResourcesCode;
+    const auto translate = [&] {
+        return TranslateMaxwellCompute(std::as_bytes(std::span(code)), biwa::test::kResourcesLayout, {});
+    };
+    const auto shader = translate();
+    if (!shader) {
+        std::cerr << shader.error() << '\n';
+        return false;
+    }
+    if (shader->cubes.count() != 1 || !shader->cubes.test(0) || !HasOpcode(shader->spirv, 88) ||
+        !shader->buffers[kMaxwellStorageSlots].read || !shader->buffers[kMaxwellStorageSlots + 1].write) {
+        return false;
+    }
+    code[2] = 0x5c9807800ff70001;  // MOV R1, RZ loses the high word's c[0] provenance.
+    const auto unknown = translate();
+    return !unknown && unknown.error().message().find("single c[0] buffer slot") != std::string::npos &&
+           (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
+}
+
 bool CheckForwardBranch(std::span<const std::byte> header) {
     constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
     std::array<std::uint64_t, 8> code{
@@ -183,12 +204,13 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
-        !CheckCompute(argc == 6 ? argv[5] : nullptr)) {
+        !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
+        !CheckComputeResources(argc == 7 ? argv[6] : nullptr)) {
         std::cerr << "Maxwell translation, driver reflection, or malformed stage validation failed\n";
         return 1;
     }
