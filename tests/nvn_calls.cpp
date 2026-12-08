@@ -233,6 +233,17 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
             return false;
         }
     }
+    if (call("nvnTextureBuilderSetFormat", {texture_builder, 0x4c}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 64, 64}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 7}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 7680 ||
+        call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - 7680}) != BIWA_NSO_OK ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK) {
+        std::cerr << "Packaged 2D BC5 textures must accept a complete mip chain\n";
+        return false;
+    }
     if (call("nvnTextureBuilderSetFormat", {texture_builder, 0x01}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetSize2D", {texture_builder, 4, 4}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
@@ -329,7 +340,8 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
         call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 8192 ||
         call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x1000}) != BIWA_NSO_OK ||
-        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetFlags", {texture_builder, 0x10}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 32 ||

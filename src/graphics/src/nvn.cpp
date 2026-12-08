@@ -984,7 +984,7 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
                                         texture.flags, texture.width, texture.height, texture.depth, texture.levels,
                                         texture.samples, packaged.bits));
             }
-            if ((texture.levels != 1 && !IsLayered(texture.target)) ||
+            if ((texture.levels != 1 && texture.target == kTexture3D) ||
                 offset % layout->alignment || layout->size > available ||
                 ((texture.flags & kTextureCompressible) && !(pool->builder.flags & kCompressiblePool))) {
                 return reject();
@@ -1914,9 +1914,15 @@ BiwaNsoResult NvnFrame::BindImage(BiwaCpu& cpu, BiwaNsoContext&) {
 
 BiwaNsoResult NvnFrame::BindTexture(BiwaCpu& cpu, BiwaNsoContext&) {
     auto* state = ActiveCommands(cpu.x[0]);
+    const auto stage = W(cpu, 1);
     const auto slot = W(cpu, 2);
-    if (!state || W(cpu, 1) != kNvnComputeStage || slot >= kMaxwellSampledSlots || cpu.x[3] > UINT32_MAX) {
-        return Stop("nvnCommandBufferBindTexture", "expected a compute texture slot and a 32-bit handle");
+    if (!state || stage >= kNvnShaderStages || slot >= kMaxwellSampledSlots || cpu.x[3] > UINT32_MAX) {
+        return Stop("nvnCommandBufferBindTexture",
+                    std::format("invalid recording or stage {} slot {} with handle {:#x}", stage, slot, cpu.x[3]));
+    }
+    if (stage != kNvnComputeStage) {
+        return Stop("nvnCommandBufferBindTexture", std::format(
+            "graphics stage {} slot {} requires sampled texture support (handle {:#x})", stage, slot, cpu.x[3]));
     }
     state->compute_textures[slot] = W(cpu, 3);
     return BIWA_NSO_OK;
