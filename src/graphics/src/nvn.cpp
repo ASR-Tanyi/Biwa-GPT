@@ -169,7 +169,36 @@ constexpr bool CompatibleColorView(std::uint32_t format, std::uint32_t view) {
     return IsColorTarget(format) && (format == view || (IsRgba8(format) && IsRgba8(view)));
 }
 
+constexpr unsigned CompressedBytes(std::uint32_t format) {
+    switch (format) {
+        case kBc1RgbaSrgb:
+        case kBc4Unorm: return 8;
+        case kBc5Unorm:
+        case kBc5Snorm:
+        case kBc7Srgb: return 16;
+        default: return 0;
+    }
+}
+
+constexpr std::uint64_t BlockLinearOffset(std::uint64_t byte, std::uint64_t row,
+                                           std::uint64_t row_bytes, std::uint64_t gob_height) {
+    const auto block_rows = gob_height * 8;
+    const auto columns = (row_bytes + 63) / 64;
+    const auto block_row = row / block_rows * columns * gob_height * 512;
+    const auto gob_row = row % block_rows / 8 * 512;
+    const auto in_gob = (byte % 64 / 32) * 256 + (row % 8 / 2) * 64 +
+                        (byte % 32 / 16) * 32 + (row % 2) * 16 + byte % 16;
+    return block_row + byte / 64 * gob_height * 512 + gob_row + in_gob;
+}
+
 constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
+    switch (format) {
+        case kBc1RgbaSrgb: return FrameColorFormat::kBc1Srgb;
+        case kBc4Unorm: return FrameColorFormat::kBc4Unorm;
+        case kBc5Unorm: return FrameColorFormat::kBc5Unorm;
+        case kBc5Snorm: return FrameColorFormat::kBc5Snorm;
+        case kBc7Srgb: return FrameColorFormat::kBc7Srgb;
+    }
     if (format == kRgba32FloatFormat) {
         return FrameColorFormat::kRgba32Float;
     }
@@ -454,7 +483,8 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferBindUniformBuffer", Invoke<&NvnFrame::BindUniformBuffer>},
         {"nvnCommandBufferBindProgram", Invoke<&NvnFrame::BindProgram>},
         {"nvnCommandBufferBindImage", Invoke<&NvnFrame::BindImage>},
-        {"nvnCommandBufferBindTexture", Invoke<&NvnFrame::BindTexture>},
+        {"nvnCommandBufferBindTexture", Invoke<&NvnFrame::BindTexture<false>>},
+        {"nvnCommandBufferBindTextures", Invoke<&NvnFrame::BindTexture<true>>},
         {"nvnCommandBufferBindStorageBuffer", Invoke<&NvnFrame::BindStorageBuffer>},
         {"nvnCommandBufferDispatchCompute", Invoke<&NvnFrame::RecordDispatch>},
         {"nvnCommandBufferBindVertexAttribState",
@@ -994,7 +1024,8 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
             }
             object.state = std::make_shared<Texture>(Texture{next_texture_id_++, {texture.width, texture.height},
                 texture.format, packaged, texture.target, texture.levels,
-                texture.target == kTextureCube ? 6u : IsLayered(texture.target) ? texture.depth : 1u});
+                texture.target == kTextureCube ? 6u : IsLayered(texture.target) ? texture.depth : 1u,
+                {}, false, texture});
         }
     }
     if constexpr (kind == Object::kWindow) {
@@ -1043,6 +1074,13 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
     return std::ranges::any_of(commands, [&](const Command& entry) {
         return std::visit([&](const auto& command) {
             if constexpr (std::is_same_v<std::decay_t<decltype(command)>, DrawRange>) {
+                if (kind == Object::kPool) {
+                    return std::ranges::any_of(command.sampled, [&](const auto& stage) {
+                        return std::ranges::any_of(stage, [&](const auto& binding) {
+                            return binding.texture->builder.storage == address;
+                        });
+                    });
+                }
                 return kind == Object::kBuffer &&
                     (command.buffer == address || (command.indices && command.indices->buffer == address) ||
                      std::ranges::any_of(command.uniforms, [&](const StageUniforms& stage) {
@@ -1332,9 +1370,7 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
                            kTextureLinearRenderTarget | kTextureMinimalLayout;
     const bool four_byte_format = IsRgba8(texture.format) || texture.format == kR11G11B10FloatFormat ||
                                   texture.format == kDepth24Stencil8Format || texture.format == kR32FloatFormat;
-    const bool wide_block = texture.format == kBc5Unorm || texture.format == kBc5Snorm || texture.format == kBc7Srgb;
-    const auto compressed_block_bytes = texture.format == kBc1RgbaSrgb || texture.format == kBc4Unorm ? 8u
-                                      : wide_block ? 16u : 0u;
+    const auto compressed_block_bytes = CompressedBytes(texture.format);
     const bool compressed = compressed_block_bytes != 0;
     const auto bytes_per_texel = four_byte_format ? 4u
         : texture.format == kR8UnormFormat ? 1u : texture.format == kRgba32FloatFormat ? 16u : 0u;
@@ -1912,19 +1948,31 @@ BiwaNsoResult NvnFrame::BindImage(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
-BiwaNsoResult NvnFrame::BindTexture(BiwaCpu& cpu, BiwaNsoContext&) {
+template <bool many>
+BiwaNsoResult NvnFrame::BindTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
+    constexpr auto name = many ? "nvnCommandBufferBindTextures" : "nvnCommandBufferBindTexture";
     auto* state = ActiveCommands(cpu.x[0]);
     const auto stage = W(cpu, 1);
-    const auto slot = W(cpu, 2);
-    if (!state || stage >= kNvnShaderStages || slot >= kMaxwellSampledSlots || cpu.x[3] > UINT32_MAX) {
-        return Stop("nvnCommandBufferBindTexture",
-                    std::format("invalid recording or stage {} slot {} with handle {:#x}", stage, slot, cpu.x[3]));
+    const auto first = W(cpu, 2);
+    const auto count = many ? W(cpu, 3) : 1;
+    if (!state || stage >= kNvnShaderStages || first > kMaxwellSampledSlots || count > kMaxwellSampledSlots - first) {
+        return Stop(name, std::format("invalid recording or stage {} sampling slots {}/{}", stage, first, count));
     }
-    if (stage != kNvnComputeStage) {
-        return Stop("nvnCommandBufferBindTexture", std::format(
-            "graphics stage {} slot {} requires sampled texture support (handle {:#x})", stage, slot, cpu.x[3]));
+    std::array<std::uint64_t, kMaxwellSampledSlots> handles{};
+    if constexpr (many) {
+        if (count && !biwa_checked_read(&context, cpu.x[4], handles.data(), count * sizeof(handles[0]))) {
+            return MemoryFault(context, cpu.x[4]);
+        }
+    } else {
+        handles[0] = cpu.x[3];
     }
-    state->compute_textures[slot] = W(cpu, 3);
+    if (std::ranges::any_of(std::span(handles).first(count), [](auto handle) { return handle > UINT32_MAX; })) {
+        return Stop(name, "texture handle exceeds the 20-bit texture and 12-bit sampler fields");
+    }
+    auto& bindings = state->sampled_textures[stage];
+    for (unsigned i = 0; i < count; ++i) {
+        bindings[first + i] = static_cast<std::uint32_t>(handles[i]);
+    }
     return BIWA_NSO_OK;
 }
 
@@ -1968,7 +2016,7 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     DispatchRange dispatch{.groups = groups, .shader = state->shaders[kComputeStage],
                            .uniforms = state->uniforms[kNvnComputeStage],
-                           .storage = state->storage[kNvnComputeStage], .texture_handles = state->compute_textures};
+                           .storage = state->storage[kNvnComputeStage], .texture_handles = state->sampled_textures[kNvnComputeStage]};
     const auto* pool = FindObject(Object::kTexturePool, state->texture_pool);
     if (pool) {
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
@@ -2006,10 +2054,10 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
         const auto& samplers = std::get<SamplerDescriptorPool>(sampler_pool->state);
         for (std::size_t slot = 0; slot < dispatch.cubes.size(); ++slot) {
-            if (!state->compute_textures[slot]) {
+            if (!state->sampled_textures[kNvnComputeStage][slot]) {
                 continue;
             }
-            const auto handle = *state->compute_textures[slot];
+            const auto handle = *state->sampled_textures[kNvnComputeStage][slot];
             const auto descriptor = descriptors.find(handle & (kMaxTextureDescriptors - 1));
             const auto sampler = samplers.find(handle >> kTextureIdBits);
             if (descriptor == descriptors.end() || sampler == samplers.end()) {
@@ -2164,7 +2212,7 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
     state.blends.fill(BlendState::Defaults());
     state.uniforms = {};
     state.compute_images = {};
-    state.compute_textures = {};
+    state.sampled_textures = {};
     state.storage = {};
     state.recording.emplace(Recording{.device = object->builder.device});
     return BIWA_NSO_OK;
@@ -2397,6 +2445,75 @@ BiwaNsoResult NvnFrame::ClearDepthStencil(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
+Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& binding, BiwaNsoContext& context) {
+    const auto& texture = *binding.texture;
+    const auto& view = binding.view;
+    const auto target = view.target == TextureView::kInheritTarget ? texture.target : view.target;
+    const auto format = view.format ? view.format : texture.format;
+    const auto& sampler = binding.sampler;
+    if (target != kTexture2D || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
+        view.layers != 1 || !view.levels || view.depth_stencil_mode ||
+        (!CompatibleColorView(texture.format, format) && !(format == texture.format && CompressedBytes(format))) ||
+        sampler.compare_mode || sampler.reduction) {
+        return Failf(Errc::kUnsupported, "sampled slot {} has unsupported format {:#x}, view {:#x}, target {:#x}, "
+                     "{} layers or sampler compare/reduction", binding.slot, texture.format, format, target, view.layers);
+    }
+    return FrameSampledTexture{binding.slot, texture.id, texture.extent, ColorFormat(texture.format), ColorFormat(format),
+        texture.levels, texture.layers, view.first_level, view.levels, view.first_layer, view.swizzle,
+        {sampler.wrap_s, sampler.wrap_t, sampler.wrap_r}, sampler.min_filter, sampler.mag_filter,
+        sampler.lod_min, sampler.lod_max, sampler.lod_bias, sampler.max_anisotropy, sampler.border,
+        [this, keep = binding.texture, &context](auto level, auto layer) {
+            return SampledTexels(*keep, context, level, layer);
+        }};
+}
+
+Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, BiwaNsoContext& context,
+                                                       std::uint32_t level, std::uint32_t layer) {
+    const auto& builder = texture.builder;
+    const auto* pool = FindObject(Object::kPool, builder.storage);
+    if (!pool || (pool->builder.flags & kCpuNoAccess)) {
+        return Failf(Errc::kUnsupported, "sampled GPU texture {} mip {} layer {} has no initialized contents",
+                     texture.id, level, layer);
+    }
+    const auto layout = GuestTextureLayout(builder, texture.packaged);
+    if (!layout || level >= texture.levels || layer >= texture.layers) {
+        return Fail(Errc::kCorrupt, "sampled texture layout has invalid subresources");
+    }
+    const auto block_bytes = CompressedBytes(builder.format);
+    const auto block_extent = block_bytes ? 4u : 1u;
+    const auto element = block_bytes ? block_bytes : builder.format == kR8UnormFormat ? 1u
+        : builder.format == kRgba32FloatFormat ? 16u : 4u;
+    const auto width = std::max(1u, texture.extent.width >> level);
+    const auto height = std::max(1u, texture.extent.height >> level);
+    const auto row_bytes = std::uint64_t{element} * ((width + block_extent - 1) / block_extent);
+    const auto rows = (height + block_extent - 1) / block_extent;
+    const auto& mip = layout->mips[level];
+    const bool linear = builder.flags & (kTextureLinear | kTextureLinearRenderTarget);
+    const auto pitch = builder.stride ? builder.stride :
+        AlignUp(row_bytes, builder.flags & kTextureLinearRenderTarget ? 128 : 32);
+    const auto size = linear ? pitch * rows : mip.size;
+    if (!size || size > 64 * 1024 * 1024) {
+        return Fail(Errc::kUnsupported, "sampled texture mip exceeds the upload byte limit");
+    }
+    const auto address = pool->builder.storage + builder.offset + layer * layout->layer_stride + mip.offset;
+    std::vector<std::byte> raw(static_cast<std::size_t>(size));
+    if (!biwa_checked_read(&context, address, raw.data(), raw.size())) {
+        return Failf(Errc::kIo, "cannot read sampled texture mip {} layer {} at guest address {:#x}", level, layer, address);
+    }
+    std::vector<std::byte> bytes(static_cast<std::size_t>(row_bytes * rows));
+    for (unsigned row = 0; row < rows; ++row) {
+        if (linear) {
+            std::memcpy(bytes.data() + row_bytes * row, raw.data() + pitch * row, row_bytes);
+            continue;
+        }
+        for (std::uint64_t x = 0; x < row_bytes; x += element) {
+            const auto offset = BlockLinearOffset(x, row, row_bytes, mip.gob_height);
+            std::memcpy(bytes.data() + row_bytes * row + x, raw.data() + offset, element);
+        }
+    }
+    return bytes;
+}
+
 Status NvnFrame::OpenRenderer() {
     if (!renderer_) {
         auto opened = VulkanFrame::Create(mode_, {}, FramePipeline::kProgrammable);
@@ -2464,22 +2581,17 @@ BiwaNsoResult NvnFrame::CubeTexels(BiwaCpu& cpu, BiwaNsoContext& context, const 
             return MemoryFault(context, cpu.x[3]);
         }
     }
-    const auto columns = AlignUp(std::uint64_t{width} * sizeof(Rgba8), 64) / 64;
-    const auto height_in_rows = mip.gob_height * 8;
+    const auto row_bytes = std::uint64_t{width} * sizeof(Rgba8);
     for (std::uint32_t layer = 0; layer < count; ++layer) {
         const auto address = pool->builder.storage + builder.offset + layout->layer_stride * (first_face + layer) + mip.offset;
         if (!biwa_checked_read(&context, address, tiled.data(), tiled.size())) {
             return MemoryFault(context, address);
         }
         for (std::uint64_t row = 0; row < height; ++row) {
-            const auto block_row = row / height_in_rows * columns * mip.gob_height * 512;
-            const auto gob_row = row % height_in_rows / 8 * 512;
             for (std::uint64_t column = 0; column < width; ++column) {
                 const auto byte = column * sizeof(Rgba8);
-                const auto in_gob = (byte % 64 / 32) * 256 + (row % 8 / 2) * 64 +
-                                    (byte % 32 / 16) * 32 + (row % 2) * 16 + byte % 16;
                 auto* ordered = linear.data() + ((layer * height + row) * width + column) * sizeof(Rgba8);
-                auto* swizzled = tiled.data() + block_row + byte / 64 * mip.gob_height * 512 + gob_row + in_gob;
+                auto* swizzled = tiled.data() + BlockLinearOffset(byte, row, row_bytes, mip.gob_height);
                 std::memcpy(flush ? ordered : swizzled, flush ? swizzled : ordered, sizeof(Rgba8));
             }
         }
@@ -2947,11 +3059,34 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         size > std::numeric_limits<std::size_t>::max()) {
         return Stop(name, "draw exceeds the bound vertex range");
     }
+    std::array<std::vector<SampledBinding>, 2> sampled;
+    const auto* texture_pool = FindObject(Object::kTexturePool, state->texture_pool);
+    const auto* sampler_pool = FindObject(Object::kSamplerPool, state->sampler_pool);
+    if (texture_pool && sampler_pool) {
+        const auto& textures = std::get<TextureDescriptorPool>(texture_pool->state);
+        const auto& samplers = std::get<SamplerDescriptorPool>(sampler_pool->state);
+        for (unsigned stage = 0; stage < sampled.size(); ++stage) {
+            const auto& handles = state->sampled_textures[stage];
+            for (unsigned slot = 0; slot < handles.size(); ++slot) {
+                if (!handles[slot]) {
+                    continue;
+                }
+                const auto handle = *handles[slot];
+                const auto texture = textures.find(handle & (kMaxTextureDescriptors - 1));
+                const auto sampler = samplers.find(handle >> kTextureIdBits);
+                if (texture != textures.end() && sampler != samplers.end()) {
+                    if (auto live = texture->second.texture.lock()) {
+                        sampled[stage].push_back({slot, std::move(live), texture->second.view, sampler->second});
+                    }
+                }
+            }
+        }
+    }
     state->recording->commands.emplace_back(DrawRange{
         state->texture, state->depth_texture, state->target_format, state->vertex_buffer,
         state->vertex_address + offset,
         static_cast<std::size_t>(size), last_bytes, indices, std::move(draw), state->shaders,
-        {state->uniforms[0], state->uniforms[1]},
+        {state->uniforms[0], state->uniforms[1]}, std::move(sampled),
     });
     return BIWA_NSO_OK;
 }
@@ -3416,6 +3551,23 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             if (!bytes.empty() && !snapshot(range.address, bytes)) {
                                 return MemoryFault(context, range.address);
                             }
+                        }
+                        for (unsigned slot = 0; slot < kMaxwellSampledSlots; ++slot) {
+                            if (!(*shader)->sampled_2d[slot]) {
+                                continue;
+                            }
+                            const auto& stage = draw.sampled[i];
+                            const auto found = std::ranges::find(stage, slot, &SampledBinding::slot);
+                            if (found == stage.end()) {
+                                return Stop("nvnQueueSubmitCommands",
+                                            std::format("graphics stage {} texture slot {} has no live descriptor pair", i, slot));
+                            }
+                            auto sampled = SampledTexture(*found, context);
+                            if (!sampled) {
+                                failure_ = std::move(sampled.error()).WithContext("nvnQueueSubmitCommands");
+                                return BIWA_NSO_HOST_CALLBACK_FAILED;
+                            }
+                            submitted.sampled[i].push_back(std::move(*sampled));
                         }
                         submitted.shaders[i] = std::move(*shader);
                     }

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -80,12 +81,136 @@ struct Graph {
     std::map<Pc, std::vector<Pc>> indirect_targets;
 };
 
+// Follow the address producers inside one straight-line region. Only instructions
+// with a known GPR write set may be skipped. BuildGraph rejects incoming edges
+// after the proof begins, including edges discovered later in the traversal.
+struct BrxTable {
+    std::int64_t offset;
+    std::uint32_t count;
+    Pc proof;
+    Pc guard_exit = kExit;
+};
+
+template <typename Read>
+std::optional<BrxTable> FindBrxTable(Pc pc, std::uint64_t branch, const Read& read) {
+    constexpr auto regs = UINT64_C(0xffff);
+    constexpr auto imm19 = UINT64_C(0x7ffff) << 20;
+    constexpr auto imm32 = UINT64_C(0xffffffff) << 20;
+    constexpr auto src_b = UINT64_C(0xff) << 20;
+    constexpr auto shift = UINT64_C(31) << 39;
+    constexpr auto always = UINT64_C(7) << 16;
+    constexpr auto displacement = UINT64_C(0xffffff) << 20;
+    const auto match = [](std::uint64_t w, std::uint64_t opcode, std::uint64_t args) {
+        return (w & ~(args | kPredicate)) == opcode;
+    };
+    auto current = pc;
+    auto reg = SourceA(branch);
+    if (reg == 255) {
+        return std::nullopt;
+    }
+    std::optional<ConstantLoad> table;
+    std::int64_t offset = 0;
+    std::uint64_t stride = 1;
+    for (unsigned scanned = 0; current > kEntry && scanned < 24; ++scanned) {
+        current = Previous(current);
+        const auto word = read(current);
+        const auto body = (word & ~kPredicate) | always;
+        if (table && stride == 4 && offset >= 0 && offset % 4 == 0 && current > kEntry &&
+            match(word, UINT64_C(0xe24000000000000f), displacement) && SkipSchedule(BranchBase(current, word)) > pc) {
+            // A branch around the whole table guards its fallthrough. Require
+            // the immediately preceding unsigned compare that defines its predicate.
+            const auto cmp_pc = Previous(current);
+            const auto cmp = read(cmp_pc);
+            constexpr auto operands = (UINT64_C(0xff) << 8) | imm19 | (UINT64_C(7) << 3) | (UINT64_C(7) << 49);
+            const auto relation = (cmp >> 49) & 7;
+            const auto pred = (cmp >> 3) & 7;
+            const auto branch_pred = Predicate(word);
+            if ((cmp & ~operands) == UINT64_C(0x3660038000070007) && SourceA(cmp) == reg && pred != 7 &&
+                (((relation == 4 || relation == 6) && branch_pred == pred) ||
+                 ((relation == 1 || relation == 3) && branch_pred == (pred | 8)))) {
+                const auto count = ((cmp >> 20) & 0x7ffff) + (relation == 3 || relation == 4);
+                if (count && count <= 16384) {
+                    return BrxTable{offset, static_cast<std::uint32_t>(count), cmp_pc, Next(current)};
+                }
+            }
+            return std::nullopt;
+        }
+        const auto load = DecodeConstantLoad(body);
+        const bool min = IsUnsignedImmediateMin(body);
+        const bool shl = IsImmediateShiftLeft(body);
+        const bool add = match(word, UINT64_C(0x1c00000000000000), regs | imm32);
+        const bool iscadd = match(word, UINT64_C(0x5c18000000000000), regs | src_b | shift);
+        const bool lea = match(word, UINT64_C(0x5bd7000000000000), regs | src_b | shift);
+        const bool iadd = match(word, UINT64_C(0x5c10000000000000), regs | src_b);
+        const bool mask = match(word, UINT64_C(0x0400000000000000), regs | imm32);
+        const bool bfe = match(word, UINT64_C(0x3800000000000000), regs | imm19);
+        // These floating operations have exactly one write in bits 0..7.
+        const auto fp = word >> 52;
+        const bool float_alu = fp == 0x4c6 || fp == 0x5c6 || fp == 0x49a || fp == 0x59a;
+        if (!(load || min || shl || add || iscadd || lea || iadd || mask || bfe || float_alu)) {
+            return std::nullopt;
+        }
+        const auto dst = Destination(word);
+        if (dst != reg) {
+            if (load && load->words == 2 && dst + 1 == reg) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        if (Predicate(word) != kAlways) {
+            return std::nullopt;
+        }
+        reg = SourceA(word);
+        if (!table) {
+            if (!load || load->bank != 1 || load->words != 1) {
+                return std::nullopt;
+            }
+            table = load;
+            offset = load->offset;
+        } else if (shl) {
+            const auto count = (word >> 20) & 0x7ffff;
+            if (count > 2 || (stride <<= count) > 4) {
+                return std::nullopt;
+            }
+        } else if ((iscadd || lea) && ((word >> 20) & 255) == 255) {
+            stride <<= (word >> 39) & 31;
+            if (stride > 4) {
+                return std::nullopt;
+            }
+        } else if (add || (iadd && ((word >> 20) & 255) == 255)) {
+            if (add) {
+                offset += static_cast<std::int64_t>(stride) *
+                    std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(word >> 20));
+            }
+        } else if (min || mask || bfe) {
+            auto bound = static_cast<std::uint32_t>((word >> 20) & 0x7ffff);
+            if (mask) {
+                bound = static_cast<std::uint32_t>(word >> 20);
+            } else if (bfe) {
+                const auto start = bound & 255;
+                const auto bits = start < 32 ? std::min((bound >> 8) & 255, 32 - start) : 0;
+                bound = bits < 32 ? (std::uint32_t{1} << bits) - 1 : UINT32_MAX;
+            }
+            if (stride != 4 || offset < 0 || offset % 4 || bound >= 16384) {
+                return std::nullopt;
+            }
+            return BrxTable{offset, bound + 1, current};
+        } else {
+            return std::nullopt;
+        }
+        if (reg == 255) {
+            return offset >= 0 && offset % 4 == 0 ? std::optional{BrxTable{offset, 1, current}} : std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
 inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const std::byte> constants) {
     Graph graph;
     using Stack = std::vector<Pc>;
     std::map<Pc, Stack> stacks{{kEntry, {}}};
     std::vector<Pc> pending{kEntry};
-    std::set<Pc> table_interiors;
+    std::map<Pc, bool> table_interiors;
     bool exits = false;
     const auto read = [&](Pc pc) {
         std::uint64_t word;
@@ -159,38 +284,27 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
             BIWA_RETURN_IF_ERROR(branch(stack.back(), popped));
         } else if ((word & ~(displacement | kPredicate | UINT64_C(0xff00))) ==
                    UINT64_C(0xe25000000000000f)) {  // BRX
-            // Recover the immediate-bounded, word-indexed embedded constant table. No edge may
-            // enter after the clamp, since that would bypass the proof of the table bounds.
-            const auto load_pc = Previous(pc);
-            const auto shift_pc = load_pc > kEntry ? Previous(load_pc) : 0;
-            const auto clamp_pc = shift_pc > kEntry ? Previous(shift_pc) : 0;
-            if (clamp_pc < kEntry || load_pc >= pc) {
-                return Failf(Errc::kUnsupported, "unbounded Maxwell BRX at +0x{:x}", pc);
-            }
-            const auto load_word = read(load_pc);
-            const auto shift = read(shift_pc);
-            const auto clamp = read(clamp_pc);
-            const auto load = DecodeConstantLoad(load_word);
-            const auto reg = SourceA(word);
-            const auto index = SourceA(load_word);
-            if (!load || load->bank != 1 || load->words != 1 || load->offset < 0 || load->offset % 4 ||
-                Destination(load_word) != reg || reg == 255 || index == 255 ||
-                !IsImmediateShiftLeft(shift) || ((shift >> 20) & 0x7ffff) != 2 ||
-                Destination(shift) != index || !IsUnsignedImmediateMin(clamp) ||
-                Destination(clamp) != SourceA(shift)) {
+            const auto table = FindBrxTable(pc, word, read);
+            if (!table) {
                 return Failf(Errc::kUnsupported, "unrecognized Maxwell BRX table at +0x{:x}", pc);
             }
-            const auto count = 1u + static_cast<unsigned>((clamp >> 20) & 0x7ffff);
-            if (static_cast<std::size_t>(load->offset) + count * 4 > constants.size()) {
+            const auto offset = static_cast<std::size_t>(table->offset);
+            if (offset > constants.size() || table->count > (constants.size() - offset) / 4) {
                 return Failf(Errc::kCorrupt, "Maxwell BRX table at +0x{:x} exceeds embedded constants", pc);
             }
             node.flow = Flow::kIndirect;
             node.taken = BranchBase(pc, word);
             graph.dispatch = true;
-            table_interiors.insert({shift_pc, load_pc, pc});
-            for (unsigned i = 0; i < count; ++i) {
+            for (auto interior = Next(table->proof); interior <= pc; interior = Next(interior)) {
+                const bool guard_fallthrough = interior == table->guard_exit;
+                const auto [it, inserted] = table_interiors.try_emplace(interior, guard_fallthrough);
+                if (!inserted) {
+                    it->second &= guard_fallthrough;
+                }
+            }
+            for (unsigned i = 0; i < table->count; ++i) {
                 std::uint32_t displacement;
-                std::memcpy(&displacement, constants.data() + load->offset + i * 4, 4);
+                std::memcpy(&displacement, constants.data() + offset + i * 4, 4);
                 const auto target = SkipSchedule(node.taken + displacement);
                 graph.indirect_targets[pc].push_back(target);
                 BIWA_RETURN_IF_ERROR(enqueue(target, stack, true));
@@ -210,8 +324,17 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
     if (graph.dispatch && graph.leaders.size() > (UINT16_MAX - 3) / 2) {
         return Fail(Errc::kUnsupported, "Maxwell shader has too many dispatch targets for SPIR-V");
     }
-    for (auto pc : table_interiors) {
-        if (graph.leaders.contains(pc)) {
+    std::set<Pc> taken_targets;
+    for (const auto& [pc, instruction] : graph.instructions) {
+        if (instruction.flow == Flow::kJump) {
+            taken_targets.insert(instruction.taken);
+        }
+    }
+    for (const auto& [pc, targets] : graph.indirect_targets) {
+        taken_targets.insert(targets.begin(), targets.end());
+    }
+    for (const auto& [pc, guard_fallthrough] : table_interiors) {
+        if (graph.leaders.contains(pc) && (!guard_fallthrough || taken_targets.contains(pc))) {
             return Failf(Errc::kUnsupported, "Maxwell control flow enters a BRX table sequence at +0x{:x}", pc);
         }
     }

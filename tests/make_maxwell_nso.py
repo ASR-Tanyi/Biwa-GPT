@@ -43,7 +43,7 @@ def shaders():
     # The SPHs follow the DKSH code area's 0x30-byte prefix. Padding after EXIT is omitted.
     # Store position.xyz and exercise the default W of 1.0. A bounded BRX selects
     # two alpha values; both cases reconverge via SYNC before writing a[0x80].
-    case_zero, case_one, merge = 12, 14, 16
+    case_zero, case_one, merge = 14, 16, 18
     table = struct.pack("<2I", pc(case_zero), pc(case_one))
     vertex = shader(
         [0x00060461, 0, 0, 0, 0x000ff000, 0, 3, 0, 0, 0, 0, 0, 0, 0x00007000, 0, 0, 0, 0, 0, 0],
@@ -55,9 +55,11 @@ def shaders():
             0x5b6503800ff70807,                      # ISETP.EQ.AND P0, PT, R8, RZ, PT
             branch(0xe290000000000000, 7, pc(merge)),  # SSY
             0x3820038000170808,                      # IMNMX.U32 R8, R8, 1, PT
-            0x3848000000270808,                      # SHL R8, R8, 2
+            0x5c68100000370303,                      # Independent FMUL.FTZ R3, R3, R3
+            0x5c1801000ff70808,                      # ISCADD R8, R8, RZ, 2
             0xef94001000070808,                      # LDC.B32 R8, c[1][R8]
-            branch(0xe25000000007080f, 11, 0),         # BRX R8 using absolute table entries
+            0x5c68100000370303,                      # Independent FMUL.FTZ R3, R3, R3
+            branch(0xe25000000007080f, 13, 0),         # BRX R8 using absolute table entries
             0x0103f8000000f006,                      # @P0 MOV32I R6, 1.0
             0xf0f800000007000f,                      # SYNC
             0x0103f0000008f006,                      # @!P0 MOV32I R6, 0.5

@@ -65,6 +65,7 @@ struct MaxwellShader {
     std::array<MaxwellImageAccess, kMaxwellImageSlots> images{};
     std::array<MaxwellImageAccess, kMaxwellBufferSlots> buffers{};
     std::bitset<kMaxwellSampledSlots> cubes{};
+    std::bitset<kMaxwellSampledSlots> sampled_2d{};
 };
 
 struct DriverConstants {

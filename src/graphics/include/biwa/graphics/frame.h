@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,7 +18,8 @@ namespace biwa::graphics {
 
 enum class FrameMode { kOffscreen, kWindow };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
-enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float };
+enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float,
+                              kBc1Srgb, kBc4Unorm, kBc5Unorm, kBc5Snorm, kBc7Srgb };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
@@ -108,6 +110,23 @@ struct FrameIndices {
     std::uint8_t index_size;
 };
 
+struct FrameSampledTexture {
+    unsigned slot;
+    std::uint64_t texture;
+    FrameExtent extent;
+    FrameColorFormat format;
+    FrameColorFormat view_format;
+    std::uint32_t levels, layers;
+    std::uint32_t first_level, level_count, layer;
+    std::uint16_t swizzle;
+    std::array<std::uint8_t, 3> wrap;
+    std::uint8_t min_filter, mag_filter;
+    float min_lod, max_lod, bias, anisotropy;
+    std::array<float, 4> border{};
+    // Called synchronously for subresources without authoritative GPU contents.
+    std::function<Result<std::vector<std::byte>>(std::uint32_t, std::uint32_t)> load;
+};
+
 struct FrameDraw {
     GraphicsShaders shaders;
     VertexLayout layout;
@@ -122,6 +141,7 @@ struct FrameDraw {
     bool zero_to_one_depth = false;
     std::array<std::vector<std::uint32_t>, 2> uniform_words{};
     std::array<std::vector<std::byte>, 2> indexed_uniforms{};
+    std::array<std::vector<FrameSampledTexture>, 2> sampled{};
 };
 
 struct FramePixels {

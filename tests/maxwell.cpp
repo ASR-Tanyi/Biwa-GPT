@@ -10,6 +10,7 @@
 #include "biwa/core/file.h"
 #include "biwa/graphics/maxwell.h"
 #include "support/maxwell_compute.h"
+#include "support/maxwell_sampled.h"
 
 namespace {
 
@@ -111,6 +112,55 @@ bool CheckForwardBranch(std::span<const std::byte> header) {
     return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
 }
 
+bool CheckGuardedTable(std::span<const std::byte> header) {
+    constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
+    const auto branch = [](std::uint64_t opcode, int from, int to) {
+        return opcode | ((static_cast<std::uint64_t>(to - from - 8) & 0xffffff) << 20);
+    };
+    std::array<std::uint64_t, 14> code{
+        0,
+        0x010000001007f008,  // MOV32I R8, 1
+        0x366c038000270807,  // ISETP.GE.U32.AND P0, PT, R8, 2, PT
+        branch(0xe24000000000000f, 0x18, 0x68),
+        0,
+        0x5bd701000ff70809,  // LEA R9, R8, RZ, 2
+        0xef94001000470908,  // LDC.B32 R8, c[1][R9 + 4]
+        branch(0xe25000000007080f, 0x38, 0),
+        0,
+        0xe30000000007000f,
+        0xe30000000007000f,
+        0xe30000000007000f,
+        0,
+        0xe30000000007000f,
+    };
+    constexpr std::array table{0xffffffffu, 0x48u, 0x58u};
+    std::array<std::byte, header_size + sizeof(code)> image{};
+    std::memcpy(image.data(), header.data(), header_size);
+    const auto translate = [&] {
+        std::memcpy(image.data() + header_size, code.data(), sizeof(code));
+        return TranslateMaxwell(image, std::as_bytes(std::span(table)));
+    };
+    const auto shader = translate();
+    if (!shader || !HasOpcode(shader->spirv, 246) || !HasOpcode(shader->spirv, 251)) {
+        if (!shader) {
+            std::cerr << shader.error() << '\n';
+        }
+        return false;
+    }
+    code[9] = branch(0xe24000000007000f, 0x48, 0x28);
+    const auto bypass = translate();
+    return !bypass && bypass.error().message().find("enters a BRX table sequence") != std::string::npos;
+}
+
+bool CheckSampled(const char* dump) {
+    const auto source = std::as_bytes(std::span(&biwa::test::kSampledFragment, 1));
+    const auto shader = TranslateMaxwell(source);
+    if (!shader || !HasOpcode(shader->spirv, 88) || shader->sampled_2d.count() != 1 || !shader->sampled_2d[0]) {
+        return false;
+    }
+    return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
+}
+
 bool CheckUnsupportedResources(std::span<const std::byte> header) {
     constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
     std::array<std::uint64_t, 4> code{
@@ -153,7 +203,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
         return false;
     }
     // Constants from make_maxwell_nso.py: the two vertex jump targets and fragment literal 0.75.
-    constexpr std::array<std::uint32_t, 2> vertex_table{0x88, 0x98};
+    constexpr std::array<std::uint32_t, 2> vertex_table{0x98, 0xb0};
     constexpr std::array<std::uint32_t, 1> fragment_constants{0x3f400000};
     const auto constants = std::as_bytes(stage == ShaderStage::kFragment
         ? std::span<const std::uint32_t>(fragment_constants) : std::span<const std::uint32_t>(vertex_table));
@@ -185,7 +235,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     if (stage == ShaderStage::kVertex) {
         // The BRX table must contain every reachable entry. Its dispatcher uses OpLoopMerge and OpSwitch.
         if (TranslateMaxwell(bytes, constants.first(4)) || !HasOpcode(shader->spirv, 246) ||
-            !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes)) {
+            !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes) || !CheckGuardedTable(bytes)) {
             return false;
         }
     } else if (!CheckUnsupportedResources(bytes)) {
@@ -212,13 +262,14 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
-        !CheckComputeResources(argc == 7 ? argv[6] : nullptr)) {
+        !CheckComputeResources(argc >= 7 ? argv[6] : nullptr) ||
+        !CheckSampled(argc == 8 ? argv[7] : nullptr)) {
         std::cerr << "Maxwell translation, driver reflection, or malformed stage validation failed\n";
         return 1;
     }

@@ -11,6 +11,7 @@
 #include <ranges>
 #include <set>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,9 +35,25 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kR8Unorm: return VK_FORMAT_R8_UNORM;
         case FrameColorFormat::kR32Float: return VK_FORMAT_R32_SFLOAT;
         case FrameColorFormat::kRgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case FrameColorFormat::kBc1Srgb: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        case FrameColorFormat::kBc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
+        case FrameColorFormat::kBc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
+        case FrameColorFormat::kBc5Snorm: return VK_FORMAT_BC5_SNORM_BLOCK;
+        case FrameColorFormat::kBc7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
     }
     return VK_FORMAT_UNDEFINED;
 }
+unsigned CompressedBytes(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK: return 8;
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+        case VK_FORMAT_BC5_SNORM_BLOCK:
+        case VK_FORMAT_BC7_SRGB_BLOCK: return 16;
+        default: return 0;
+    }
+}
+
 constexpr std::array kShaderStages{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
 constexpr std::array kTriangleTopologies{VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
                                          VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
@@ -117,6 +134,8 @@ struct ImageViewKey {
     std::uint32_t first_layer = 0;
     std::uint32_t layers = 1;
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+    std::uint16_t swizzle = 2 | (3 << 3) | (4 << 6) | (5 << 9);
+    bool sampled = false;
     auto operator<=>(const ImageViewKey&) const = default;
 };
 
@@ -183,6 +202,17 @@ struct DeviceChoice {
     VkPhysicalDevice device = VK_NULL_HANDLE;
     std::uint32_t family = 0;
     bool discrete = false;
+};
+
+struct DrawTextureLayout {
+    VkDescriptorSetLayout descriptors = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline = VK_NULL_HANDLE;
+};
+
+struct PreparedDraw {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSet textures = VK_NULL_HANDLE;
 };
 
 struct DrawPipeline {
@@ -285,13 +315,23 @@ struct VulkanFrame::Impl {
                                              std::set<ImageAllocation*>& written);
     void RecordDispatch(const FrameDispatch& command, const PreparedDispatch& prepared);
     Status UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
-    Result<std::vector<VkPipeline>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format);
+    struct DrawBatch;
+    Result<std::vector<PreparedDraw>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format,
+        DrawBatch& batch, ImageAllocation* target, const std::set<ImageAllocation*>& written,
+        const ComputeBatch& compute, std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
+    Result<const DrawTextureLayout*> DrawLayout(const FrameDraw& draw);
+    Result<VkDescriptorSet> PrepareSampled(const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch,
+        ImageAllocation* target, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
+        std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
+    Status UploadSampled(ImageAllocation& image, const FrameSampledTexture& binding, bool base_written,
+                         const std::set<std::pair<std::uint32_t, std::uint32_t>>* slices_written);
     Result<VkImageView> View(ImageAllocation& image, ImageViewKey key);
-    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format);
+    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format,
+                                          VkPipelineLayout layout);
     Result<VkShaderModule> Shader(std::span<const std::uint32_t> words);
     void RecordDraws(const FrameAttachment& target, const VkRenderingAttachmentInfo* depth,
                      const std::optional<FrameClearColor>& clear,
-                     std::span<const FrameDraw> draws, std::span<const VkPipeline> draw_pipelines,
+                     std::span<const FrameDraw> draws, std::span<const PreparedDraw> draw_pipelines,
                      std::size_t first_draw, bool undefined) const;
     void ClearDepth(const FrameAttachment& target, const FrameDepthClear& clear);
     VkRenderingAttachmentInfo UseDepth(const FrameAttachment& target);
@@ -351,6 +391,8 @@ struct VulkanFrame::Impl {
     VkBool32 depth_clamp_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
+    VkBool32 bc_supported = VK_FALSE;
+    VkBool32 anisotropy_supported = VK_FALSE;
     std::map<std::uint64_t, ImageAllocation> images;
     BufferAllocation readback;
     BufferAllocation vertex_upload;
@@ -364,6 +406,7 @@ struct VulkanFrame::Impl {
     VkDescriptorPool driver_pool = VK_NULL_HANDLE;
     VkDescriptorSet driver_set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::map<std::array<std::uint32_t, 2>, DrawTextureLayout> texture_layouts;
     VkDescriptorSetLayout blit_descriptor_layout = VK_NULL_HANDLE;
     VkPipelineLayout blit_pipeline_layout = VK_NULL_HANDLE;
     std::array<VkSampler, 2> blit_samplers{};
@@ -398,6 +441,10 @@ VulkanFrame::Impl::~Impl() {
         }
         if (blit_descriptor_layout) {
             vk.DestroyDescriptorSetLayout(device, blit_descriptor_layout, nullptr);
+        }
+        for (const auto& [key, layout] : texture_layouts) {
+            vk.DestroyPipelineLayout(device, layout.pipeline, nullptr);
+            vk.DestroyDescriptorSetLayout(device, layout.descriptors, nullptr);
         }
         if (pipeline_layout) {
             vk.DestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -545,6 +592,8 @@ Status VulkanFrame::Impl::ChooseDevice() {
             limits = properties.limits;
             dynamic_rendering_supported = dynamic.dynamicRendering;
             depth_clamp_supported = features.features.depthClamp;
+            bc_supported = features.features.textureCompressionBC;
+            anisotropy_supported = features.features.samplerAnisotropy;
             bias_clamp_supported = features.features.depthBiasClamp;
             storage_formats_supported = features.features.shaderStorageImageExtendedFormats;
             break;
@@ -570,6 +619,8 @@ Status VulkanFrame::Impl::CreateDevice() {
     VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
     VkPhysicalDeviceFeatures features{};
     features.shaderStorageImageExtendedFormats = storage_formats_supported;
+    features.textureCompressionBC = bc_supported;
+    features.samplerAnisotropy = anisotropy_supported;
     info.pEnabledFeatures = &features;
     if (dynamic_rendering_supported) {
         dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
@@ -709,7 +760,7 @@ Result<FrameAttachment> VulkanFrame::Impl::TargetImage(std::uint64_t key, FrameE
         }
     }
     if (image.type != VK_IMAGE_TYPE_2D || image.extent.width != extent.width || image.extent.height != extent.height ||
-        image.format != format || image.levels != levels || image.layers != layers) {
+        image.format != format || (levels != 1 && image.levels != levels) || (layers != 1 && image.layers != layers)) {
         return Fail(Errc::kInvalidArgument, "Vulkan texture layout changed without releasing its image");
     }
     FrameAttachment attachment{&image, VK_NULL_HANDLE, image.extent};
@@ -740,9 +791,13 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     VkFormatProperties properties{};
     vk.GetPhysicalDeviceFormatProperties(choice.device, format, &properties);
     const bool depth = format == kDepthFormat;
+    const bool compressed = CompressedBytes(format) != 0;
+    if (compressed && !bc_supported) {
+        return Fail(Errc::kUnsupported, "Vulkan device does not support BC texture compression");
+    }
     const auto required = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
                           (depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                           (draw_enabled && !volume ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0));
+                           (draw_enabled && !volume && !compressed ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0));
     if ((properties.optimalTilingFeatures & required) != required) {
         return Failf(Errc::kUnsupported, "Vulkan format {} lacks the required attachment features",
                      static_cast<int>(format));
@@ -927,10 +982,23 @@ Result<VkImageView> VulkanFrame::Impl::View(ImageAllocation& image, ImageViewKey
     VkImageViewCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     VkImageViewUsageCreateInfo usage{};
-    if (key.format == VK_FORMAT_R8G8B8A8_SRGB && (image.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+    if (key.sampled || (key.format == VK_FORMAT_R8G8B8A8_SRGB && (image.usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
         usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
-        usage.usage = image.usage & ~VK_IMAGE_USAGE_STORAGE_BIT;
+        usage.usage = key.sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : image.usage & ~VK_IMAGE_USAGE_STORAGE_BIT;
         info.pNext = &usage;
+    }
+    constexpr std::array components{VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
+        VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (key.sampled) {
+        std::array<VkComponentSwizzle, 4> mapped{};
+        for (unsigned i = 0; i < mapped.size(); ++i) {
+            const auto component = (key.swizzle >> (3 * i)) & 7;
+            if (component >= components.size()) {
+                return Fail(Errc::kInvalidArgument, "invalid sampled texture swizzle");
+            }
+            mapped[i] = components[component];
+        }
+        info.components = {mapped[0], mapped[1], mapped[2], mapped[3]};
     }
     info.image = image.image;
     info.viewType = key.type != VK_IMAGE_VIEW_TYPE_MAX_ENUM ? key.type :
@@ -1315,9 +1383,10 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
         const auto slice = std::pair{image->level, image->layer};
         const bool layered = image->levels > 1 || image->layers > 1;
         const auto prior_slices = batch.written_slices.find(allocation);
-        const bool initialized = layered ? allocation->initialized_slices.contains(slice) ||
-            (prior_slices != batch.written_slices.end() && prior_slices->second.contains(slice))
-            : allocation->initialized || written.contains(allocation);
+        const bool initialized = (slice.first == 0 && slice.second == 0 &&
+                                  (allocation->initialized || written.contains(allocation))) ||
+            allocation->initialized_slices.contains(slice) ||
+            (prior_slices != batch.written_slices.end() && prior_slices->second.contains(slice));
         if (access.read && !initialized) {
             return Failf(Errc::kInvalidArgument, "compute storage image slot {} has no initialized contents", i);
         }
@@ -1590,8 +1659,278 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
     return WriteBuffer(driver_buffer, values);
 }
 
-Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format) {
-    std::vector<VkPipeline> prepared;
+struct VulkanFrame::Impl::DrawBatch {
+    explicit DrawBatch(Impl& owner) : owner(owner) {}
+    ~DrawBatch() {
+        if (pool) {
+            owner.vk.DestroyDescriptorPool(owner.device, pool, nullptr);
+        }
+        for (const auto& [key, sampler] : samplers) {
+            owner.vk.DestroySampler(owner.device, sampler, nullptr);
+        }
+    }
+
+    Status Prepare(std::span<const FrameDraw> draws) {
+        std::uint64_t descriptor_count = 0;
+        std::uint64_t sets = 0;
+        for (const auto& draw : draws) {
+            const auto count = draw.sampled[0].size() + draw.sampled[1].size();
+            descriptor_count += count;
+            sets += count != 0;
+        }
+        if (!sets) {
+            return {};
+        }
+        if (descriptor_count > UINT32_MAX) {
+            return Fail(Errc::kInvalidArgument, "too many sampled graphics descriptors in a submission");
+        }
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                        static_cast<std::uint32_t>(descriptor_count)};
+        const VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+                                              static_cast<std::uint32_t>(sets), 1, &size};
+        return VkCheck(owner.vk.CreateDescriptorPool(owner.device, &info, nullptr, &pool),
+                       "create graphics texture descriptor pool");
+    }
+
+    Impl& owner;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    using SamplerKey = std::tuple<std::uint8_t, std::uint8_t, std::array<std::uint8_t, 3>,
+                                  float, float, float, float, VkBorderColor>;
+    std::map<SamplerKey, VkSampler> samplers;
+};
+
+Result<const DrawTextureLayout*> VulkanFrame::Impl::DrawLayout(const FrameDraw& draw) {
+    std::array<std::uint32_t, 2> key{};
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    for (unsigned stage = 0; stage < key.size(); ++stage) {
+        if (!draw.shaders[stage]) {
+            continue;
+        }
+        const auto mask = draw.shaders[stage]->sampled_2d;
+        if (mask.count() > std::min(limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages)) {
+            return Fail(Errc::kUnsupported, "graphics texture bindings exceed per-stage Vulkan limits");
+        }
+        key[stage] = static_cast<std::uint32_t>(mask.to_ulong());
+        for (unsigned slot = 0; slot < mask.size(); ++slot) {
+            if (mask[slot]) {
+                bindings.push_back({stage * kMaxwellSampledSlots + slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                    1, kShaderStages[stage], nullptr});
+            }
+        }
+    }
+    if (bindings.empty()) {
+        return nullptr;
+    }
+    if (bindings.size() > std::min(limits.maxDescriptorSetSamplers, limits.maxDescriptorSetSampledImages)) {
+        return Fail(Errc::kUnsupported, "graphics texture bindings exceed aggregate Vulkan limits");
+    }
+    const auto [it, inserted] = texture_layouts.try_emplace(key);
+    auto& layout = it->second;
+    if (inserted) {
+        const VkDescriptorSetLayoutCreateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                                  static_cast<std::uint32_t>(bindings.size()), bindings.data()};
+        auto status = VkCheck(vk.CreateDescriptorSetLayout(device, &set, nullptr, &layout.descriptors),
+                              "create graphics texture binding layout");
+        if (status) {
+            const VkDescriptorSetLayout sets[]{driver_layout, layout.descriptors};
+            const VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, sets, 0, nullptr};
+            status = VkCheck(vk.CreatePipelineLayout(device, &info, nullptr, &layout.pipeline),
+                             "create sampled graphics pipeline layout");
+        }
+        if (!status) {
+            if (layout.descriptors) {
+                vk.DestroyDescriptorSetLayout(device, layout.descriptors, nullptr);
+            }
+            texture_layouts.erase(it);
+            return std::unexpected(status.error());
+        }
+    }
+    return &layout;
+}
+
+Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampledTexture& binding, bool base_written,
+                                       const std::set<std::pair<std::uint32_t, std::uint32_t>>* slices_written) {
+    std::vector<std::byte> bytes;
+    std::vector<VkBufferImageCopy> copies;
+    const auto compressed = CompressedBytes(image.format);
+    const auto block = compressed ? 4u : 1u;
+    const auto element = compressed ? compressed : image.format == VK_FORMAT_R8_UNORM ? 1u
+        : image.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : 4u;
+    for (auto level = binding.first_level; level < binding.first_level + binding.level_count; ++level) {
+        const auto slice = std::pair{level, binding.layer};
+        if ((level == 0 && binding.layer == 0 && (base_written || image.initialized)) ||
+            image.initialized_slices.contains(slice) || (slices_written && slices_written->contains(slice))) {
+            continue;
+        }
+        if (!binding.load) {
+            return Failf(Errc::kInvalidArgument, "sampled texture {} mip {} layer {} has no pixels", binding.texture,
+                         level, binding.layer);
+        }
+        auto mip = binding.load(level, binding.layer);
+        if (!mip) {
+            return std::unexpected(std::move(mip.error()));
+        }
+        const auto width = std::max(1u, image.extent.width >> level);
+        const auto height = std::max(1u, image.extent.height >> level);
+        const auto expected = std::uint64_t{(width + block - 1) / block} * ((height + block - 1) / block) * element;
+        if (mip->size() != expected) {
+            return Fail(Errc::kInvalidArgument, "sampled texture upload has an incorrect mip byte count");
+        }
+        const auto offset = (bytes.size() + std::max(4u, element) - 1) & ~(std::size_t{std::max(4u, element)} - 1);
+        bytes.resize(offset);
+        bytes.insert(bytes.end(), mip->begin(), mip->end());
+        copies.push_back({offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, level, binding.layer, 1}, {}, {width, height, 1}});
+    }
+    if (copies.empty()) {
+        return {};
+    }
+    BufferAllocation staging;
+    const auto upload = [&]() -> Status {
+        BIWA_RETURN_IF_ERROR(CreateBuffer(staging, bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        BIWA_RETURN_IF_ERROR(WriteBuffer(staging, bytes));
+        BIWA_RETURN_IF_ERROR(BeginCommands());
+        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vk.CmdCopyBufferToImage(commands, staging.buffer, image.image, image.layout,
+                                static_cast<std::uint32_t>(copies.size()), copies.data());
+        return EndAndSubmit();
+    };
+    auto status = upload();
+    if (!status) {
+        vk.DeviceWaitIdle(device);
+    } else {
+        for (const auto& copy : copies) {
+            image.initialized_slices.emplace(copy.imageSubresource.mipLevel, binding.layer);
+            image.initialized |= copy.imageSubresource.mipLevel == 0 && binding.layer == 0;
+        }
+    }
+    ReleaseBuffer(staging);
+    return status;
+}
+
+Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
+    const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch, ImageAllocation* target,
+    const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
+    std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
+    constexpr std::array wrap{VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        VK_SAMPLER_ADDRESS_MODE_MAX_ENUM, VK_SAMPLER_ADDRESS_MODE_MAX_ENUM,
+        VK_SAMPLER_ADDRESS_MODE_MAX_ENUM, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    std::array<VkDescriptorImageInfo, 2 * kMaxwellSampledSlots> descriptors{};
+    std::vector<VkWriteDescriptorSet> writes;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!batch.pool) {
+        return Fail(Errc::kInvalidArgument, "draw has no sampled descriptors");
+    }
+    const VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+                                                batch.pool, 1, &layout.descriptors};
+    BIWA_RETURN_IF_ERROR(VkCheck(vk.AllocateDescriptorSets(device, &allocate, &set), "allocate graphics texture descriptors"));
+    for (unsigned stage = 0; stage < draw.sampled.size(); ++stage) {
+        if (!draw.shaders[stage]) {
+            continue;
+        }
+        const auto mask = draw.shaders[stage]->sampled_2d;
+        for (unsigned slot = 0; slot < mask.size(); ++slot) {
+            if (!mask[slot]) {
+                continue;
+            }
+            const auto& bindings = draw.sampled[stage];
+            const auto it = std::ranges::find(bindings, slot, &FrameSampledTexture::slot);
+            if (it == bindings.end()) {
+                return Failf(Errc::kInvalidArgument, "graphics stage {} texture slot {} is unbound", stage, slot);
+            }
+            const auto& bound = *it;
+            const auto format = ColorFormat(bound.view_format);
+            const auto base = ColorFormat(bound.format);
+            if (base != format && (std::ranges::find(kColorFormats, base) == kColorFormats.end() ||
+                                   std::ranges::find(kColorFormats, format) == kColorFormats.end())) {
+                return Fail(Errc::kUnsupported, "incompatible sampled image view format");
+            }
+            auto allocation = TargetImage(bound.texture, bound.extent, base, format, false, bound.levels, bound.layers);
+            if (!allocation) {
+                return std::unexpected(allocation.error());
+            }
+            auto& image = *allocation->image;
+            if (&image == target) {
+                return Fail(Errc::kUnsupported, "graphics draw samples its active color attachment");
+            }
+            if (bound.layer >= image.layers || bound.first_level >= image.levels || !bound.level_count ||
+                bound.level_count > image.levels - bound.first_level ||
+                bound.min_filter > 5 || bound.mag_filter > 1 ||
+                std::ranges::any_of(bound.wrap, [&](auto v) { return v >= wrap.size() || wrap[v] == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM; }) ||
+                !std::isfinite(bound.min_lod) || !std::isfinite(bound.max_lod) || !std::isfinite(bound.bias) ||
+                !std::isfinite(bound.anisotropy)) {
+                return Failf(Errc::kUnsupported, "graphics texture slot {} has unsupported view or sampler", slot);
+            }
+            VkFormatProperties features{};
+            vk.GetPhysicalDeviceFormatProperties(choice.device, format, &features);
+            const auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                (bound.mag_filter || bound.min_filter % 2 || bound.min_filter >= 4 || bound.anisotropy > 1.f
+                     ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
+            if ((features.optimalTilingFeatures & required) != static_cast<VkFormatFeatureFlags>(required)) {
+                return Failf(Errc::kUnsupported, "graphics texture slot {} has unsupported format/filter combination", slot);
+            }
+            const auto prior = compute.written_slices.find(&image);
+            BIWA_RETURN_IF_ERROR(UploadSampled(image, bound, written.contains(&image),
+                prior != compute.written_slices.end() ? &prior->second : nullptr));
+            const auto view = View(image, {format, VK_IMAGE_ASPECT_COLOR_BIT, bound.first_level, bound.level_count,
+                                          bound.layer, 1, VK_IMAGE_VIEW_TYPE_2D, bound.swizzle, true});
+            if (!view) {
+                return std::unexpected(view.error());
+            }
+            VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sampler.magFilter = bound.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            sampler.minFilter = bound.min_filter % 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            sampler.mipmapMode = bound.min_filter >= 4 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sampler.addressModeU = wrap[bound.wrap[0]];
+            sampler.addressModeV = wrap[bound.wrap[1]];
+            sampler.addressModeW = wrap[bound.wrap[2]];
+            if (std::ranges::find(bound.wrap, 5) != bound.wrap.end()) {
+                if (bound.border == FrameClearColor{0, 0, 0, 1}) {
+                    sampler.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+                } else if (bound.border == FrameClearColor{1, 1, 1, 1}) {
+                    sampler.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+                } else if (bound.border != FrameClearColor{}) {
+                    return Fail(Errc::kUnsupported, "custom graphics texture border color is unsupported");
+                }
+            }
+            sampler.mipLodBias = std::clamp(bound.bias, -limits.maxSamplerLodBias, limits.maxSamplerLodBias);
+            sampler.minLod = std::max(0.f, bound.min_lod);
+            sampler.maxLod = bound.min_filter >= 2 ? std::max(sampler.minLod, bound.max_lod) : sampler.minLod;
+            if (bound.anisotropy > 1.f) {
+                if (!anisotropy_supported) {
+                    return Fail(Errc::kUnsupported, "Vulkan device lacks graphics sampler anisotropy");
+                }
+                sampler.anisotropyEnable = VK_TRUE;
+                sampler.maxAnisotropy = std::min(bound.anisotropy, limits.maxSamplerAnisotropy);
+            }
+            const DrawBatch::SamplerKey key{bound.min_filter, bound.mag_filter, bound.wrap, sampler.mipLodBias,
+                sampler.minLod, sampler.maxLod, sampler.maxAnisotropy, sampler.borderColor};
+            const auto [cached, inserted] = batch.samplers.try_emplace(key, VK_NULL_HANDLE);
+            if (inserted) {
+                auto created = VkCheck(vk.CreateSampler(device, &sampler, nullptr, &cached->second),
+                                       "create sampled graphics sampler");
+                if (!created) {
+                    batch.samplers.erase(cached);
+                    return std::unexpected(created.error());
+                }
+            }
+            const auto index = stage * kMaxwellSampledSlots + slot;
+            descriptors[index] = {cached->second, *view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, index, 0, 1,
+                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &descriptors[index], nullptr, nullptr});
+            sample_uses[&image] |= stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        }
+    }
+    vk.UpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    return set;
+}
+
+Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
+    std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format, DrawBatch& batch,
+    ImageAllocation* target, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
+    std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
+    std::vector<PreparedDraw> prepared;
     if (draws.empty()) {
         return prepared;
     }
@@ -1608,6 +1947,19 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
         return false;
     });
     for (const auto& draw : draws) {
+        const auto resources = DrawLayout(draw);
+        if (!resources) {
+            return std::unexpected(resources.error());
+        }
+        PreparedDraw result{};
+        result.layout = *resources ? (*resources)->pipeline : pipeline_layout;
+        if (*resources) {
+            const auto set = PrepareSampled(draw, **resources, batch, target, written, compute, sample_uses);
+            if (!set) {
+                return std::unexpected(set.error());
+            }
+            result.textures = *set;
+        }
         const bool programmable = draw.shaders[0] != nullptr;
         const auto it = std::ranges::find_if(pipelines, [&](const DrawPipeline& pipeline) {
             return pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.format == format &&
@@ -1618,12 +1970,13 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
                      pipeline.shaders[0].lock() == draw.shaders[0] && pipeline.shaders[1].lock() == draw.shaders[1]));
         });
         if (it != pipelines.end()) {
-            prepared.push_back(it->handle);
+            result.pipeline = it->handle;
+            prepared.push_back(result);
             continue;
         }
         // Reserve the slot before creating the Vulkan object so allocation failure cannot leak it.
         pipelines.emplace_back();
-        const auto pipeline = CreateDrawPipeline(draw, format, depth_format);
+        const auto pipeline = CreateDrawPipeline(draw, format, depth_format, result.layout);
         if (!pipeline) {
             pipelines.pop_back();
             return std::unexpected(pipeline.error());
@@ -1631,12 +1984,14 @@ Result<std::vector<VkPipeline>> VulkanFrame::Impl::PrepareDraws(std::span<const 
         pipelines.back() = {*pipeline, draw.layout, draw.color, format, depth_format, programmable, draw.zero_to_one_depth,
                             draw.raster.depth_clamp, draw.raster.sample_enabled,
                             {draw.shaders[0], draw.shaders[1]}};
-        prepared.push_back(*pipeline);
+        result.pipeline = *pipeline;
+        prepared.push_back(result);
     }
     return prepared;
 }
 
-Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format) {
+Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format,
+                                                         VkPipelineLayout layout) {
     const bool programmable = draw.shaders[0] != nullptr;
     const auto vert = Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[0]->spirv) : kPositionColorVertex);
     if (!vert) {
@@ -1742,7 +2097,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     info.pDepthStencilState = &depth_stencil;
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic;
-    info.layout = pipeline_layout;
+    info.layout = layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     const auto result = vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
     vk.DestroyShaderModule(device, *frag, nullptr);
@@ -1753,7 +2108,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
 
 void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRenderingAttachmentInfo* depth,
                                     const std::optional<FrameClearColor>& clear,
-                                    std::span<const FrameDraw> draws, std::span<const VkPipeline> draw_pipelines,
+                                    std::span<const FrameDraw> draws, std::span<const PreparedDraw> draw_pipelines,
                                     std::size_t first_draw, bool undefined) const {
     VkRenderingAttachmentInfo attachment{};
     attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1778,7 +2133,7 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
     for (std::size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
         const auto& raster = draw.raster;
-        vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i]);
+        vk.CmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i].pipeline);
         const auto viewport = DrawViewport(raster, target.extent);
         const auto scissor = DrawScissor(raster, target.extent);
         vk.CmdSetViewport(commands, 0, 1, &viewport);
@@ -1807,13 +2162,17 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
                                static_cast<VkStencilOp>(((stencil >> 8) & 15) - 1),
                                static_cast<VkCompareOp>((stencil & 15) - 1));
         }
+        if (draw_pipelines[i].textures) {
+            vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i].layout, 1, 1,
+                                     &draw_pipelines[i].textures, 0, nullptr);
+        }
         if (ReadsUniforms(draw)) {
             const auto draw_index = first_draw + i;
             const auto offset = (draw_index * kShaderStages.size()) * driver_stride;
             const std::uint32_t offsets[]{static_cast<std::uint32_t>(offset),
                                           static_cast<std::uint32_t>(offset + driver_stride),
                                           indexed_offsets[draw_index][0], indexed_offsets[draw_index][1]};
-            vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+            vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i].layout,
                                      0, 1, &driver_set, std::size(offsets), offsets);
         }
         const VkDeviceSize buffer_offset = draw.vertex_offset;
@@ -2478,8 +2837,9 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
     struct PreparedPass {
         FrameAttachment target;
         std::optional<FrameAttachment> depth;
-        std::vector<VkPipeline> pipelines;
+        std::vector<PreparedDraw> pipelines;
         bool preserve_contents;
+        std::map<ImageAllocation*, VkPipelineStageFlags> sample_uses;
     };
     struct PreparedCopy {
         ImageAllocation* source;
@@ -2490,7 +2850,9 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
     std::set<ImageAllocation*> written;
     ComputeBatch compute(*this);
     BlitBatch blit(*this, work);
+    DrawBatch graphics(*this);
     BIWA_RETURN_IF_ERROR(compute.Prepare(work));
+    BIWA_RETURN_IF_ERROR(graphics.Prepare(draws));
     if (!compute.dirty_ranges.empty() && !writes) {
         return Fail(Errc::kInvalidArgument, "compute storage writes require a readback destination");
     }
@@ -2593,17 +2955,20 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             written.insert(depth->image);
         }
         BIWA_RETURN_IF_ERROR(ValidateDraws(pass.extent, depth.has_value(), vertices, pass_draws));
-        auto draw_pipelines = PrepareDraws(pass_draws, view_format, depth ? kDepthFormat : VK_FORMAT_UNDEFINED);
-        if (!draw_pipelines) {
-            return std::unexpected(draw_pipelines.error());
-        }
         auto target = TargetImage(pass.texture, pass.extent, format, view_format, use_view);
         if (!target) {
             return std::unexpected(target.error());
         }
+        std::map<ImageAllocation*, VkPipelineStageFlags> sample_uses;
+        auto draw_pipelines = PrepareDraws(pass_draws, view_format, depth ? kDepthFormat : VK_FORMAT_UNDEFINED,
+                                          graphics, target->image, written, compute, sample_uses);
+        if (!draw_pipelines) {
+            return std::unexpected(draw_pipelines.error());
+        }
         const bool preserve_contents = target->image->initialized || written.contains(target->image);
         written.insert(target->image);
-        prepared.emplace_back(PreparedPass{*target, depth, std::move(*draw_pipelines), preserve_contents});
+        prepared.emplace_back(PreparedPass{*target, depth, std::move(*draw_pipelines), preserve_contents,
+                                            std::move(sample_uses)});
     }
     if (prepared.empty()) {
         return {};
@@ -2656,6 +3021,9 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         const auto& desc = std::get<FramePass>(work[i]);
         auto& image = *pass.target.image;
         if (pass.target.view) {
+            for (const auto& [source, stages] : pass.sample_uses) {
+                UseImage(*source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages, VK_ACCESS_SHADER_READ_BIT);
+            }
             // Load prior output whenever this pass starts without a clear. An untouched image
             // has undefined contents and uses a discard load instead.
             UseImage(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,

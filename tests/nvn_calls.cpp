@@ -8,10 +8,12 @@
 #include <iostream>
 #include <span>
 #include <string_view>
+#include <tuple>
 
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/memory.h"
 #include "support/maxwell_compute.h"
+#include "support/maxwell_sampled.h"
 
 namespace {
 
@@ -858,6 +860,162 @@ bool TestHdrBlit() {
     return expect(linear, true) && expect(nearest, false);
 }
 
+bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
+    if (!nvn.pixels()) {
+        return true;
+    }
+    constexpr auto texture_builder = kMemory + 0x200;
+    constexpr auto pool_builder = kMemory + 0x1c0;
+    constexpr auto buffer_builder = kMemory + 0x600;
+    constexpr auto sampler_builder = kMemory + 0x800;
+    constexpr auto view = kMemory + 0x840;
+    constexpr auto data = kMemory + 0x880;
+    constexpr auto gpu = kMemory + 0xe000, packaged = kMemory + 0xe100;
+    constexpr auto sampler = kMemory + 0xe200, descriptors = kMemory + 0xe300, samplers = kMemory + 0xe340;
+    constexpr auto shader_pool = kMemory + 0xe380, program = kMemory + 0xe500;
+    constexpr auto vertex = kResourceStorage, fragment = vertex + 0x1000;
+    constexpr auto vertices = kPoolStorage + 0x3000;
+    constexpr auto attrib = kMemory + 0x980, stream = kMemory + 0x988;
+    constexpr auto kBcOffset = 0x3400, kGpuOffset = 0x3800;
+    constexpr std::array<std::uint32_t, 20> vertex_header{
+        0x00060461, 0, 0, 0, 0x000ff000, 0, 3, 0, 0, 0, 0, 0, 0x00007000, 0, 0, 0, 0, 0, 0, 0};
+    constexpr std::array<std::uint64_t, 8> vertex_code{0, 0xefd8ff800807ff00,
+        0x010000000007f002, 0xeff17f800707ff00, 0, 0xe30000000007000f, 0, 0};
+    const auto write_stage = [&](auto addr, const auto& header, const auto& code) {
+        constexpr std::uint32_t magic = 0x12345678;
+        std::array<std::uint32_t, 0x708 / 4> control{};
+        control[0] = 0x98761234;
+        control[0x20 / 4] = sizeof(control);
+        control[0x704 / 4] = 0x30 + sizeof(header) + sizeof(code);
+        return Write(&memory, addr, &magic, sizeof(magic)) &&
+               Write(&memory, addr + 0x30, header.data(), sizeof(header)) &&
+               Write(&memory, addr + 0x80, code.data(), sizeof(code)) &&
+               Write(&memory, addr + 0x200, control.data(), sizeof(control));
+    };
+    BiwaCpu cpu{};
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> registers) {
+        const auto address = Resolve(memory, context, lookup, name);
+        const auto invoke = Slot(context, address);
+        cpu = {};
+        cpu.pc = address;
+        std::ranges::copy(registers, cpu.x);
+        if (!invoke || invoke(&cpu, &context) != BIWA_NSO_OK ||
+            ((name.ends_with("Initialize") || name == "nvnProgramSetShaders") && !cpu.x[0])) {
+            std::cerr << "Graphics sampling failed at " << name << '\n';
+            if (nvn.failure()) {
+                std::cerr << *nvn.failure() << '\n';
+            }
+            return false;
+        }
+        return true;
+    };
+    constexpr std::array stages{vertex, vertex + 0x200, fragment, fragment + 0x200};
+    // The 16x16 BC1 base mip takes one GOB. The second mip's block at (1, 1)
+    // is at byte 8 + 16 inside its GOB, with an opaque red RGB565 endpoint.
+    constexpr auto bc_red = UINT64_C(0xf800f800);
+    constexpr auto gobs = UINT64_C(0x1000700000000);
+    constexpr std::array<biwa::graphics::DrawVertex, 3> triangle{{
+        {-1.f, -1.f, {}}, {3.f, -1.f, {}}, {-1.f, 3.f, {}},
+    }};
+    constexpr std::array red_to_blue{4u, 3u, 2u, 5u};
+    constexpr std::array green{0.f, 1.f, 0.f, 1.f};
+    constexpr std::array blue_clear{0.125f, 0.f, 0.f, 1.f};
+    constexpr std::array region{0u, 0u, 0u, 16u, 16u, 1u};
+    if (!write_stage(vertex, vertex_header, vertex_code) || !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !Write(&memory, data + 0x40, &gobs, sizeof(gobs)) ||
+        !Write(&memory, data + 0x60, green.data(), sizeof(green)) ||
+        !Write(&memory, data + 0x80, region.data(), sizeof(region)) ||
+        !Write(&memory, data + 0xa0, &kTexture, sizeof(kTexture)) ||
+        !Write(&memory, data + 0xb0, blue_clear.data(), sizeof(blue_clear)) ||
+        !Write(&memory, vertices, triangle.data(), sizeof(triangle)) ||
+        !Write(&memory, kPoolStorage + kBcOffset + 512 + 24, &bc_red, sizeof(bc_red)) ||
+        !call("nvnMemoryPoolBuilderSetDefaults", {pool_builder}) ||
+        !call("nvnMemoryPoolBuilderSetDevice", {pool_builder, kDevice}) ||
+        !call("nvnMemoryPoolBuilderSetFlags", {pool_builder, 0x52}) ||
+        !call("nvnMemoryPoolBuilderSetStorage", {pool_builder, kResourceStorage, 0x5000}) ||
+        !call("nvnMemoryPoolInitialize", {shader_pool, pool_builder}) ||
+        !call("nvnProgramInitialize", {program, kDevice}) ||
+        !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !call("nvnBufferBuilderSetDefaults", {buffer_builder}) ||
+        !call("nvnBufferBuilderSetDevice", {buffer_builder, kDevice}) ||
+        !call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, 0x3000, sizeof(triangle)}) ||
+        !call("nvnBufferInitialize", {kBuffer, buffer_builder}) ||
+        !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
+        !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 16, 16}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kGpuOffset}) ||
+        !call("nvnTextureInitialize", {gpu, texture_builder}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x46}) ||
+        !call("nvnTextureBuilderSetLevels", {texture_builder, 2}) ||
+        !call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, data + 0x40}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kBcOffset}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnSamplerBuilderSetDefaults", {sampler_builder}) ||
+        !call("nvnSamplerBuilderSetDevice", {sampler_builder, kDevice}) ||
+        !call("nvnSamplerInitialize", {sampler, sampler_builder}) ||
+        !call("nvnTexturePoolInitialize", {descriptors, kPool, 0, 258}) ||
+        !call("nvnSamplerPoolInitialize", {samplers, shader_pool, 0x2800, 257}) ||
+        !call("nvnSamplerPoolRegisterSampler", {samplers, 256, sampler}) ||
+        !call("nvnVertexAttribStateSetDefaults", {attrib}) ||
+        !call("nvnVertexAttribStateSetFormat", {attrib, 0x16, 0}) ||
+        !call("nvnVertexStreamStateSetDefaults", {stream}) ||
+        !call("nvnVertexStreamStateSetStride", {stream, sizeof(triangle[0])}) ||
+        !call("nvnTextureViewSetDefaults", {view}) ||
+        !call("nvnTextureViewSetLevels", {view, 1, 1}) ||
+        !call("nvnTextureViewSetSwizzle", {view, red_to_blue[0], red_to_blue[1], red_to_blue[2], red_to_blue[3]}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0})) {
+        return false;
+    }
+    const auto run = [&](unsigned texture_id, bool clear_gpu) {
+        if (!call("nvnCommandBufferBeginRecording", {kCommand}) ||
+            (clear_gpu && !call("nvnCommandBufferClearTexture", {kCommand, gpu, 0, data + 0x80, data + 0x60, 15})) ||
+            !call("nvnCommandBufferSetRenderTargets", {kCommand, 1, data + 0xa0, 0, 0, 0}) ||
+            !call("nvnCommandBufferClearColor", {kCommand, 0, data + 0xb0, 15}) ||
+            !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors}) ||
+            !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers}) ||
+            !call("nvnCommandBufferBindProgram", {kCommand, program, 3}) ||
+            !call("nvnCommandBufferBindVertexAttribState", {kCommand, 1, attrib}) ||
+            !call("nvnCommandBufferBindVertexStreamState", {kCommand, 1, stream}) ||
+            !call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, sizeof(triangle)}) ||
+            !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
+            return false;
+        }
+        const auto texture_handle = cpu.x[0];
+        if (!Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
+            !call("nvnCommandBufferBindTextures", {kCommand, 1, 0, 1, data + 0xc0}) ||
+            !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) ||
+            !call("nvnCommandBufferEndRecording", {kCommand})) {
+            return false;
+        }
+        const auto handle = cpu.x[0];
+        return Write(&memory, data + 0xc0, &handle, sizeof(handle)) &&
+               call("nvnQueueSubmitCommands", {kQueue, 1, data + 0xc0}) &&
+               call("nvnQueuePresentTexture", {kQueue, kWindow, 0}) &&
+               call("nvnQueueAcquireTexture", {kQueue, kWindow, data + 0xd0}) && cpu.x[0] == 0 &&
+               call("nvnDeviceFinalizeCommandHandle", {kDevice, handle});
+    };
+    for (const auto& [id, clear, expected] : std::array{
+             std::tuple{256u, false, biwa::graphics::Rgba8{0, 0, 255, 255}},
+             std::tuple{257u, true, biwa::graphics::Rgba8{0, 255, 0, 255}},
+             std::tuple{257u, false, biwa::graphics::Rgba8{0, 255, 0, 255}}}) {
+        if (!run(id, clear) || !nvn.pixels() || nvn.pixels()->center != expected) {
+            std::cerr << "Unexpected fragment after sampling descriptor " << id << " (clear=" << clear << ")";
+            if (nvn.pixels()) {
+                for (auto byte : nvn.pixels()->center) {
+                    std::cerr << ' ' << static_cast<unsigned>(byte);
+                }
+            }
+            std::cerr << '\n';
+            return false;
+        }
+    }
+    return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
+           call("nvnMemoryPoolFinalize", {shader_pool});
+}
+
 bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
     if (!nvn.pixels()) {
         return true;  // The preceding tests already verified the ABI on a host without Vulkan.
@@ -1098,10 +1256,11 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
 int main() {
     GuestMemory memory;
     if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
+        !memory.Map(kMemory + 0xe000, 0x1000, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kSecondStorage, kSecondSize, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kReadOnly, 0x4000, GuestAccess::kRead) ||
         !memory.Map(kShaderStorage, 0x5000, GuestAccess::kRead | GuestAccess::kWrite) ||
-        !memory.Map(kResourceStorage, 0x4000, GuestAccess::kRead | GuestAccess::kWrite)) {
+        !memory.Map(kResourceStorage, 0x5000, GuestAccess::kRead | GuestAccess::kWrite)) {
         return 1;
     }
     NvnFrame nvn(biwa::graphics::FrameMode::kOffscreen, biwa::graphics::FramePipeline::kPositionColor);
@@ -1175,6 +1334,7 @@ int main() {
         return 1;
     }
     return TestMultipleResources(memory, context, lookup, nvn) &&
+           TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
            TestHdrBlit() &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;

@@ -277,6 +277,13 @@ class NvnFrame {
         FrameDepthClear clear;
     };
 
+    struct SampledBinding {
+        unsigned slot;
+        std::shared_ptr<Texture> texture;
+        TextureView view;
+        SamplerState sampler;
+    };
+
     struct DrawRange {
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
@@ -289,6 +296,7 @@ class NvnFrame {
         FrameDraw draw;
         ProgramStages shaders;
         std::array<StageUniforms, kComputeStage> uniforms{};
+        std::array<std::vector<SampledBinding>, 2> sampled{};
     };
 
     struct UniformUpdate {
@@ -360,6 +368,7 @@ class NvnFrame {
         std::uint32_t layers;
         std::optional<KnownClear> uniform_color;
         bool has_contents = false;
+        TextureBuilder builder{};
     };
 
     struct TextureDescriptor {
@@ -414,7 +423,8 @@ class NvnFrame {
         ProgramStages shaders{};
         std::array<StageUniforms, kNvnShaderStages> uniforms{};
         std::array<std::uint32_t, kMaxwellImageSlots> compute_images{};
-        std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots> compute_textures{};
+        using TextureHandles = std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots>;
+        std::array<TextureHandles, kNvnShaderStages> sampled_textures{};
         std::array<StageStorage, kNvnShaderStages> storage{};
     };
 
@@ -511,7 +521,11 @@ class NvnFrame {
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {});
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool many>
     BiwaNsoResult BindTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    Result<FrameSampledTexture> SampledTexture(const SampledBinding& binding, BiwaNsoContext& context);
+    Result<std::vector<std::byte>> SampledTexels(const Texture& texture, BiwaNsoContext& context,
+                                                std::uint32_t level, std::uint32_t layer);
     BiwaNsoResult BindStorageBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RecordDispatch(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext& context);
