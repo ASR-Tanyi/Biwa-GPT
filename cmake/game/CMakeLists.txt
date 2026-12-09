@@ -42,7 +42,7 @@ foreach(source IN LISTS biwa_generated_sources)
 endforeach()
 target_include_directories(biwa-game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
-foreach(library IN ITEMS biwa_game biwa_boot biwa_graphics biwa_module biwa_nx biwa_lz4
+foreach(library IN ITEMS biwa_game biwa_boot biwa_graphics astcdec-none-static biwa_module biwa_nx biwa_lz4
                          biwa_runtime biwa_a64 biwa_core mbedcrypto everest p256m)
     target_link_libraries(biwa-game PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}${library}${CMAKE_STATIC_LIBRARY_SUFFIX}")

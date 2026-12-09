@@ -1141,6 +1141,23 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Unexpected RGB565 mip sample\n";
         return false;
     }
+    // One LDR void-extent block encodes the same sRGB color across its 4x4 texels.
+    std::array<std::array<std::uint64_t, 2>, 32> astc;
+    astc.fill({UINT64_C(0xfffffffffffffdfc), UINT64_C(0xffff202040408080)});
+    if (!call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 512, astc.data(), sizeof(astc)) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x87}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTextureViewSetFormat", {view, 0x87}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels()) {
+        return false;
+    }
+    const auto [ar, ag, ab, aa] = nvn.pixels()->center;
+    if (std::abs(ar - 55) > 1 || std::abs(ag - 13) > 1 || std::abs(ab - 4) > 1 || aa != 255) {
+        std::cerr << "Unexpected ASTC sRGB mip sample\n";
+        return false;
+    }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});
 }

@@ -66,7 +66,7 @@ target_link_libraries(biwa_lift PUBLIC biwa_module biwa_a64 PRIVATE biwa_runtime
 add_library(biwa_graphics STATIC src/graphics/src/maxwell.cpp src/graphics/src/nvn.cpp
     src/graphics/src/vulkan_frame.cpp)
 target_include_directories(biwa_graphics PUBLIC src/graphics/include)
-target_link_libraries(biwa_graphics PUBLIC biwa_core biwa_runtime PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
+target_link_libraries(biwa_graphics PUBLIC biwa_core biwa_runtime PRIVATE Vulkan::Headers astcdec-none-static ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(biwa_graphics PRIVATE user32)
 endif()
@@ -231,7 +231,7 @@ install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME m
 install(FILES "${biwa_frame_fixture}" DESTINATION examples/first-frame/exefs RENAME main)
 
 install(TARGETS biwa_game biwa_boot biwa_graphics biwa_module biwa_nx biwa_lz4 biwa_runtime
-    biwa_a64 biwa_core mbedcrypto everest p256m ARCHIVE DESTINATION sdk/lib)
+    biwa_a64 biwa_core astcdec-none-static mbedcrypto everest p256m ARCHIVE DESTINATION sdk/lib)
 install(DIRECTORY src/a64/include/ src/core/include/ src/game/include/ src/graphics/include/ src/nx/include/
     src/runtime/include/ "${CMAKE_CURRENT_BINARY_DIR}/src/a64/generated/" "${nlohmann_json_SOURCE_DIR}/include/"
     DESTINATION sdk/include)
@@ -240,6 +240,7 @@ install(FILES third_party/dynarmic/LICENSE.txt DESTINATION licenses RENAME Dynar
 install(FILES third_party/shared_fonts/DroidSans-NOTICE.txt third_party/shared_fonts/Noto-OFL.txt
     third_party/shared_fonts/README.md DESTINATION licenses/shared-fonts)
 install(FILES "${lz4_SOURCE_DIR}/lib/LICENSE" DESTINATION licenses RENAME LZ4.txt)
+install(FILES "${astcenc_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME Astcenc.txt)
 install(FILES "${mbedtls_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME Mbed-TLS.txt)
 install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME nlohmann-json.txt)
 install(FILES "${vulkan_headers_SOURCE_DIR}/LICENSES/Apache-2.0.txt" "${vulkan_headers_SOURCE_DIR}/LICENSES/MIT.txt"

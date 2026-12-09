@@ -9,12 +9,15 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <ranges>
 #include <set>
 #include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <astcenc.h>
 
 #include "biwa/core/file.h"
 #include "blit_spirv.h"
@@ -81,6 +84,32 @@ unsigned CompressedBytes(VkFormat format) {
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return 16;
         default: return 0;
     }
+}
+
+Result<std::vector<std::byte>> DecodeAstc4x4Srgb(std::span<const std::byte> blocks, std::uint32_t width,
+                                               std::uint32_t height) {
+    astcenc_config config{};
+    auto status = astcenc_config_init(ASTCENC_PRF_LDR_SRGB, 4, 4, 1, ASTCENC_PRE_FAST,
+                                      ASTCENC_FLG_DECOMPRESS_ONLY, &config);
+    if (status != ASTCENC_SUCCESS) {
+        return Failf(Errc::kUnsupported, "configure ASTC decoder: {}", astcenc_get_error_string(status));
+    }
+    astcenc_context* raw_context = nullptr;
+    status = astcenc_context_alloc(&config, 1, &raw_context);
+    if (status != ASTCENC_SUCCESS) {
+        return Failf(Errc::kIo, "allocate ASTC decoder: {}", astcenc_get_error_string(status));
+    }
+    const std::unique_ptr<astcenc_context, decltype(&astcenc_context_free)> context(raw_context, astcenc_context_free);
+    std::vector<std::byte> pixels(std::size_t{width} * height * sizeof(Rgba8));
+    void* slices[]{pixels.data()};
+    astcenc_image image{width, height, 1, ASTCENC_TYPE_U8, slices};
+    const astcenc_swizzle rgba{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
+    status = astcenc_decompress_image(context.get(), reinterpret_cast<const std::uint8_t*>(blocks.data()), blocks.size(),
+                                      &image, &rgba, 0);
+    if (status != ASTCENC_SUCCESS) {
+        return Failf(Errc::kCorrupt, "decompress ASTC mip: {}", astcenc_get_error_string(status));
+    }
+    return pixels;
 }
 
 constexpr std::array kShaderStages{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
@@ -1818,6 +1847,12 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
         }
         const auto width = std::max(1u, image.extent.width >> level);
         const auto height = std::max(1u, image.extent.height >> level);
+        if (binding.format == FrameColorFormat::kAstc4x4Srgb && image.format == VK_FORMAT_R8G8B8A8_SRGB) {
+            mip = DecodeAstc4x4Srgb(*mip, width, height);
+            if (!mip) {
+                return std::unexpected(std::move(mip.error()));
+            }
+        }
         const auto expected = std::uint64_t{(width + block - 1) / block} * ((height + block - 1) / block) * element;
         if (mip->size() != expected) {
             return Fail(Errc::kInvalidArgument, "sampled texture upload has an incorrect mip byte count");
@@ -1886,10 +1921,14 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 return Failf(Errc::kInvalidArgument, "graphics stage {} texture slot {} is unbound", stage, slot);
             }
             const auto& bound = *it;
-            const auto format = ColorFormat(bound.view_format);
-            const auto base = ColorFormat(bound.format);
+            auto format = ColorFormat(bound.view_format);
+            auto base = ColorFormat(bound.format);
             if (!CompatibleSampledView(base, format)) {
                 return Fail(Errc::kUnsupported, "incompatible sampled image view format");
+            }
+            if (base == VK_FORMAT_ASTC_4x4_SRGB_BLOCK && !astc_ldr_supported) {
+                // CPU decoding preserves the encoded sRGB bytes. The Vulkan view handles transfer to linear RGB.
+                base = format = VK_FORMAT_R8G8B8A8_SRGB;
             }
             auto allocation = TargetImage(bound.texture, bound.extent, base, format, false, bound.levels, bound.layers);
             if (!allocation) {

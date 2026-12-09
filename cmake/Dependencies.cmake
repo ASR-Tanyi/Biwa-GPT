@@ -37,3 +37,13 @@ FetchContent_Declare(vulkan_headers
 set(VULKAN_HEADERS_ENABLE_TESTS OFF)
 set(VULKAN_HEADERS_ENABLE_INSTALL OFF)
 FetchContent_MakeAvailable(vulkan_headers)
+
+FetchContent_Declare(astcenc
+    URL https://codeload.github.com/ARM-software/astc-encoder/tar.gz/refs/tags/5.3.0
+    URL_HASH SHA256=6bd248f460b90576f90a5499c0f6b8d785b3af3837bcab82607d9a3b5bba77e2
+    EXCLUDE_FROM_ALL SYSTEM)
+set(ASTCENC_DECOMPRESSOR ON CACHE BOOL "" FORCE)
+set(ASTCENC_ISA_NONE ON CACHE BOOL "" FORCE)
+set(ASTCENC_CLI OFF CACHE BOOL "" FORCE)
+set(ASTCENC_WERROR OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(astcenc)
