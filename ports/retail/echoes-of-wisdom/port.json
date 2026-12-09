@@ -63,7 +63,7 @@
       ],
       "runtime": {
         "boot_rtld": true,
-        "heap_capacity": 1610612736,
+        "heap_capacity": 2684354560,
         "system_resource_size": 16777216
       }
     }
