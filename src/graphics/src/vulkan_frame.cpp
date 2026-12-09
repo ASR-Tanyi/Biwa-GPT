@@ -35,6 +35,7 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kRgba8Srgb: return kColorFormats[1];
         case FrameColorFormat::kR11G11B10Float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
         case FrameColorFormat::kR8Unorm: return VK_FORMAT_R8_UNORM;
+        case FrameColorFormat::kRg8Unorm: return VK_FORMAT_R8G8_UNORM;
         case FrameColorFormat::kR32Float: return VK_FORMAT_R32_SFLOAT;
         case FrameColorFormat::kRgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
         case FrameColorFormat::kBc1Unorm: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
@@ -1779,7 +1780,7 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
     const auto compressed = CompressedBytes(image.format);
     const auto block = compressed ? 4u : 1u;
     const auto element = compressed ? compressed : image.format == VK_FORMAT_R8_UNORM ? 1u
-        : image.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : 4u;
+        : image.format == VK_FORMAT_R8G8_UNORM ? 2u : image.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : 4u;
     for (auto level = binding.first_level; level < binding.first_level + binding.level_count; ++level) {
         const auto slice = std::pair{level, binding.layer};
         if ((level == 0 && binding.layer == 0 && (base_written || image.initialized)) ||

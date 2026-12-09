@@ -32,6 +32,7 @@ constexpr bool IsLayered(std::uint32_t target) {
 }
 constexpr std::uint32_t kR8UnormFormat = 0x01;
 constexpr std::uint32_t kR32FloatFormat = 0x0a;
+constexpr std::uint32_t kRg8UnormFormat = 0x0d;
 constexpr std::uint32_t kRgba8Format = 0x25;
 constexpr std::uint32_t kRgba32FloatFormat = 0x2e;
 constexpr std::uint32_t kDepth24Stencil8Format = 0x35;
@@ -164,7 +165,7 @@ constexpr bool IsRgba8(std::uint32_t format) {
 
 constexpr bool IsColorTarget(std::uint32_t format) {
     return IsRgba8(format) || format == kR11G11B10FloatFormat || format == kR8UnormFormat ||
-           format == kR32FloatFormat || format == kRgba32FloatFormat;
+           format == kRg8UnormFormat || format == kR32FloatFormat || format == kRgba32FloatFormat;
 }
 
 constexpr bool CompatibleColorView(std::uint32_t format, std::uint32_t view) {
@@ -180,6 +181,20 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
         case kBc5Unorm:
         case kBc5Snorm:
         case kBc7Srgb: return 16;
+        default: return 0;
+    }
+}
+
+constexpr unsigned TexelBytes(std::uint32_t format) {
+    switch (format) {
+        case kR8UnormFormat: return 1;
+        case kRg8UnormFormat: return 2;
+        case kRgba8Format:
+        case kRgba8SrgbFormat:
+        case kR11G11B10FloatFormat:
+        case kDepth24Stencil8Format:
+        case kR32FloatFormat: return 4;
+        case kRgba32FloatFormat: return 16;
         default: return 0;
     }
 }
@@ -213,6 +228,9 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
     }
     if (format == kR8UnormFormat) {
         return FrameColorFormat::kR8Unorm;
+    }
+    if (format == kRg8UnormFormat) {
+        return FrameColorFormat::kRg8Unorm;
     }
     if (format == kR11G11B10FloatFormat) {
         return FrameColorFormat::kR11G11B10Float;
@@ -1377,12 +1395,9 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
                                                                  const PackagedTextureLayout& packaged) {
     constexpr auto flags = kTextureDisplay | kTextureImage | kTextureCompressible | kTextureLinear |
                            kTextureLinearRenderTarget | kTextureMinimalLayout;
-    const bool four_byte_format = IsRgba8(texture.format) || texture.format == kR11G11B10FloatFormat ||
-                                  texture.format == kDepth24Stencil8Format || texture.format == kR32FloatFormat;
     const auto compressed_block_bytes = CompressedBytes(texture.format);
     const bool compressed = compressed_block_bytes != 0;
-    const auto bytes_per_texel = four_byte_format ? 4u
-        : texture.format == kR8UnormFormat ? 1u : texture.format == kRgba32FloatFormat ? 16u : 0u;
+    const auto bytes_per_texel = TexelBytes(texture.format);
     const bool layered = IsLayered(texture.target);
     const bool volume = texture.target == kTexture3D;
     const auto layers = texture.target == kTextureCube ? 6u : texture.depth;
@@ -2513,8 +2528,7 @@ Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, B
     }
     const auto block_bytes = CompressedBytes(builder.format);
     const auto block_extent = block_bytes ? 4u : 1u;
-    const auto element = block_bytes ? block_bytes : builder.format == kR8UnormFormat ? 1u
-        : builder.format == kRgba32FloatFormat ? 16u : 4u;
+    const auto element = block_bytes ? block_bytes : TexelBytes(builder.format);
     const auto width = std::max(1u, texture.extent.width >> level);
     const auto height = std::max(1u, texture.extent.height >> level);
     const auto row_bytes = std::uint64_t{element} * ((width + block_extent - 1) / block_extent);

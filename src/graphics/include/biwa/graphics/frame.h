@@ -20,7 +20,7 @@ namespace biwa::graphics {
 enum class FrameMode { kOffscreen, kWindow };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
 enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float,
-                              kBc1Unorm, kBc1Srgb, kBc4Unorm, kBc5Unorm, kBc5Snorm, kBc7Srgb, kBc3Srgb };
+                              kBc1Unorm, kBc1Srgb, kBc4Unorm, kBc5Unorm, kBc5Snorm, kBc7Srgb, kBc3Srgb, kRg8Unorm };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
