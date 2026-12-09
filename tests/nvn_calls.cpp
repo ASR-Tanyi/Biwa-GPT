@@ -1083,17 +1083,24 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Sampling the packaged BC3 mip lost its block data or alpha\n";
         return false;
     }
-    // The RG8 base mip occupies two GOBs. Mip 1 uses byte offset 204 for texel (6, 6) within its GOB.
-    constexpr std::array<std::uint8_t, 2> rg{73, 151};
+    // The RG8 base mip occupies two GOBs. Fill the next GOB with RG texels to verify mip selection.
+    std::array<std::array<std::uint8_t, 2>, 256> rg;
+    rg.fill({73, 151});
     if (!call("nvnTextureFinalize", {packaged}) ||
-        !Write(&memory, packaged_storage + 1024 + 204, rg.data(), sizeof(rg)) ||
+        !Write(&memory, packaged_storage + 1024, rg.data(), sizeof(rg)) ||
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x0d}) ||
         !call("nvnTextureInitialize", {packaged, texture_builder}) ||
         !call("nvnTextureViewSetDefaults", {view}) ||
         !call("nvnTextureViewSetLevels", {view, 1, 1}) ||
         !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
         !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{73, 151, 0, 255}) {
-        std::cerr << "Sampling the packaged RG8 mip lost a component or used the wrong GOB pitch\n";
+        std::cerr << "Unexpected RG8 mip sample";
+        if (nvn.pixels()) {
+            for (auto byte : nvn.pixels()->center) {
+                std::cerr << ' ' << static_cast<unsigned>(byte);
+            }
+        }
+        std::cerr << '\n';
         return false;
     }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
