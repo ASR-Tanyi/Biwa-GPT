@@ -47,6 +47,7 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kBc5Snorm: return VK_FORMAT_BC5_SNORM_BLOCK;
         case FrameColorFormat::kBc7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
         case FrameColorFormat::kBc7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
+        case FrameColorFormat::kAstc4x4Srgb: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
     }
     return VK_FORMAT_UNDEFINED;
 }
@@ -76,7 +77,8 @@ unsigned CompressedBytes(VkFormat format) {
         case VK_FORMAT_BC5_UNORM_BLOCK:
         case VK_FORMAT_BC5_SNORM_BLOCK:
         case VK_FORMAT_BC7_UNORM_BLOCK:
-        case VK_FORMAT_BC7_SRGB_BLOCK: return 16;
+        case VK_FORMAT_BC7_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return 16;
         default: return 0;
     }
 }
@@ -422,6 +424,7 @@ struct VulkanFrame::Impl {
     VkBool32 bias_clamp_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
     VkBool32 bc_supported = VK_FALSE;
+    VkBool32 astc_ldr_supported = VK_FALSE;
     VkBool32 anisotropy_supported = VK_FALSE;
     std::map<std::uint64_t, ImageAllocation> images;
     BufferAllocation readback;
@@ -628,6 +631,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             dynamic_rendering_supported = dynamic.dynamicRendering;
             depth_clamp_supported = features.features.depthClamp;
             bc_supported = features.features.textureCompressionBC;
+            astc_ldr_supported = features.features.textureCompressionASTC_LDR;
             anisotropy_supported = features.features.samplerAnisotropy;
             bias_clamp_supported = features.features.depthBiasClamp;
             storage_formats_supported = features.features.shaderStorageImageExtendedFormats;
@@ -655,6 +659,7 @@ Status VulkanFrame::Impl::CreateDevice() {
     VkPhysicalDeviceFeatures features{};
     features.shaderStorageImageExtendedFormats = storage_formats_supported;
     features.textureCompressionBC = bc_supported;
+    features.textureCompressionASTC_LDR = astc_ldr_supported;
     features.samplerAnisotropy = anisotropy_supported;
     info.pEnabledFeatures = &features;
     if (dynamic_rendering_supported) {
@@ -827,7 +832,11 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     vk.GetPhysicalDeviceFormatProperties(choice.device, format, &properties);
     const bool depth = format == kDepthFormat;
     const bool compressed = CompressedBytes(format) != 0;
-    if (compressed && !bc_supported) {
+    const bool astc = format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+    if (astc && !astc_ldr_supported) {
+        return Fail(Errc::kUnsupported, "Vulkan device does not support ASTC LDR texture compression");
+    }
+    if (compressed && !astc && !bc_supported) {
         return Fail(Errc::kUnsupported, "Vulkan device does not support BC texture compression");
     }
     const auto required = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
