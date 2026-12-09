@@ -93,6 +93,14 @@ BiwaCpu RandomCpu(std::mt19937_64& rng, std::uint64_t base, std::uint64_t entry,
 void EdgeInputs(BiwaCpu& cpu, std::uint32_t word, unsigned sample) {
     const unsigned n = (word >> 5) & 31;
     const unsigned m = (word >> 16) & 31;
+    constexpr std::array reductions{0x0e31b800u, 0x0e30a800u, 0x2e30a800u, 0x0e31a800u, 0x2e31a800u};
+    if (std::ranges::find(reductions, word & 0xbf3ffc00u) != reductions.end()) {
+        // Signed extremes in the active half and values that would contaminate a D-form reduction.
+        const auto low = (sample & 1) ? UINT64_C(0xfefdfcfbfaf9f8f7) : UINT64_C(0x7e7d7c7b7a797877);
+        const auto high = (sample & 4) ? UINT64_C(0xffffffffffffffff) : 0;
+        sem_write_v(&cpu, n, sem_vector_halves(low, high));
+        return;
+    }
     // Active subnormals, signed-zero ties, and minimum-normal narrowing. Inactive lanes include NaNs.
     const std::array single_a{0x00000100u, 0x80000000u, 0x7f800001u, 0u};
     const std::array single_b{0x7e967699u, 0x00000000u, 0x7fc00400u, 0u};

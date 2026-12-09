@@ -4,12 +4,14 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <span>
 #include <string_view>
 #include <tuple>
 
+#include "biwa/core/file.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/memory.h"
 #include "support/maxwell_compute.h"
@@ -801,6 +803,47 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     return true;
 }
 
+bool TestFrameDump(const std::filesystem::path& directory) {
+    using namespace biwa::graphics;
+    constexpr FrameExtent extent{8, 4};
+    auto frame = VulkanFrame::Create(FrameMode::kOffscreen, extent, FramePipeline::kClearOnly, 2,
+                                     FrameColorFormat::kRgba8, directory);
+    if (!frame) {
+        if (frame.error().code() == biwa::Errc::kNotFound) {
+            return true;
+        }
+        std::cerr << frame.error() << '\n';
+        return false;
+    }
+    for (const auto* name : {"frame-00000001.ppm", "frame-00000002.ppm",
+                             "frame-00000003.ppm", "frame-00000004.ppm"}) {
+        std::filesystem::remove(directory / name);
+    }
+    constexpr Rgba8 black{0, 0, 0, 255};
+    constexpr Rgba8 color{255, 128, 64, 255};
+    if (!frame->Clear(black) || !frame->Clear(color) || !frame->Clear({255, 128, 64, 128}) ||
+        !frame->Clear(black) || std::filesystem::exists(directory / "frame-00000001.ppm") ||
+        std::filesystem::exists(directory / "frame-00000003.ppm") ||
+        std::filesystem::exists(directory / "frame-00000004.ppm")) {
+        std::cerr << "Frame dumps must skip black frames and identical RGB presentations\n";
+        return false;
+    }
+    constexpr std::string_view header = "P6\n8 4\n255\n";
+    const auto file = biwa::ReadFileBytes(directory / "frame-00000002.ppm");
+    if (!file || file->size() != header.size() + extent.width * extent.height * 3 ||
+        std::memcmp(file->data(), header.data(), header.size()) != 0) {
+        std::cerr << "Frame dump must be a full-resolution binary PPM\n";
+        return false;
+    }
+    for (std::size_t i = header.size(); i < file->size(); i += 3) {
+        if (std::memcmp(file->data() + i, color.data(), 3) != 0) {
+            std::cerr << "Frame dump must preserve the presented RGB channels\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TestHdrBlit() {
     using namespace biwa::graphics;
     auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {8, 8});
@@ -1269,7 +1312,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     GuestMemory memory;
     if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kMemory + 0xe000, 0x1000, GuestAccess::kRead | GuestAccess::kWrite) ||
@@ -1352,6 +1395,6 @@ int main() {
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
-           TestHdrBlit() &&
+           TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

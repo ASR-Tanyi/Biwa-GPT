@@ -81,6 +81,8 @@ The extraction record tracks the base and optional update archives. An unchanged
 2. The loader applies relocations, runs the module initializers, and transfers to the guest entry. Generated code handles lifted blocks. The interpreter handles supported instructions at valid guest targets the build did not cover. Horizon services provide the process environment.
 3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. First-frame acceptance means that a frame drawn by the guest appears on screen. Input, audio, and saves are gameplay milestones.
 
+Pass `--dump-frames <directory>` to save changed non-black presentations as numbered PPM images in windowed or offscreen mode. Filenames use the presentation number, so gaps indicate skipped black or repeated frames. Use a separate directory per run when comparing Checked and Fastmem. PPM files contain full-resolution RGB pixels and are uncompressed.
+
 The launcher prints the guest module and offset, available symbol, and guest frame-pointer backtrace for unhandled SVCs, IPC issues, and NVN failures. `--trace <file>` records JSON Lines with first execution in each module, SVC and IPC requests and results, NVN calls, and terminal faults. It records RomFS read offsets and lengths. `--strict-ipc` stops at the first unknown service, unknown command, unsupported HIPC layout, or missing or unreadable RomFS data. The default lets the guest handle IPC errors.
 
 ### Echoes of Wisdom bring-up

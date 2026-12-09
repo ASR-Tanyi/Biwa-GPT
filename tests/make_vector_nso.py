@@ -52,8 +52,6 @@ def vector_words(rng):
                 yield 0x0E209800 | (q << 30) | (size << 22) | (n << 5) | d
                 compare = n if sample in (1, 3) else m
                 yield 0x2E208C00 | (q << 30) | (size << 22) | (compare << 16) | (n << 5) | d
-                if size < 2 or (size == 2 and q):
-                    yield 0x2E30A800 | (q << 30) | (size << 22) | (n << 5) | d
                 if size < 3:
                     yield 0x2E20AC00 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
                     bits = 8 << size
@@ -85,6 +83,15 @@ def vector_words(rng):
             for extend in range(2):
                 yield (0x0E000000 | (q << 30) | (31 << 16) | (last << 13)
                        | (extend << 12) | (31 << 5) | 31)
+
+    # Across-vector ADDV, SMAXV, UMAXV, SMINV, UMINV.
+    for form in (0x0E31B800, 0x0E30A800, 0x2E30A800, 0x0E31A800, 0x2E31A800):
+        for q, sizes in enumerate(((0, 1), (0, 1, 2))):
+            for size in sizes:
+                for sample in range(8):
+                    d, n = code_registers(rng, sample)
+                    yield form | (q << 30) | (size << 22) | (n << 5) | d
+    yield 0x6EB1A863  # UMINV S3, V3.4S from the SDK's memchr path.
 
     yield 0x0E612BBD  # XTN V29.4H, V29.4S.
     for q in range(2):

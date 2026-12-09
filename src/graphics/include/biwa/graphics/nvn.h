@@ -23,7 +23,8 @@ namespace biwa::graphics {
 
 class NvnFrame {
    public:
-    explicit NvnFrame(FrameMode mode, FramePipeline pipeline = FramePipeline::kClearOnly);
+    explicit NvnFrame(FrameMode mode, FramePipeline pipeline = FramePipeline::kClearOnly,
+                      std::filesystem::path dump_frames = {});
 
     // Ports can identify optional, unbound inputs for a known compute variant.
     using OptionalComputeCube = bool (*)(const Sha256Digest& shader, unsigned slot,
@@ -595,6 +596,7 @@ class NvnFrame {
     bool zero_cube_uploaded_ = false;
     const FrameMode mode_;
     const FramePipeline pipeline_;
+    const std::filesystem::path dump_frames_;
     std::vector<std::string> unimplemented_procedures_;
     struct CachedStage {
         std::shared_ptr<const MaxwellShader> shader;

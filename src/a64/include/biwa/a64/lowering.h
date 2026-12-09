@@ -1587,12 +1587,18 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_cmeq), b.ReadV(n), right, size));
             return Lowered::kDone;
         }
-        case Op::UMAXV: {
+        case Op::ADDV:
+        case Op::SMAXV:
+        case Op::UMAXV:
+        case Op::SMINV:
+        case Op::UMINV: {
             const auto size = (word >> 22) & 3;
             if (size == 3 || (size == 2 && !q)) {
                 return Lowered::kUndefined;
             }
-            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_umaxv), b.ReadV(n), size, q));
+            const unsigned kind = op == Op::ADDV ? SEM_ADDV : op == Op::SMAXV ? SEM_SMAXV :
+                                  op == Op::UMAXV ? SEM_UMAXV : op == Op::SMINV ? SEM_SMINV : SEM_UMINV;
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_reduce), b.ReadV(n), kind, size, q));
             return Lowered::kDone;
         }
         case Op::UMINP: {

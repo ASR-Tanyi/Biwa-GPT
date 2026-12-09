@@ -7,6 +7,7 @@
 #include <compare>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <ranges>
 #include <set>
@@ -15,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "biwa/core/file.h"
 #include "blit_spirv.h"
 #include "position_color_spirv.h"
 #include "vulkan_dispatch.h"
@@ -293,9 +295,10 @@ Result<HWND> OpenWindow(HINSTANCE module) {
 }  // namespace
 
 struct VulkanFrame::Impl {
-    explicit Impl(FrameMode target, FrameExtent size, FramePipeline requested, std::uint32_t images, FrameColorFormat format)
+    explicit Impl(FrameMode target, FrameExtent size, FramePipeline requested, std::uint32_t images,
+                  FrameColorFormat format, std::filesystem::path dumps)
         : mode(target), default_extent(size), draw_enabled(requested != FramePipeline::kClearOnly),
-          preferred_images(images), default_format(format) {}
+          preferred_images(images), default_format(format), dump_frames(std::move(dumps)) {}
     ~Impl();
 
     Status Initialize();
@@ -372,7 +375,9 @@ struct VulkanFrame::Impl {
     Result<std::optional<FramePixels>> PresentTexture(std::uint64_t key, std::uint64_t window, std::uint32_t count);
     void RecordReadback(const ImageAllocation& image) const;
     Status Submit();
-    Result<FramePixels> ReadPixels() const;
+    Status PrepareReadback(VkExtent2D extent);
+    Result<FramePixels> ReadPixels(VkExtent2D extent);
+    Status DumpFrame(VkExtent2D extent, std::span<const Rgba8> pixels);
 #ifdef _WIN32
     Status CreateSurface(Display& display);
     Status CreateSwapchain(Display& display, VkFormat backing, std::uint32_t count);
@@ -406,6 +411,10 @@ struct VulkanFrame::Impl {
     VkBool32 anisotropy_supported = VK_FALSE;
     std::map<std::uint64_t, ImageAllocation> images;
     BufferAllocation readback;
+    const std::filesystem::path dump_frames;
+    std::uint64_t frame_number = 0;
+    std::vector<std::byte> dump_payload;
+    std::vector<std::byte> previous_dump;
     BufferAllocation vertex_upload;
     BufferAllocation vertex_buffer;
     BufferAllocation driver_buffer;
@@ -530,13 +539,14 @@ Status VulkanFrame::Impl::Initialize() {
     vk.LoadInstance(get, instance, mode == FrameMode::kWindow);
     BIWA_RETURN_IF_ERROR(ChooseDevice());
     BIWA_RETURN_IF_ERROR(CreateDevice());
-#ifdef _WIN32
-    if (mode == FrameMode::kWindow) {
-        return {};
+    if (!dump_frames.empty()) {
+        std::error_code error;
+        std::filesystem::create_directories(dump_frames, error);
+        if (error) {
+            return Failf(Errc::kIo, "cannot use frame dump directory {} ({})", dump_frames.string(), error.message());
+        }
     }
-#endif
-    return CreateBuffer(readback, 2 * sizeof(Rgba8), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    return {};
 }
 
 Status VulkanFrame::Impl::ChooseDevice() {
@@ -2312,8 +2322,23 @@ void VulkanFrame::Impl::RecordBlit(const ImageAllocation& image, const Display& 
 }
 #endif
 
+Status VulkanFrame::Impl::PrepareReadback(VkExtent2D extent) {
+    constexpr auto sample_bytes = 2 * sizeof(Rgba8);
+    const auto pixels = std::uint64_t{extent.width} * extent.height;
+    if (!dump_frames.empty() && pixels > (std::numeric_limits<std::size_t>::max() - sample_bytes) / sizeof(Rgba8)) {
+        return Fail(Errc::kInvalidArgument, "frame dump size overflows");
+    }
+    const auto size = sample_bytes + (dump_frames.empty() ? 0 : pixels * sizeof(Rgba8));
+    if (readback.size >= size) {
+        return {};
+    }
+    ReleaseBuffer(readback);
+    return CreateBuffer(readback, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+}
+
 void VulkanFrame::Impl::RecordReadback(const ImageAllocation& image) const {
-    VkBufferImageCopy copies[2]{};
+    VkBufferImageCopy copies[3]{};
     copies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copies[0].imageOffset = {static_cast<std::int32_t>(image.extent.width / 2),
                              static_cast<std::int32_t>(image.extent.height / 2), 0};
@@ -2321,7 +2346,11 @@ void VulkanFrame::Impl::RecordReadback(const ImageAllocation& image) const {
     copies[1] = copies[0];
     copies[1].bufferOffset = sizeof(Rgba8);
     copies[1].imageOffset = {0, 0, 0};
-    vk.CmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 2, copies);
+    copies[2].imageSubresource = copies[0].imageSubresource;
+    copies[2].bufferOffset = 2 * sizeof(Rgba8);
+    copies[2].imageExtent = {image.extent.width, image.extent.height, 1};
+    vk.CmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer,
+                           dump_frames.empty() ? 2 : 3, copies);
     VkBufferMemoryBarrier host{};
     host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2344,7 +2373,7 @@ Status VulkanFrame::Impl::Submit() {
     return VkCheck(vk.WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "wait for the Vulkan frame");
 }
 
-Result<FramePixels> VulkanFrame::Impl::ReadPixels() const {
+Result<FramePixels> VulkanFrame::Impl::ReadPixels(VkExtent2D extent) {
     void* mapped = nullptr;
     BIWA_RETURN_IF_ERROR(
         VkCheck(vk.MapMemory(device, readback.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory"));
@@ -2363,8 +2392,43 @@ Result<FramePixels> VulkanFrame::Impl::ReadPixels() const {
     FramePixels pixels{};
     static_assert(sizeof(pixels) == 2 * sizeof(Rgba8));
     std::memcpy(&pixels, mapped, sizeof(pixels));
+    Status dumped;
+    if (!dump_frames.empty()) {
+        const auto* frame = static_cast<const Rgba8*>(mapped) + 2;
+        // Unmap before propagating a file error or an exception.
+        try {
+            dumped = DumpFrame(extent, {frame, std::size_t{extent.width} * extent.height});
+        } catch (...) {
+            vk.UnmapMemory(device, readback.memory);
+            throw;
+        }
+    }
     vk.UnmapMemory(device, readback.memory);
+    BIWA_RETURN_IF_ERROR(dumped);
     return pixels;
+}
+
+Status VulkanFrame::Impl::DumpFrame(VkExtent2D extent, std::span<const Rgba8> pixels) {
+    ++frame_number;
+    if (std::ranges::none_of(pixels, [](const auto& p) { return p[0] || p[1] || p[2]; })) {
+        previous_dump.clear();
+        return {};
+    }
+    const auto header = std::format("P6\n{} {}\n255\n", extent.width, extent.height);
+    dump_payload.resize(header.size() + pixels.size() * 3);
+    std::memcpy(dump_payload.data(), header.data(), header.size());
+    auto* out = dump_payload.data() + header.size();
+    for (const auto& pixel : pixels) {
+        std::memcpy(out, pixel.data(), 3);
+        out += 3;
+    }
+    if (dump_payload == previous_dump) {
+        return {};
+    }
+    const auto path = dump_frames / std::format("frame-{:08}.ppm", frame_number);
+    BIWA_RETURN_IF_ERROR(WriteFileAtomic(path, dump_payload));
+    dump_payload.swap(previous_dump);
+    return {};
 }
 
 #ifdef _WIN32
@@ -2528,11 +2592,11 @@ VulkanFrame& VulkanFrame::operator=(VulkanFrame&&) noexcept = default;
 VulkanFrame::~VulkanFrame() = default;
 
 Result<VulkanFrame> VulkanFrame::Create(FrameMode mode, FrameExtent extent, FramePipeline pipeline,
-                                        std::uint32_t preferred_images, FrameColorFormat format) {
+                                        std::uint32_t preferred_images, FrameColorFormat format, std::filesystem::path dump_frames) {
     if (extent.width == 0 || extent.height == 0) {
         return Fail(Errc::kInvalidArgument, "a Vulkan frame must have a nonzero extent");
     }
-    auto impl = std::make_unique<Impl>(mode, extent, pipeline, preferred_images, format);
+    auto impl = std::make_unique<Impl>(mode, extent, pipeline, preferred_images, format, std::move(dump_frames));
     BIWA_RETURN_IF_ERROR(impl->Initialize());
     return VulkanFrame(std::move(impl));
 }
@@ -3118,6 +3182,9 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
             BIWA_RETURN_IF_ERROR(CreateSurface(display));
             BIWA_RETURN_IF_ERROR(CreateSwapchain(display, image.format, count));
         }
+        if (!dump_frames.empty()) {
+            BIWA_RETURN_IF_ERROR(PrepareReadback(image.extent));
+        }
         const auto index = Acquire(display);
         if (!index) {
             return std::unexpected(index.error());
@@ -3126,8 +3193,14 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
         UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                  VK_ACCESS_TRANSFER_READ_BIT);
         RecordBlit(image, display, display.images[*index]);
+        if (!dump_frames.empty()) {
+            RecordReadback(image);
+        }
         BIWA_RETURN_IF_ERROR(EndAndSubmit());
         BIWA_RETURN_IF_ERROR(Present(display, *index));
+        if (!dump_frames.empty()) {
+            BIWA_RETURN_IF_ERROR(ReadPixels(image.extent));
+        }
         last_display = window;
         return std::nullopt;
     }
@@ -3135,11 +3208,12 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
     (void)window;
     (void)count;
 #endif
+    BIWA_RETURN_IF_ERROR(PrepareReadback(image.extent));
     BIWA_RETURN_IF_ERROR(BeginCommands());
     UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     RecordReadback(image);
     BIWA_RETURN_IF_ERROR(EndAndSubmit());
-    return ReadPixels().transform([](FramePixels pixels) { return std::optional(pixels); });
+    return ReadPixels(image.extent).transform([](FramePixels pixels) { return std::optional(pixels); });
 }
 
 Result<std::optional<Rgba8>> VulkanFrame::Clear(const Rgba8& color) {

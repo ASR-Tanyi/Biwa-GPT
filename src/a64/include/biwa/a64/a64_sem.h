@@ -1596,15 +1596,32 @@ static inline SemVector sem_vector_cmeq(SemVector left, SemVector right, unsigne
     }
 }
 
-static inline SemVector sem_vector_umaxv(SemVector value, unsigned size, bool q) {
+enum { SEM_ADDV, SEM_SMAXV, SEM_UMAXV, SEM_SMINV, SEM_UMINV, SEM_SADDLV, SEM_UADDLV };
+
+typedef int8_t SemSignedVectorBytes __attribute__((ext_vector_type(16)));
+typedef int16_t SemSignedVectorHalfwords __attribute__((ext_vector_type(8)));
+typedef int32_t SemSignedVectorWords __attribute__((ext_vector_type(4)));
+
+static inline SemVector sem_vector_reduce(SemVector value, unsigned op, unsigned size, bool q) {
     if (!q) {
-        value = sem_vector_low64(value);
+        /* Duplicating the active half preserves both extrema, including signed minima and maxima.
+           For the sum, zero the inactive lanes so they contribute nothing. */
+        value = sem_vector_halves(value[0], op == SEM_ADDV ? 0 : value[0]);
+    }
+#define SEM_REDUCE(width, unsigned_vector, signed_vector) \
+    switch (op) { \
+        case SEM_ADDV: return sem_vector_halves((width)__builtin_reduce_add((unsigned_vector)value), 0); \
+        case SEM_SMAXV: return sem_vector_halves((width)__builtin_reduce_max((signed_vector)value), 0); \
+        case SEM_UMAXV: return sem_vector_halves(__builtin_reduce_max((unsigned_vector)value), 0); \
+        case SEM_SMINV: return sem_vector_halves((width)__builtin_reduce_min((signed_vector)value), 0); \
+        default: return sem_vector_halves(__builtin_reduce_min((unsigned_vector)value), 0); \
     }
     switch (size) {
-        case 0: return sem_vector_halves(__builtin_reduce_max((SemVectorBytes)value), 0);
-        case 1: return sem_vector_halves(__builtin_reduce_max((SemVectorHalfwords)value), 0);
-        default: return sem_vector_halves(__builtin_reduce_max((SemVectorWords)value), 0);
+        case 0: SEM_REDUCE(uint8_t, SemVectorBytes, SemSignedVectorBytes)
+        case 1: SEM_REDUCE(uint16_t, SemVectorHalfwords, SemSignedVectorHalfwords)
+        default: SEM_REDUCE(uint32_t, SemVectorWords, SemSignedVectorWords)
     }
+#undef SEM_REDUCE
 }
 
 static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsigned size, bool q) {
@@ -2262,8 +2279,6 @@ static inline void sem_simd_shll(BiwaCpu* cpu, bool upper, unsigned esize, unsig
     }
     sem_vwrite(cpu, d, &r, true);
 }
-
-enum { SEM_ADDV, SEM_SMAXV, SEM_UMAXV, SEM_SMINV, SEM_UMINV, SEM_SADDLV, SEM_UADDLV };
 
 /* ADDV, SMAXV, UMAXV, SMINV, UMINV, SADDLV, UADDLV: all lanes into one, in the low lane of Vd (twice
    as wide for the long sums), the rest cleared. */

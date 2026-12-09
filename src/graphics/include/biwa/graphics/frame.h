@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -242,7 +243,8 @@ class VulkanFrame {
     static Result<VulkanFrame> Create(FrameMode mode, FrameExtent extent = {},
                                       FramePipeline pipeline = FramePipeline::kClearOnly,
                                       std::uint32_t preferred_images = 2,
-                                      FrameColorFormat format = FrameColorFormat::kRgba8);
+                                      FrameColorFormat format = FrameColorFormat::kRgba8,
+                                      std::filesystem::path dump_frames = {});
 
     VulkanFrame(VulkanFrame&&) noexcept;
     VulkanFrame& operator=(VulkanFrame&&) noexcept;

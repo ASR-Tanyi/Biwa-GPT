@@ -44,6 +44,7 @@ struct LaunchOptions {
     bool strict_ipc = false;
     bool ephemeral_save = false;
     std::filesystem::path trace;
+    std::filesystem::path dump_frames;
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
     std::filesystem::path shared_fonts;
@@ -160,7 +161,7 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         companions.push_back({name, exefs / name, 0, kGamePrograms[i]});
     }
     options.companions = companions;
-    NvnFrame nvn(launch.mode, kPortPipeline);
+    NvnFrame nvn(launch.mode, kPortPipeline, launch.dump_frames);
     options.port_data = &nvn;
     options.thunk_base = UINT64_C(0x7fff100000);
     options.thunks = NvnFrame::Thunks();
@@ -203,6 +204,7 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
+                      << "       [--dump-frames <directory>]\n"
                       << "       [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
@@ -211,7 +213,7 @@ int main(int argc, char** argv) {
         };
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
-            {"--shared-fonts", &options.shared_fonts},
+            {"--shared-fonts", &options.shared_fonts}, {"--dump-frames", &options.dump_frames},
             {"--save-dir", &options.save_directory},
         };
         for (int i = 1; i < argc; ++i) {

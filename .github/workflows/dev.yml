@@ -204,8 +204,14 @@ jobs:
       - name: Build and run concurrent guest probes
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-19 libclang-rt-19-dev g++-14
+          # The runner's regional mirror has timed out while fetching Clang.
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo sed -i 's|mirror+file:/etc/apt/apt-mirrors.txt|https://archive.ubuntu.com/ubuntu/|g' \
+              /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y clang-19 libclang-rt-19-dev g++-14
           sudo sysctl -w vm.mmap_rnd_bits=28
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4

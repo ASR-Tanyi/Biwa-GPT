@@ -267,7 +267,8 @@ BiwaNsoResult MemoryFault(BiwaNsoContext& context, std::uint64_t address) {
 
 }  // namespace
 
-NvnFrame::NvnFrame(FrameMode mode, FramePipeline pipeline) : mode_(mode), pipeline_(pipeline) {}
+NvnFrame::NvnFrame(FrameMode mode, FramePipeline pipeline, std::filesystem::path dump_frames)
+    : mode_(mode), pipeline_(pipeline), dump_frames_(std::move(dump_frames)) {}
 
 void NvnFrame::SetOptionalComputeCube(OptionalComputeCube policy) {
     const std::lock_guard lock(mutex_);
@@ -2544,7 +2545,8 @@ Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, B
 
 Status NvnFrame::OpenRenderer() {
     if (!renderer_) {
-        auto opened = VulkanFrame::Create(mode_, {}, FramePipeline::kProgrammable);
+        auto opened = VulkanFrame::Create(mode_, {}, FramePipeline::kProgrammable, 2, FrameColorFormat::kRgba8,
+                                         dump_frames_);
         if (!opened) {
             return std::unexpected(std::move(opened).error());
         }
