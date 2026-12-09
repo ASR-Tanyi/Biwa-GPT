@@ -65,13 +65,16 @@ def shaders():
             0x0103f0000008f006,                      # @!P0 MOV32I R6, 0.5
             0xf0f800000007000f,                      # SYNC
             0xeff07f800807ff06,                      # AST a[0x80], R6
+            0x0103f8000007f007,                      # MOV32I R7, 1.0
+            0xeff07f800907ff07,                      # AST a[0x90], R7
+            0xeff07f800a07ff07,                      # AST a[0xa0], R7
             0xe30000000007000f,
         ]),
     )
     # The fragment stage uses original instructions for the same pixel test.
     # Y and the embedded constant exercise the driver and shader-local buffers.
     fragment = shader(
-        [0x00065462, 0, 0, 0, 0x000ff000, 0xb0000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf, 0],
+        [0x00065462, 0, 0, 0, 0x000ff000, 0xb0000000, 0x00010302, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf, 0],
         bundle([
             0x0103f8000007f001,                       # MOV32I R1, 1.0
             driver_operand(0x4cb8000800072a00),        # I2F R0, BaseInstance
@@ -90,6 +93,16 @@ def shaders():
             0x3848000000270404,                        # SHL R4, R4, 2
             0xef94003000470404,                        # LDC.B32 R4, c[3][R4+4]
             0x5c68100000470303,                        # FMUL.FTZ R3, R3, R4
+            0xe003ff890ff7ff04,                        # IPA.PASS R4, a[0x90] (screen-linear)
+            0xe003ff8a0ff7ff05,                        # IPA.PASS R5, a[0xa0] (flat)
+            0x5c68100000470303,                        # FMUL.FTZ R3, R3, R4
+            0x5c68100000570303,                        # FMUL.FTZ R3, R3, R5
+            0x0103f8000017f004,                        # MOV32I R4, bits(0x3f800001)
+            0x0103fd555557f005,                        # MOV32I R5, bits(0x3fd55555)
+            0x0103fd555567f006,                        # MOV32I R6, expected RZ bits (RN gives 0x3fd55557)
+            0x5c68118000570404,                        # FMUL.FTZ.RZ R4, R4, R5
+            0x5b65038000670407,                        # ISETP.EQ.AND P0, PT, R4, R6, PT
+            0x010000000008f003,                        # @!P0 MOV32I R3, 0.0
             0xe30000000007000f,                        # EXIT
         ]),
     )

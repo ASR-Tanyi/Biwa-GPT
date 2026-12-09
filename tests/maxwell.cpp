@@ -216,7 +216,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
         shader->reads_frame_height != (stage == ShaderStage::kFragment) || shader->spirv.front() != 0x07230203 ||
         shader->uniform_words.size() != (stage == ShaderStage::kFragment ? 1u : 0u) ||
         shader->indexed_uniform_slot != (stage == ShaderStage::kFragment ? std::optional{0u} : std::nullopt) ||
-        shader->varyings.count() != 1 || !shader->varyings[0] ||
+        shader->varyings.count() != 3 || !shader->varyings[0] || !shader->varyings[4] || !shader->varyings[8] ||
         (stage == ShaderStage::kFragment &&
          shader->uniform_words.front() != biwa::graphics::MaxwellUniformWord{0, 4})) {
         return false;

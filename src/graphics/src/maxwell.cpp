@@ -30,11 +30,13 @@ enum class Op : std::uint16_t {
     kImageRead = 98, kImageWrite = 99, kImage = 100, kImageQuerySizeLod = 103,
     kImageQuerySize = 104, kImageQueryLevels = 106,
     kConvertFToS = 110, kConvertSToF = 111, kConvertUToF = 112, kBitcast = 124, kFNegate = 127,
-    kIAdd = 128, kFAdd = 129, kISub = 130, kFSub = 131, kIMul = 132, kFMul = 133, kFDiv = 136, kIsNan = 156,
+    kIAdd = 128, kFAdd = 129, kISub = 130, kFSub = 131, kIMul = 132, kFMul = 133, kFDiv = 136,
+    kUMulExtended = 151, kIsNan = 156,
     kLogicalEqual = 164, kLogicalNotEqual = 165, kLogicalOr = 166, kLogicalAnd = 167,
     kLogicalNot = 168, kSelect = 169, kIEqual = 170, kINotEqual = 171, kULessThan = 176, kULessThanEqual = 178,
     kFOrdEqual = 180, kFOrdLessThan = 184, kFOrdGreaterThanEqual = 190, kShiftRightLogical = 194,
-    kShiftLeftLogical = 196, kBitwiseOr = 197, kBitwiseAnd = 199, kBitFieldSExtract = 202, kBitFieldUExtract = 203,
+    kShiftLeftLogical = 196, kBitwiseOr = 197, kBitwiseXor = 198, kBitwiseAnd = 199,
+    kBitFieldSExtract = 202, kBitFieldUExtract = 203,
     kControlBarrier = 224, kPhi = 245, kLoopMerge = 246, kSelectionMerge = 247, kLabel = 248,
     kBranch = 249, kBranchConditional = 250,
     kSwitch = 251, kReturn = 253,
@@ -58,6 +60,8 @@ constexpr std::uint32_t kSpecId = 1;
 constexpr std::uint32_t kBlock = 2;
 constexpr std::uint32_t kArrayStride = 6;
 constexpr std::uint32_t kBuiltIn = 11;
+constexpr std::uint32_t kNoPerspective = 13;
+constexpr std::uint32_t kFlat = 14;
 constexpr std::uint32_t kLocation = 30;
 constexpr std::uint32_t kComponent = 31;
 constexpr std::uint32_t kBinding = 33;
@@ -155,13 +159,14 @@ bool IsGlobalAccess(std::uint64_t word) {
 
 enum class HalfForm { kAddConstant, kAddImmediate, kMulRegister, kMulImmediate, kFmaRegister, kFmaImmediate };
 enum class HalfInput : unsigned { kPacked, kFloat, kLow, kHigh };
+enum class Interpolation : unsigned { kUnused, kFlat, kPerspective, kScreenLinear };
 
 class Translator {
    public:
     Translator(ShaderStage stage, std::span<const std::byte> constants,
                std::optional<MaxwellComputeLayout> compute = {},
                std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {});
-    Result<MaxwellShader> Run(std::span<const std::byte> code);
+    Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {});
 
    private:
     Status LowerInstruction(std::uint64_t word);
@@ -192,8 +197,9 @@ class Translator {
     Result<Id> ReadIndexedConstant(unsigned bank, Id offset);
     Id UniformWord(unsigned member);
     void DeclareUniforms();
-    Id Varying(unsigned component);
+    Id Varying(unsigned component, Interpolation interpolation = Interpolation::kUnused);
     Id FragmentCoordinate(unsigned component);
+    Result<Id> Interpolant(unsigned offset);
     Id BoolType();
     Id Load(Id type, Id pointer);
     Id Select(Id type, Id condition, Id pass, Id fail);
@@ -210,6 +216,7 @@ class Translator {
     Status HalfArithmetic(std::uint64_t word, HalfForm form);
     Id HalfOperand(Id bits, HalfInput swizzle, unsigned lane);
     Status MultiplyOrAdd(std::uint64_t word, Id rhs, Op op, bool ftz);
+    Id MultiplyFtzTowardZero(Id a, Id b);
     Status SpecialFunction(std::uint64_t word);
     Id RegisterVariable(unsigned reg);
     Id ReadRegister(unsigned reg, bool allow_reduced = false);
@@ -221,6 +228,7 @@ class Translator {
     const std::span<const std::byte> bank_one_;
     const std::optional<MaxwellComputeLayout> compute_;
     const std::array<MaxwellImageFormat, kMaxwellImageSlots> image_formats_;
+    std::span<const std::byte> fragment_input_map_;
     Id next_id_ = 1;
     Words annotations_, declarations_, variables_, entry_, body_;
     Id main_, void_, uint_, int_, float_, vec2_, vec4_, fn_;
@@ -230,6 +238,7 @@ class Translator {
     Id glsl_ = 0;
     Id driver_buffer_ = 0;
     Id driver_word_ptr_ = 0;
+    Id extended_product_type_ = 0;
     Id function_word_ptr_ = 0;
     Id embedded_constants_ = 0;
     Id indexed_buffer_ = 0;
@@ -568,7 +577,7 @@ Result<Id> Translator::ReadIndexedConstant(unsigned bank, Id offset) {
     return Select(uint_, valid, Load(uint_, pointer), Constant(0));
 }
 
-Id Translator::Varying(unsigned component) {
+Id Translator::Varying(unsigned component, Interpolation interpolation) {
     auto& variable = varying_ids_[component];
     if (!variable) {
         varyings_.set(component);
@@ -579,8 +588,28 @@ Id Translator::Varying(unsigned component) {
         Emit(declarations_, Op::kVariable, {pointer, variable, storage});
         Emit(annotations_, Op::kDecorate, {variable, kLocation, component / 4});
         Emit(annotations_, Op::kDecorate, {variable, kComponent, component % 4});
+        if (interpolation == Interpolation::kFlat) {
+            Emit(annotations_, Op::kDecorate, {variable, kFlat});
+        } else if (interpolation == Interpolation::kScreenLinear) {
+            Emit(annotations_, Op::kDecorate, {variable, kNoPerspective});
+        }
     }
     return variable;
+}
+
+Result<Id> Translator::Interpolant(unsigned offset) {
+    if (offset % 4 || offset < 0x80 || offset >= 0x80 + 4 * kMaxwellVaryingComponents) {
+        return Failf(Errc::kUnsupported, "unsupported Maxwell varying a[0x{:x}]", offset);
+    }
+    const auto component = (offset - 0x80) / 4;
+    const auto modes = std::to_integer<unsigned>(fragment_input_map_[component / 4]);
+    const auto mode = static_cast<Interpolation>((modes >> (2 * (component % 4))) & 3);
+    if (mode == Interpolation::kUnused) {
+        return Failf(Errc::kCorrupt, "Maxwell fragment reads undeclared varying a[0x{:x}]", offset);
+    }
+    const auto value = Load(float_, Varying(component, mode));
+    // IPA reads the perspective numerator before optional correction by the instruction's multiplier.
+    return mode == Interpolation::kPerspective ? Binary(Op::kFMul, float_, value, FragmentCoordinate(3)) : value;
 }
 
 Id Translator::FragmentCoordinate(unsigned component) {
@@ -674,13 +703,57 @@ Status Translator::MultiplyOrAdd(std::uint64_t word, Id rhs, Op op, bool ftz) {
     const bool add = op == Op::kFAdd;
     const auto a = FloatOperand(lhs, ftz, add && (word & Field(48, 1)), add && (word & Field(46, 1)));
     const auto b = FloatOperand(rhs, ftz, word & Field(add ? 45 : 48, 1), add && (word & Field(49, 1)));
-    auto result = Binary(op, float_, a, b);
+    auto result = !add && ((word >> 39) & 3) == 3 ? MultiplyFtzTowardZero(a, b) : Binary(op, float_, a, b);
     if (word & Field(50, 1)) {
         result = Saturate(result);
     }
     result = Bitcast(uint_, result);
     WriteRegister(word & 255, ftz ? FlushDenormals(result) : result);
     return {};
+}
+
+Id Translator::MultiplyFtzTowardZero(Id a, Id b) {
+    // FMUL.FTZ.RZ needs a truncated 24-bit significand without changing the rounding mode of nearby FP ops.
+    // FloatOperand already flushed input subnormals. Multiply the two implicit-one significands exactly.
+    if (!extended_product_type_) {
+        extended_product_type_ = NewId();
+        Emit(declarations_, Op::kTypeStruct, {extended_product_type_, uint_, uint_});
+    }
+    const auto a_bits = Bitcast(uint_, a);
+    const auto b_bits = Bitcast(uint_, b);
+    const auto bit_op = [&](Op op, Id value, std::uint32_t literal) {
+        return Binary(op, uint_, value, Constant(literal));
+    };
+    const auto mantissa = [&](Id bits) { return bit_op(Op::kBitwiseOr, bit_op(Op::kBitwiseAnd, bits, 0x7fffff), 0x800000); };
+    const auto exponent = [&](Id bits) { return bit_op(Op::kBitwiseAnd, bit_op(Op::kShiftRightLogical, bits, 23), 255); };
+    const auto a_exp = exponent(a_bits);
+    const auto b_exp = exponent(b_bits);
+    const auto product = NewId();
+    const auto low = NewId();
+    const auto high = NewId();
+    const auto a_mantissa = mantissa(a_bits);
+    const auto b_mantissa = mantissa(b_bits);
+    Emit(body_, Op::kUMulExtended, {extended_product_type_, product, a_mantissa, b_mantissa});
+    Emit(body_, Op::kCompositeExtract, {uint_, low, product, 0});
+    Emit(body_, Op::kCompositeExtract, {uint_, high, product, 1});
+    const auto extra = bit_op(Op::kShiftRightLogical, high, 15);
+    const auto shift = bit_op(Op::kIAdd, extra, 23);
+    const auto left = Binary(Op::kISub, uint_, Constant(32), shift);
+    const auto fraction = Binary(Op::kBitwiseOr, uint_, Binary(Op::kShiftRightLogical, uint_, low, shift),
+                                Binary(Op::kShiftLeftLogical, uint_, high, left));
+    const auto biased_sum = Binary(Op::kIAdd, uint_, Binary(Op::kIAdd, uint_, a_exp, b_exp), extra);
+    const auto packed = Binary(Op::kBitwiseOr, uint_, bit_op(Op::kBitwiseAnd, fraction, 0x7fffff),
+                              bit_op(Op::kShiftLeftLogical, bit_op(Op::kISub, biased_sum, 127), 23));
+    const auto equal = [&](Id value, std::uint32_t literal) { return Binary(Op::kIEqual, BoolType(), value, Constant(literal)); };
+    const auto either = [&](Id a_test, Id b_test) { return Binary(Op::kLogicalOr, BoolType(), a_test, b_test); };
+    const auto underflow = Binary(Op::kULessThanEqual, BoolType(), biased_sum, Constant(127));
+    const auto overflow = Binary(Op::kULessThanEqual, BoolType(), Constant(382), biased_sum);
+    const auto zero = either(underflow, either(equal(a_exp, 0), equal(b_exp, 0)));
+    const auto magnitude = Select(uint_, zero, Constant(0), Select(uint_, overflow, Constant(0x7f7fffff), packed));
+    const auto sign = bit_op(Op::kBitwiseAnd, Binary(Op::kBitwiseXor, uint_, a_bits, b_bits), 0x80000000);
+    const auto finite = Bitcast(float_, Binary(Op::kBitwiseOr, uint_, magnitude, sign));
+    // The existing float operation handles infinities and NaNs, for which RZ has no effect.
+    return Select(float_, either(equal(a_exp, 255), equal(b_exp, 255)), Binary(Op::kFMul, float_, a, b), finite);
 }
 
 Id Translator::HalfOperand(Id bits, HalfInput swizzle, unsigned lane) {
@@ -1659,9 +1732,11 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         return MultiplyOrAdd(word, Constant(bits), mul_immediate ? Op::kFMul : Op::kFAdd, ftz);
     }
     const bool multiply = Matches(word, UINT64_C(0x5c68000000070000), arithmetic_registers | kSourceB | mul_modes);
+    const bool multiply_rz = Matches(word, UINT64_C(0x5c68118000070000),
+                                    arithmetic_registers | kSourceB | Field(48, 1) | Field(50, 1));
     const bool add = Matches(word, UINT64_C(0x5c58000000070000), arithmetic_registers | kSourceB | add_modes);
-    if (multiply || add) {
-        return MultiplyOrAdd(word, ReadRegister((word >> 20) & 255), multiply ? Op::kFMul : Op::kFAdd, ftz);
+    if (multiply || multiply_rz || add) {
+        return MultiplyOrAdd(word, ReadRegister((word >> 20) & 255), add ? Op::kFAdd : Op::kFMul, ftz);
     }
     const auto constant_arithmetic = arithmetic_registers | kCbufOperand;
     const bool mul_constant = Matches(word, UINT64_C(0x4c68000000070000), constant_arithmetic | mul_modes);
@@ -1882,25 +1957,27 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     }
     if (stage_ == ShaderStage::kFragment &&
         Matches(word, UINT64_C(0xe003ff800ff7ff00), kDestination | Field(28, 10))) {
-        const auto offset = (word >> 28) & 1023;
-        if (offset < 0x70 || offset > 0x7c || offset % 4) {
-            return Failf(Errc::kUnsupported, "unsupported fragment coordinate a[0x{:x}]", offset);
+        const auto offset = static_cast<unsigned>((word >> 28) & 1023);
+        const auto value = offset >= 0x70 && offset <= 0x7c && offset % 4 == 0 ?
+                           Result<Id>{FragmentCoordinate((offset - 0x70) / 4)} : Interpolant(offset);
+        if (!value) {
+            return std::unexpected(value.error());
         }
-        WriteRegister(reg, Bitcast(uint_, FragmentCoordinate(static_cast<unsigned>((offset - 0x70) / 4))));
+        WriteRegister(reg, Bitcast(uint_, *value));
         return {};
     }
     if (stage_ == ShaderStage::kFragment &&
         Matches(word, UINT64_C(0xe043ff800007ff00), dst | kSourceB | Field(28, 10))) {
         const auto offset = static_cast<unsigned>((word >> 28) & 1023);
         const auto scale = ReadRegister((word >> 20) & 255);
-        if (offset < 0x80 || offset % 4 || offset >= 0x80 + 4 * kMaxwellVaryingComponents || !scale) {
-            return Failf(Errc::kUnsupported, "unsupported Maxwell perspective interpolation at a[0x{:x}]", offset);
+        if (!scale) {
+            return Fail(Errc::kCorrupt, "Maxwell IPA multiplier reads an undefined register");
         }
-        // Vulkan smooth input has already been divided by the interpolated reciprocal W.
-        // Recover the numerator before applying the explicit Maxwell correction operand.
-        const auto varying = Load(float_, Varying((offset - 0x80) / 4));
-        const auto numerator = Binary(Op::kFMul, float_, varying, FragmentCoordinate(3));
-        WriteRegister(reg, Bitcast(uint_, Binary(Op::kFMul, float_, numerator, FloatOperand(scale))));
+        const auto value = Interpolant(offset);
+        if (!value) {
+            return std::unexpected(value.error());
+        }
+        WriteRegister(reg, Bitcast(uint_, Binary(Op::kFMul, float_, *value, FloatOperand(scale))));
         return {};
     }
     const bool convert_reg = Matches(word, UINT64_C(0x5cb8000000070a00), dst | source | signed_source);
@@ -2174,9 +2251,12 @@ Status Translator::StoreGraphicsOutput() {
     return {};
 }
 
-Result<MaxwellShader> Translator::Run(std::span<const std::byte> code) {
+Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span<const std::byte> header) {
     if (code.size() > UINT32_MAX - 32) {
         return Fail(Errc::kCorrupt, "Maxwell code span exceeds 32-bit addressing");
+    }
+    if (stage_ == ShaderStage::kFragment) {
+        fragment_input_map_ = header.subspan(0x18, kMaxwellVaryingComponents / 4);
     }
     auto graph = BuildGraph(code, bank_one_);
     if (!graph) {
@@ -2274,7 +2354,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
         (Read<std::uint32_t>(image, 0x48) != 0xf || Read<std::uint32_t>(image, 0x4c) != 0)) {
         return Fail(Errc::kUnsupported, "expected a single RGBA Maxwell fragment output");
     }
-    return Translator(*stage, constants).Run(image.subspan(kMaxwellHeaderSize));
+    return Translator(*stage, constants).Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize));
 }
 
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,
