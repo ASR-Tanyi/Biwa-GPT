@@ -44,17 +44,26 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kBc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
         case FrameColorFormat::kBc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
         case FrameColorFormat::kBc5Snorm: return VK_FORMAT_BC5_SNORM_BLOCK;
+        case FrameColorFormat::kBc7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
         case FrameColorFormat::kBc7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
     }
     return VK_FORMAT_UNDEFINED;
 }
-constexpr std::array kBc1Formats{VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK};
+constexpr std::array kMutableViewFormats{
+    kColorFormats,
+    std::array{VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK},
+    std::array{VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK},
+};
+
+std::span<const VkFormat> MutableViewFormats(VkFormat base) {
+    const auto pair = std::ranges::find_if(kMutableViewFormats, [base](const auto& formats) {
+        return std::ranges::contains(formats, base);
+    });
+    return pair == kMutableViewFormats.end() ? std::span<const VkFormat>{} : std::span<const VkFormat>{*pair};
+}
 
 bool CompatibleSampledView(VkFormat base, VkFormat view) {
-    const auto contains_pair = [&](const auto& formats) {
-        return std::ranges::find(formats, base) != formats.end() && std::ranges::find(formats, view) != formats.end();
-    };
-    return base == view || contains_pair(kColorFormats) || contains_pair(kBc1Formats);
+    return base == view || std::ranges::contains(MutableViewFormats(base), view);
 }
 
 unsigned CompressedBytes(VkFormat format) {
@@ -65,6 +74,7 @@ unsigned CompressedBytes(VkFormat format) {
         case VK_FORMAT_BC3_SRGB_BLOCK:
         case VK_FORMAT_BC5_UNORM_BLOCK:
         case VK_FORMAT_BC5_SNORM_BLOCK:
+        case VK_FORMAT_BC7_UNORM_BLOCK:
         case VK_FORMAT_BC7_SRGB_BLOCK: return 16;
         default: return 0;
     }
@@ -828,13 +838,13 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     }
     VkImageFormatListCreateInfo formats{};
     formats.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
-    const bool bc1 = std::ranges::find(kBc1Formats, format) != kBc1Formats.end();
-    formats.viewFormatCount = bc1 ? kBc1Formats.size() : kColorFormats.size();
-    formats.pViewFormats = bc1 ? kBc1Formats.data() : kColorFormats.data();
+    const auto mutable_views = MutableViewFormats(format);
+    formats.viewFormatCount = static_cast<std::uint32_t>(mutable_views.size());
+    formats.pViewFormats = mutable_views.data();
     VkImageCreateInfo target{};
     target.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     target.imageType = type;
-    if (bc1 || std::ranges::find(kColorFormats, format) != kColorFormats.end()) {
+    if (!mutable_views.empty()) {
         target.pNext = &formats;
         target.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }

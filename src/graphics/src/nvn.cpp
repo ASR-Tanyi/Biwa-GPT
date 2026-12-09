@@ -44,6 +44,7 @@ constexpr std::uint32_t kBc3Srgb = 0x48;
 constexpr std::uint32_t kBc4Unorm = 0x49;
 constexpr std::uint32_t kBc5Unorm = 0x4b;
 constexpr std::uint32_t kBc5Snorm = 0x4c;
+constexpr std::uint32_t kBc7Unorm = 0x4d;
 constexpr std::uint32_t kBc7Srgb = 0x4e;
 constexpr std::uint32_t kTextureDisplay = 0x01;
 constexpr std::uint32_t kTextureImage = 0x04;
@@ -180,6 +181,7 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
         case kBc3Srgb:
         case kBc5Unorm:
         case kBc5Snorm:
+        case kBc7Unorm:
         case kBc7Srgb: return 16;
         default: return 0;
     }
@@ -218,6 +220,7 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
         case kBc4Unorm: return FrameColorFormat::kBc4Unorm;
         case kBc5Unorm: return FrameColorFormat::kBc5Unorm;
         case kBc5Snorm: return FrameColorFormat::kBc5Snorm;
+        case kBc7Unorm: return FrameColorFormat::kBc7Unorm;
         case kBc7Srgb: return FrameColorFormat::kBc7Srgb;
     }
     if (format == kRgba32FloatFormat) {
@@ -2493,10 +2496,11 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
     const auto format = view.format ? view.format : texture.format;
     const auto& sampler = binding.sampler;
     const auto bc1 = [](auto f) { return f == kBc1RgbaUnorm || f == kBc1RgbaSrgb; };
+    const auto bc7 = [](auto f) { return f == kBc7Unorm || f == kBc7Srgb; };
     if (target != kTexture2D || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
         view.layers != 1 || !view.levels || view.depth_stencil_mode ||
         (!CompatibleColorView(texture.format, format) && !(format == texture.format && CompressedBytes(format)) &&
-         !(bc1(texture.format) && bc1(format))) ||
+         !(bc1(texture.format) && bc1(format)) && !(bc7(texture.format) && bc7(format))) ||
         sampler.compare_mode || sampler.reduction) {
         return Failf(Errc::kUnsupported, "sampled slot {} has unsupported format {:#x}, view {:#x}, target {:#x}, "
                      "{} layers or sampler compare/reduction", binding.slot, texture.format, format, target, view.layers);

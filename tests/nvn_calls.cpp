@@ -1103,6 +1103,31 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << '\n';
         return false;
     }
+    // Mode 6 with identical endpoints gives RGBA (129, 65, 33, 255) in each 4x4 block.
+    constexpr std::array bc7_block{UINT64_C(0xfffe408204102040), UINT64_C(1)};
+    std::array<decltype(bc7_block)::value_type, 64> bc7;
+    for (std::size_t i = 0; i < bc7.size(); i += bc7_block.size()) {
+        std::ranges::copy(bc7_block, bc7.begin() + i);
+    }
+    if (!call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 512, bc7.data(), sizeof(bc7)) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x4d}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{129, 65, 33, 255}) {
+        std::cerr << "Unexpected BC7 UNORM mip sample\n";
+        return false;
+    }
+    if (!call("nvnTextureViewSetFormat", {view, 0x4e}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels()) {
+        return false;
+    }
+    const auto [r, g, b, a] = nvn.pixels()->center;
+    if (std::abs(r - 56) > 1 || std::abs(g - 13) > 1 || std::abs(b - 4) > 1 || a != 255) {
+        std::cerr << "The BC7 sRGB view did not convert RGB to linear values\n";
+        return false;
+    }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});
 }
