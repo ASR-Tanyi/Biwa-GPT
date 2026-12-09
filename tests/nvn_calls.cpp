@@ -1128,6 +1128,19 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "The BC7 sRGB view did not convert RGB to linear values\n";
         return false;
     }
+    // NVN RGB565 stores red in the low five bits and blue in the high five bits.
+    std::array<std::uint16_t, 256> rgb565;
+    rgb565.fill(31 | (21 << 5));
+    if (!call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 1024, rgb565.data(), sizeof(rgb565)) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x3c}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTextureViewSetFormat", {view, 0x3c}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 85, 0, 255}) {
+        std::cerr << "Unexpected RGB565 mip sample\n";
+        return false;
+    }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});
 }

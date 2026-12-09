@@ -37,6 +37,7 @@ constexpr std::uint32_t kRgba8Format = 0x25;
 constexpr std::uint32_t kRgba32FloatFormat = 0x2e;
 constexpr std::uint32_t kDepth24Stencil8Format = 0x35;
 constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
+constexpr std::uint32_t kRgb565UnormFormat = 0x3c;
 constexpr std::uint32_t kR11G11B10FloatFormat = 0x3f;
 constexpr std::uint32_t kBc1RgbaUnorm = 0x42;
 constexpr std::uint32_t kBc1RgbaSrgb = 0x46;
@@ -166,7 +167,8 @@ constexpr bool IsRgba8(std::uint32_t format) {
 
 constexpr bool IsColorTarget(std::uint32_t format) {
     return IsRgba8(format) || format == kR11G11B10FloatFormat || format == kR8UnormFormat ||
-           format == kRg8UnormFormat || format == kR32FloatFormat || format == kRgba32FloatFormat;
+           format == kRg8UnormFormat || format == kRgb565UnormFormat ||
+           format == kR32FloatFormat || format == kRgba32FloatFormat;
 }
 
 constexpr bool CompatibleColorView(std::uint32_t format, std::uint32_t view) {
@@ -190,7 +192,8 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
 constexpr unsigned TexelBytes(std::uint32_t format) {
     switch (format) {
         case kR8UnormFormat: return 1;
-        case kRg8UnormFormat: return 2;
+        case kRg8UnormFormat:
+        case kRgb565UnormFormat: return 2;
         case kRgba8Format:
         case kRgba8SrgbFormat:
         case kR11G11B10FloatFormat:
@@ -234,6 +237,9 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
     }
     if (format == kRg8UnormFormat) {
         return FrameColorFormat::kRg8Unorm;
+    }
+    if (format == kRgb565UnormFormat) {
+        return FrameColorFormat::kRgb565Unorm;
     }
     if (format == kR11G11B10FloatFormat) {
         return FrameColorFormat::kR11G11B10Float;
