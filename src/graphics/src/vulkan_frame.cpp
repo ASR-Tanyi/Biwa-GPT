@@ -39,6 +39,7 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kRgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
         case FrameColorFormat::kBc1Unorm: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
         case FrameColorFormat::kBc1Srgb: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        case FrameColorFormat::kBc3Srgb: return VK_FORMAT_BC3_SRGB_BLOCK;
         case FrameColorFormat::kBc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
         case FrameColorFormat::kBc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
         case FrameColorFormat::kBc5Snorm: return VK_FORMAT_BC5_SNORM_BLOCK;
@@ -60,6 +61,7 @@ unsigned CompressedBytes(VkFormat format) {
         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
         case VK_FORMAT_BC4_UNORM_BLOCK: return 8;
+        case VK_FORMAT_BC3_SRGB_BLOCK:
         case VK_FORMAT_BC5_UNORM_BLOCK:
         case VK_FORMAT_BC5_SNORM_BLOCK:
         case VK_FORMAT_BC7_SRGB_BLOCK: return 16;

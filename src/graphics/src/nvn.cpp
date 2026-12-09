@@ -39,6 +39,7 @@ constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
 constexpr std::uint32_t kR11G11B10FloatFormat = 0x3f;
 constexpr std::uint32_t kBc1RgbaUnorm = 0x42;
 constexpr std::uint32_t kBc1RgbaSrgb = 0x46;
+constexpr std::uint32_t kBc3Srgb = 0x48;
 constexpr std::uint32_t kBc4Unorm = 0x49;
 constexpr std::uint32_t kBc5Unorm = 0x4b;
 constexpr std::uint32_t kBc5Snorm = 0x4c;
@@ -175,6 +176,7 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
         case kBc1RgbaUnorm:
         case kBc1RgbaSrgb:
         case kBc4Unorm: return 8;
+        case kBc3Srgb:
         case kBc5Unorm:
         case kBc5Snorm:
         case kBc7Srgb: return 16;
@@ -197,6 +199,7 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
     switch (format) {
         case kBc1RgbaUnorm: return FrameColorFormat::kBc1Unorm;
         case kBc1RgbaSrgb: return FrameColorFormat::kBc1Srgb;
+        case kBc3Srgb: return FrameColorFormat::kBc3Srgb;
         case kBc4Unorm: return FrameColorFormat::kBc4Unorm;
         case kBc5Unorm: return FrameColorFormat::kBc5Unorm;
         case kBc5Snorm: return FrameColorFormat::kBc5Snorm;

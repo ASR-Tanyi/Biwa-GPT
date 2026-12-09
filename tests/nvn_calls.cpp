@@ -224,7 +224,7 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         std::cerr << "The builder must copy the packaged layout by value\n";
         return false;
     }
-    for (const auto& [format, size] : std::array{std::pair{0x46u, 4096u}, std::pair{0x49u, 4096u},
+    for (const auto& [format, size] : std::array{std::pair{0x46u, 4096u}, std::pair{0x48u, 8192u}, std::pair{0x49u, 4096u},
                                                 std::pair{0x4bu, 8192u}, std::pair{0x4cu, 8192u},
                                                 std::pair{0x4eu, 8192u}}) {
         if (call("nvnTextureBuilderSetFormat", {texture_builder, format}) != BIWA_NSO_OK ||
@@ -1070,6 +1070,18 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             std::cerr << '\n';
             return false;
         }
+    }
+    // BC3 uses 16 bytes per block and stores alpha before the RGB565 endpoints.
+    constexpr std::array bc3_green{UINT64_C(0x8080), UINT64_C(0x07e007e0)};
+    if (!call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 512 + 48, bc3_green.data(), sizeof(bc3_green)) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x48}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTextureViewSetFormat", {view, 0x48}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 128}) {
+        std::cerr << "Sampling the packaged BC3 mip lost its block data or alpha\n";
+        return false;
     }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});
