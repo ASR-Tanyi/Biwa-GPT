@@ -51,13 +51,23 @@ SemVector biwa_fp_convert_exact(uint32_t fpcr, uint32_t* fpsr, unsigned from, un
     return result;
 }
 
+SemVector biwa_fp_vector_round_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned lanes, unsigned rounding,
+                                     bool current, bool exact, SemVector a) {
+    BiwaCpu fp = {.fpcr = fpcr};
+    const unsigned size = dbl ? 3 : 2;
+    const unsigned mode = current ? sem_fp_rounding(&fp) : rounding;
+    SemVector result = {0, 0};
+    for (unsigned i = 0; i < lanes; ++i) {
+        const uint64_t bits = sem_vector_extract(a, size, i);
+        result = sem_vector_insert(result, size, i, sem_fp_round_int(&fp, dbl, bits, mode, exact));
+    }
+    *fpsr |= fp.fpsr;
+    return result;
+}
+
 SemVector biwa_fp_round_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, unsigned rounding, bool current,
                               bool exact, SemVector a) {
-    BiwaCpu fp = {.fpcr = fpcr};
-    const uint64_t bits = sem_vector_extract(a, dbl ? 3 : 2, 0);
-    const uint64_t result = sem_fp_round_int(&fp, dbl, bits, current ? sem_fp_rounding(&fp) : rounding, exact);
-    *fpsr |= fp.fpsr;
-    return sem_vector_halves(result, 0);
+    return biwa_fp_vector_round_exact(fpcr, fpsr, dbl, 1, rounding, current, exact, a);
 }
 
 SemVector biwa_fp_unary_exact(uint32_t fpcr, uint32_t* fpsr, unsigned op, bool dbl, unsigned lanes, SemVector a) {

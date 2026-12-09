@@ -90,6 +90,10 @@ BiwaCpu RandomCpu(std::mt19937_64& rng, std::uint64_t base, std::uint64_t entry,
     return cpu;
 }
 
+bool IsVectorRound(std::uint32_t word) {
+    return (word & 0x9f3fec00u) == 0x0e218800u;
+}
+
 void EdgeInputs(BiwaCpu& cpu, std::uint32_t word, unsigned sample) {
     const unsigned n = (word >> 5) & 31;
     const unsigned m = (word >> 16) & 31;
@@ -101,12 +105,19 @@ void EdgeInputs(BiwaCpu& cpu, std::uint32_t word, unsigned sample) {
         sem_write_v(&cpu, n, sem_vector_halves(low, high));
         return;
     }
+    const bool dbl = (word & (1u << 22)) != 0;
+    if (IsVectorRound(word) && (sample & 1)) {
+        // Positive and negative halfway values test tie rounding, negative zero, and FRINTX's IXC.
+        const std::array single{0x3fc00000u, 0xbf000000u, 0x40200000u, 0xc0200000u};
+        const std::array doubles{UINT64_C(0x3ff8000000000000), UINT64_C(0xbfe0000000000000)};
+        std::memcpy(cpu.v[n], dbl ? static_cast<const void*>(doubles.data()) : single.data(), 16);
+        return;
+    }
     // Active subnormals, signed-zero ties, and minimum-normal narrowing. Inactive lanes include NaNs.
     const std::array single_a{0x00000100u, 0x80000000u, 0x7f800001u, 0u};
     const std::array single_b{0x7e967699u, 0x00000000u, 0x7fc00400u, 0u};
     const std::array double_a{UINT64_C(0x380fffffffffffff), UINT64_C(0x8000000000000000)};
     const std::array double_b{UINT64_C(0x0000000000000001), UINT64_C(0x7ff0000000000001)};
-    const bool dbl = (word & (1u << 22)) != 0;
     if ((word & 0xff200c00u) == 0x1e200400u) {
         // For FCCMP/FCCMPE EQ and NE, exercise both branches with a signaling NaN.
         cpu.nzcv = (sample & 1) ? (1u << 30) : 0;
@@ -155,7 +166,7 @@ bool Compare(Arena& arena, BiwaNsoProgram& program, BiwaCpu before, std::uint32_
     const bool scalar_simd_conversion = (word & 0xdfbffc00u) == 0x5ea1b800u;
     const bool conditional_fp_compare = (word & 0xff200c00u) == 0x1e200400u;
     if (!ran || !SameCpu(compiled, reference) || arena.bytes != output ||
-        ((scalar_integer_conversion || scalar_simd_conversion || conditional_fp_compare) &&
+        ((scalar_integer_conversion || scalar_simd_conversion || conditional_fp_compare || IsVectorRound(word)) &&
          compiled.fpsr != reference.fpsr)) {
         return false;
     }

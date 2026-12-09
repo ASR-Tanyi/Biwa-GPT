@@ -1229,6 +1229,26 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
                                 mode, mode >= 6, op == Op::FRINTX_float, b.ReadV(n)));
             return Lowered::kDone;
         }
+        case Op::FRINTN_2:
+        case Op::FRINTP_2:
+        case Op::FRINTM_2:
+        case Op::FRINTZ_2:
+        case Op::FRINTA_2:
+        case Op::FRINTI_2:
+        case Op::FRINTX_2: {
+            if (dbl && !q) {
+                return Lowered::kUndefined;
+            }
+            const unsigned mode = op == Op::FRINTP_2   ? SEM_ROUND_UP
+                                  : op == Op::FRINTM_2 ? SEM_ROUND_DOWN
+                                  : op == Op::FRINTZ_2 ? SEM_ROUND_ZERO
+                                  : op == Op::FRINTA_2 ? SEM_ROUND_AWAY
+                                                       : SEM_ROUND_NEAREST;
+            const bool current = op == Op::FRINTI_2 || op == Op::FRINTX_2;
+            b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_vector_round_exact), biwa_fp_vector_round_exact,
+                                dbl, !dbl && q ? 4u : 2u, mode, current, op == Op::FRINTX_2, b.ReadV(n)));
+            return Lowered::kDone;
+        }
         default:
             break;
     }

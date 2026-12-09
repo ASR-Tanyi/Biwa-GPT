@@ -298,6 +298,13 @@ def fp_words(rng):
                 d, n = code_registers(rng, sample)
                 yield form | (q << 30) | (dbl << 22) | (n << 5) | d
 
+    yield 0x4E218821  # Retail FRINTN V1.4S, V1.4S.
+    for form in (0x0E218800, 0x0EA18800, 0x0E219800, 0x0EA19800, 0x2E218800, 0x2E219800, 0x2EA19800):
+        for q, dbl in ((0, 0), (1, 0), (1, 1)):
+            for sample in range(5):
+                d, n = code_registers(rng, sample)
+                yield form | (q << 30) | (dbl << 22) | (n << 5) | d
+
     yield from (0x4EA1D8D1, 0x4E26FE32, 0x6EA1F801)  # Retail FRECPE, FRECPS, FSQRT.
     for arrangement in (0, 0x40000000, 0x40400000, 0x50000000, 0x50400000):
         for sample in range(5):

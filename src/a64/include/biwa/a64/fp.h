@@ -69,6 +69,9 @@ __attribute__((noinline, cold)) SemVector biwa_fp_convert_exact(uint32_t fpcr, u
                                                               unsigned to, unsigned lanes, SemVector a);
 __attribute__((noinline, cold)) SemVector biwa_fp_round_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl,
                                                             unsigned rounding, bool current, bool exact, SemVector a);
+__attribute__((noinline, cold)) SemVector biwa_fp_vector_round_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl,
+                                                                    unsigned lanes, unsigned rounding, bool current,
+                                                                    bool exact, SemVector a);
 __attribute__((noinline, cold)) SemVector biwa_fp_unary_exact(uint32_t fpcr, uint32_t* fpsr, unsigned op,
                                                             bool dbl, unsigned lanes, SemVector a);
 __attribute__((noinline, cold)) SemVector biwa_fp_sqrt_exact(uint32_t fpcr, uint32_t* fpsr, bool dbl, SemVector a);
