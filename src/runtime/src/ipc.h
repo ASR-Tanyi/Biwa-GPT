@@ -28,7 +28,7 @@ inline constexpr std::uint64_t kTimeSharedMemorySize = 0x1000;
 enum class IpcService {
     kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone, kApm, kApmSession,
     kAppletRoot, kAppletProxy, kAppletFunctions, kAppletLibrary, kAppletCommon, kAppletSelf, kAppletWindow,
-    kAppletAudio, kAppletDisplay, kAppletDebug, kIdleEvent, kAppletMessageEvent,
+    kAppletAudio, kAppletDisplay, kAppletDebug, kIdleEvent, kAppletMessageEvent, kAppletLaunchableEvent,
     kHid, kHidResource, kHidSharedMemory,
     kViRoot, kViApplication, kBinder,
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
@@ -154,6 +154,7 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioDevice(
         const IpcRequest& request, GuestMemory& memory);
     [[nodiscard]] const SharedFonts& Fonts() const;
+    [[nodiscard]] bool PublishNpad(GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
 
     mutable std::mutex mutex_;
@@ -172,6 +173,9 @@ class Ipc {
     std::uint32_t next_domain_id_ = 1;
     std::array<std::uint32_t, 2> performance_configurations_{0x20003, 0x20003};
     std::uint32_t npad_styles_ = 0;
+    std::uint32_t npad_ids_ = 0;
+    bool npad_active_ = false;
+    std::uint32_t npad_published_style_ = 0;
     std::uint32_t npad_hold_type_ = 0;
     float audio_device_volume_ = 1.0f;
     std::set<std::uint64_t> hid_mappings_;

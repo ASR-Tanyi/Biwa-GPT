@@ -573,6 +573,17 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!read_event(applet_self, 91) || !with_handle(kCloseHandle, reply[3], 0)) {
         return Failure("GetAccumulatedSuspendedTickChangedEvent must return a copied handle");
     }
+    if (!read_event(applet_self, 9)) {
+        return Failure("GetLibraryAppletLaunchableEvent must return a copied handle");
+    }
+    const auto launchable = reply[3];
+    cpu->x[1] = cpu->sp - 16;
+    cpu->x[2] = 1;
+    cpu->x[3] = 0;
+    if (!context->write(context->state, cpu->x[1], &launchable, sizeof(launchable)) ||
+        !invoke(0x18, 0) || cpu->x[1] != 0 || !with_handle(kCloseHandle, launchable, 0)) {
+        return Failure("The foreground process must be allowed to launch a library applet");
+    }
     open_controller[10] = 20;  // GetApplicationFunctions.
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || reply[12] == 0) {
         return Failure("The application proxy must open its application functions");
@@ -786,17 +797,36 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     auto get_hold = kRegister;
     get_hold[10] = 121;
     get_hold[12] = 1;
+    constexpr std::uint64_t player_one = 0x9a00, handheld = 0x31a00;
+    const auto check_word = [&](std::uint64_t offset, std::uint32_t expected) {
+        std::uint32_t actual;
+        return context->read(context->state, mapped_address + offset, &actual, sizeof(actual)) && actual == expected;
+    };
     if (!map_shared(0x13, shared, 0x40000, 3, 0xd801) || !map_shared(0x13, shared, 0x40000, 1, 0) ||
         !context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) || hid_byte != 0 ||
+        !check_word(player_one, 0) || !check_word(handheld, 2) ||
+        !check_word(handheld + 0x378 + 0x18, 1) || !check_word(handheld + 0x378 + 0x28, 1) ||
+        !check_word(handheld + 0x378 + 0x30, 0) || !check_word(handheld + 0x378 + 0x48, 0x15) ||
+        !check_word(handheld + 0x1408 + 0x48, 0x15) ||
         !context->read(context->state, mapped_address + 0x3e208, hold.data(), sizeof(hold)) ||
         hold != decltype(hold){0, 1} || !send(hid, set_hold) || !response(0) ||
         !send(hid, get_hold) || !response(0, 8) || reply[8] != 1 || reply[9] != 0 ||
         !context->read(context->state, mapped_address + 0x3e208, hold.data(), sizeof(hold)) ||
         hold != decltype(hold){1, 1} ||
-        context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
+        context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte))) {
+        return Failure("HID shared memory must expose one connected, neutral handheld pad and map read-only");
+    }
+    set_npad_styles[12] = 1;
+    if (!send(hid, set_npad_styles) || !response(0) ||
+        !check_word(handheld, 0) || !check_word(handheld + 0x378 + 0x18, 0) ||
+        !check_word(player_one, 1) || !check_word(player_one + 0x28 + 0x48, 1)) {
+        return Failure("HID must update existing mappings when the supported style changes to FullKey");
+    }
+    set_npad_styles[12] = 4;
+    if (!send(hid, set_npad_styles) || !response(0) || !check_word(player_one, 0) ||
         !map_shared(0x14, shared, 0x40000, 0, 0) || context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
         !with_handle(kCloseHandle, shared, 0) || !with_handle(kCloseHandle, resource, 0) || !with_handle(kCloseHandle, hid, 0)) {
-        return Failure("HID shared memory must map read-only and explicitly unmap before closing");
+        return Failure("HID must disconnect the pad when its style is excluded and allow explicit unmapping");
     }
 
     if (!send(manager, kTipcGetSet) || !tipc_response(0x11, 0, true)) {

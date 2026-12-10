@@ -145,12 +145,56 @@ constexpr std::uint32_t kSetAudioDeviceVolume = 7;
 constexpr std::uint32_t kGetAudioDeviceVolume = 8;
 constexpr std::uint32_t kSetSupportedNpadIds = 102;
 constexpr std::size_t kNpadHoldOffset = 0x3e208;  // Hold orientation within HID's NpadCondition.
+constexpr std::size_t kNpadPlayerOneOffset = 0x9a00;
+constexpr std::size_t kNpadHandheldOffset = kNpadPlayerOneOffset + 8 * 0x5000;
+constexpr std::uint32_t kNpadFullKey = 1u << 0;
+constexpr std::uint32_t kNpadHandheld = 1u << 1;
+constexpr std::uint32_t kNpadHandheldId = 0x20;
+constexpr std::uint32_t kNpadHandheldIdBit = 1u << 8;
+constexpr std::size_t kNpadFullKeyLifo = 0x28;
+constexpr std::size_t kNpadHandheldLifo = 0x378;
+constexpr std::size_t kNpadSystemExtLifo = 0x1408;
+constexpr std::size_t kNpadPublishedSize = 0x41a8;
 struct NpadHoldState {
     std::uint32_t orientation;
     std::uint8_t valid = 1;
     std::array<std::byte, 3> reserved{};
 };
 static_assert(sizeof(NpadHoldState) == 8 && offsetof(NpadHoldState, valid) == 4);
+
+struct NpadLifoSample {
+    std::uint64_t timestamp = 0;
+    std::uint64_t capacity = 17;
+    std::uint64_t tail = 0;
+    std::uint64_t count = 1;
+    std::uint64_t guard = 1;
+    std::uint64_t sampling_number = 1;
+    std::uint64_t buttons = 0;
+    std::array<std::int32_t, 4> sticks{};
+    std::uint32_t attributes;
+    std::uint32_t reserved = 0;
+};
+static_assert(sizeof(NpadLifoSample) == 0x50 && offsetof(NpadLifoSample, attributes) == 0x48);
+
+void WriteNeutralNpad(std::span<std::byte> entry, std::uint32_t style) {
+    const bool handheld = style == kNpadHandheld;
+    constexpr auto connected = 1u;
+    constexpr auto rails = (1u << 2) | (1u << 4);
+    const NpadLifoSample lifo{.attributes = handheld ? connected | rails : connected};
+    const std::uint32_t device = handheld ? (1u << 2) | (1u << 3) : 1u;
+    constexpr std::uint64_t properties = (1u << 3) | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 15);
+    const std::array<std::uint32_t, 3> battery{4, handheld ? 4u : 0u, handheld ? 4u : 0u};
+    std::memcpy(entry.data(), &style, sizeof(style));
+    std::memcpy(entry.data() + (handheld ? kNpadHandheldLifo : kNpadFullKeyLifo), &lifo, sizeof(lifo));
+    std::memcpy(entry.data() + kNpadSystemExtLifo, &lifo, sizeof(lifo));
+    std::memcpy(entry.data() + 0x4188, &device, sizeof(device));
+    std::memcpy(entry.data() + 0x4190, &properties, sizeof(properties));
+    std::memcpy(entry.data() + 0x419c, battery.data(), sizeof(battery));
+}
+
+std::size_t NpadOffset(std::uint32_t style) {
+    return style == kNpadHandheld ? kNpadHandheldOffset : kNpadPlayerOneOffset;
+}
 constexpr std::uint32_t kGetLanguageCode = 0;
 constexpr std::uint32_t kMakeLanguageCode = 2;
 constexpr std::uint32_t kGetAvailableLanguageCodes2 = 5;
@@ -206,6 +250,7 @@ std::string_view ServiceName(IpcService service) {
         "appletOE/IApplicationFunctions", "appletOE/ILibraryAppletCreator", "appletOE/ICommonStateGetter",
         "appletOE/ISelfController", "appletOE/IWindowController", "appletOE/IAudioController",
         "appletOE/IDisplayController", "appletOE/IDebugFunctions", "KReadableEvent", "KAppletMessageEvent",
+        "KLibraryAppletLaunchableEvent",
         "hid", "hid/IAppletResource", "KSharedMemory", "vi:u", "vi:u/IApplicationDisplayService",
         "vi:u/IHOSBinderDriver",
         "lm", "lm/ILogger", "aoc:u", "ectx:aw", "pctl", "pctl/IParentalControlService", "time:u/KSharedMemory",
@@ -668,7 +713,8 @@ bool Ipc::HasHandle(std::uint32_t handle, IpcService service) const {
 
 std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
     const std::lock_guard lock(mutex_);
-    for (const auto service : {IpcService::kAppletMessageEvent, IpcService::kIdleEvent, IpcService::kDisplayVsyncEvent}) {
+    for (const auto service : {IpcService::kAppletMessageEvent, IpcService::kAppletLaunchableEvent,
+                               IpcService::kIdleEvent, IpcService::kDisplayVsyncEvent}) {
         if (HasHandle(handle, service)) {
             return IpcEvent{service, {}};
         }
@@ -690,8 +736,9 @@ std::chrono::steady_clock::time_point Ipc::EventDeadline(const IpcEvent& event) 
     if (const auto audio = event.renderer.lock()) {
         return audio->EventDeadline();
     }
-    return event.kind == IpcService::kAppletMessageEvent && initial_focus_pending_ ? Clock::time_point::min()
-                                                                                   : Clock::time_point::max();
+    const bool ready = event.kind == IpcService::kAppletLaunchableEvent ||
+                       (event.kind == IpcService::kAppletMessageEvent && initial_focus_pending_);
+    return ready ? Clock::time_point::min() : Clock::time_point::max();
 }
 
 std::uint32_t Ipc::ClearEvent(std::uint32_t handle, bool reset) {
@@ -699,6 +746,9 @@ std::uint32_t Ipc::ClearEvent(std::uint32_t handle, bool reset) {
     const auto* session = Find(handle);
     if (!session || !session->object) {
         return kResultInvalidHandle;
+    }
+    if (session->object->service == IpcService::kAppletLaunchableEvent) {
+        return 0;
     }
     const auto now = std::chrono::steady_clock::now();
     if (session->object->service == IpcService::kAudioRendererEvent) {
@@ -1451,6 +1501,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         // Headless startup has no applet manager requesting a process exit.
         return IpcReply{};
     }
+    if (service == IpcService::kAppletSelf && request.command == 9) {  // GetLibraryAppletLaunchableEvent
+        const auto event = Open(IpcService::kAppletLaunchableEvent);
+        return IpcReply{.result = event.result, .copy_handle = event.handle};
+    }
     // The process stays in focus. GPU failures return through the host graphics diagnostics.
     if ((service == IpcService::kAppletSelf && request.command == 91) ||  // GetAccumulatedSuspendedTickChangedEvent
         (service == IpcService::kAppletFunctions && request.command == 130)) {  // GetGpuErrorDetectedSystemEvent
@@ -1693,6 +1747,10 @@ std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool
     try {
         const NpadHoldState hold{.orientation = npad_hold_type_};
         std::vector<std::byte> snapshot(kNpadHoldOffset + sizeof(hold));
+        if (npad_published_style_) {
+            WriteNeutralNpad(std::span(snapshot).subspan(NpadOffset(npad_published_style_), kNpadPublishedSize),
+                             npad_published_style_);
+        }
         std::memcpy(snapshot.data() + kNpadHoldOffset, &hold, sizeof(hold));
         const auto [entry, inserted] = hid_mappings_.insert(address);
         if (!inserted) {
@@ -1706,6 +1764,32 @@ std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool
         return kOutOfMemory;
     }
     return 0;
+}
+
+bool Ipc::PublishNpad(GuestMemory& memory) {
+    // Expose one neutral controller, preferring the built-in pad in handheld mode.
+    const bool handheld = (npad_styles_ & kNpadHandheld) && (npad_ids_ & kNpadHandheldIdBit);
+    const bool full_key = (npad_styles_ & kNpadFullKey) && (npad_ids_ & 1);
+    const auto style = !npad_active_ ? 0u : handheld ? kNpadHandheld : full_key ? kNpadFullKey : 0u;
+    if (style == npad_published_style_) {
+        return true;
+    }
+    std::array<std::byte, kNpadPublishedSize> entry{};
+    for (const auto base : hid_mappings_) {
+        if (npad_published_style_ && !memory.PublishShared(base + NpadOffset(npad_published_style_), entry)) {
+            return false;
+        }
+    }
+    if (style) {
+        WriteNeutralNpad(entry, style);
+        for (const auto base : hid_mappings_) {
+            if (!memory.PublishShared(base + NpadOffset(style), entry)) {
+                return false;
+            }
+        }
+    }
+    npad_published_style_ = style;
+    return true;
 }
 
 const SharedFonts& Ipc::Fonts() const {
@@ -2040,7 +2124,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
         }
         case 100:
             npad_styles_ = request.payload[0];
-            return IpcReply{};
+            break;
         case 101:
             return IpcReply{.payload = {npad_styles_}, .payload_words = 1};
         case kSetSupportedNpadIds: {
@@ -2059,7 +2143,13 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
             if (!std::ranges::all_of(provided, IsNpadId)) {
                 return std::unexpected(kInvalidArgument);
             }
-            return IpcReply{};
+            npad_ids_ = 0;
+            for (const auto id : provided) {
+                if (id <= 7 || id == kNpadHandheldId) {
+                    npad_ids_ |= id == kNpadHandheldId ? kNpadHandheldIdBit : 1u << id;
+                }
+            }
+            break;
         }
         case 106: {
             if (!IsNpadId(request.payload[0])) {
@@ -2069,8 +2159,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
             return IpcReply{.result = event.result, .copy_handle = event.handle};
         }
         case 109:
-            // An attached applet can activate empty Npad rings before a controller is connected.
-            return IpcReply{};
+            npad_active_ = true;
+            break;
         case 120: {
             const auto orientation = ReadU64(request.payload, 2);
             if (orientation > 1) {
@@ -2089,7 +2179,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
         case 121:
             return IpcReply{.payload = {npad_hold_type_}, .payload_words = 2};
         case 124:
-            // The empty Npad rings already advertise dual assignment mode.
+            // The neutral controller uses dual assignment mode.
             if (!IsNpadId(request.payload[0])) {
                 return std::unexpected(kInvalidArgument);
             }
@@ -2097,6 +2187,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
         default:
             return IpcReply{.result = kUnknownCommand};
     }
+    if (!PublishNpad(memory)) {
+        return std::unexpected(kInvalidCurrentMemory);
+    }
+    return IpcReply{};
 }
 
 std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, const IpcRequest& request,
@@ -2269,6 +2363,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kFontSharedMemory:
         case IpcService::kIdleEvent:
         case IpcService::kAppletMessageEvent:
+        case IpcService::kAppletLaunchableEvent:
         case IpcService::kDisplayVsyncEvent:
         case IpcService::kAudioRendererEvent:
         case IpcService::kTransferMemory:
@@ -2478,6 +2573,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         return kSessionClosed;
     }
     if (session->service == IpcService::kIdleEvent || session->service == IpcService::kAppletMessageEvent ||
+        session->service == IpcService::kAppletLaunchableEvent ||
         session->service == IpcService::kDisplayVsyncEvent ||
         session->service == IpcService::kAudioRendererEvent || session->service == IpcService::kTransferMemory ||
         IsSharedMemory(session->service)) {
