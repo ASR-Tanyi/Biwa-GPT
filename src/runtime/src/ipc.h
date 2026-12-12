@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -21,6 +22,8 @@
 namespace biwa::runtime {
 
 class GuestMemory;
+struct ControllerApplet;
+struct AppletStorage;
 struct IpcRequest;
 struct IpcReply;
 inline constexpr std::uint64_t kHidSharedMemorySize = 0x40000;
@@ -29,6 +32,7 @@ enum class IpcService {
     kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone, kApm, kApmSession,
     kAppletRoot, kAppletProxy, kAppletFunctions, kAppletLibrary, kAppletCommon, kAppletSelf, kAppletWindow,
     kAppletAudio, kAppletDisplay, kAppletDebug, kIdleEvent, kAppletMessageEvent, kAppletLaunchableEvent,
+    kLibraryApplet, kAppletStateEvent,
     kHid, kHidResource, kHidSharedMemory,
     kViRoot, kViApplication, kBinder,
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
@@ -41,6 +45,7 @@ enum class IpcService {
 struct IpcEvent {
     IpcService kind;
     std::weak_ptr<HeadlessAudioRenderer> renderer;
+    std::shared_ptr<bool> applet_signal{};
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -95,6 +100,7 @@ class Ipc {
         bool domain = false;
         std::shared_ptr<HeadlessAudioRenderer> renderer;
         std::weak_ptr<HeadlessAudioRenderer> renderer_event;
+        std::shared_ptr<bool> applet_signal{};
         std::uint64_t transfer_address = 0;
         std::uint64_t transfer_size = 0;
         SaveObject save{};
@@ -110,6 +116,8 @@ class Ipc {
         std::uint32_t owner = 0;
         IpcService service = IpcService::kManager;
         SaveObject save{};
+        std::shared_ptr<AppletStorage> storage{};
+        std::shared_ptr<ControllerApplet> applet{};
     };
 
     struct Layer {
@@ -143,7 +151,10 @@ class Ipc {
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchStorage(const IpcRequest& request,
                                                                         GuestMemory& memory, IpcCall* call) const;
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchTime(IpcService service, const IpcRequest& request);
-    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchApplet(IpcService service, const IpcRequest& request);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchControllerApplet(
+        const DomainObject& object, const IpcRequest& request, IpcCall* call);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchApplet(
+        const DomainObject& object, const IpcRequest& request, const GuestMemory& memory, IpcCall* call);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchDisplay(IpcService service, const IpcRequest& request);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchHid(const IpcRequest& request, GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchFonts(const IpcRequest& request, GuestMemory& memory);

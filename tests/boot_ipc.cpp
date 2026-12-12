@@ -733,7 +733,7 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!context->write(context->state, cpu->sp - 16, &event, sizeof(event)) || !poll_event(0) ||
         !send(applet, applet_event) || !domain_response(0, 11) || reply[12] != 15 || !poll_event(0xea01) ||
         !send(applet, applet_event) || !domain_response(0x680) ||
-        !with_handle(kCloseHandle, event, 0) || !with_handle(kCloseHandle, applet, 0)) {
+        !with_handle(kCloseHandle, event, 0)) {
         return Failure("The applet message event must start signaled and clear after the launch focus message");
     }
 
@@ -816,11 +816,115 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte))) {
         return Failure("HID shared memory must expose one connected, neutral handheld pad and map read-only");
     }
+    open_controller[10] = 11;  // GetLibraryAppletCreator.
+    if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || !reply[12]) {
+        return Failure("A library applet creator must be available on the application proxy");
+    }
+    const auto creator = reply[12];
+    const auto exercise_controller = [&](std::uint32_t expected_id, bool single, bool compatible) {
+        std::array<std::uint32_t, 18> create{
+            6, 16, 0, 0, 0x00200001, creator, 0, 0, kSfci, 1, 3, 0, 0xc, 0, 1, 0,
+        };
+        auto unknown = create;
+        unknown[12] = 0x7f;
+        if (!rejected(applet, unknown, 0xfe01) || !send(applet, create) || reply[4] != 1 || !reply[12]) {
+            return false;
+        }
+        const auto accessor = reply[12];
+        auto message = kDomainGetLanguage;
+        message[5] = accessor;
+        const auto command = [&](unsigned id) {
+            message[10] = id;
+            return send(applet, message);
+        };
+        if (!read_event(accessor, 0)) {
+            return false;
+        }
+        const auto changed = reply[3];
+        const auto close = [&](unsigned id) {
+            auto packet = kDomainCloseObject;
+            packet[5] = id;
+            return send(applet, packet) && domain_response(0);
+        };
+        std::array<std::uint32_t, 15> push{
+            6, 13, 0, 0, 0x00100101, accessor, 0, 0, kSfci, 1, 100, 0, applet_self,
+        };
+        auto truncated = push;
+        truncated[1] = 12;
+        message[10] = 10;
+        if (!context->write(context->state, cpu->sp - 16, &changed, sizeof(changed)) || !poll_event(0xea01) ||
+            !rejected(applet, message, 0xfa01) || !rejected(applet, push, 0x1c01) ||
+            !rejected(applet, truncated, 0x1c01)) {
+            return false;
+        }
+        const auto data = cpu->sp - 0x800;
+        const auto store = [&](std::span<const std::uint32_t> words) {
+            const auto size = static_cast<std::uint32_t>(words.size_bytes());
+            const std::array<std::uint32_t, 16> allocate{
+                6, 14, 0, 0, 0x00180001, creator, 0, 0, kSfci, 1, 10, 0, size, 0,
+            };
+            if (!send(applet, allocate) || reply[4] != 1 || !reply[12]) {
+                return false;
+            }
+            auto open = kDomainGetLanguage;
+            open[5] = reply[12];
+            push[12] = reply[12];
+            if (!send(applet, open) || reply[4] != 1 || !reply[12]) {
+                return false;
+            }
+            const auto writer = reply[12];
+            std::array<std::uint32_t, 21> write{
+                0x00110006, 14, 0, 0, 0, 0, 0, 0, 0x00180001, writer, 0, 0, kSfci, 1, 10, 0,
+            };
+            const auto descriptor = BindReceive(std::array<std::uint32_t, 5>{}, data, size);
+            std::copy_n(descriptor.begin() + 2, 3, write.begin() + 4);
+            auto overflow = write;
+            overflow[16] = 1;
+            return context->write(context->state, data, words.data(), size) &&
+                   send(applet, overflow) && domain_response(0xee01) &&
+                   send(applet, write) && domain_response(0) && close(writer) &&
+                   send(applet, push) && domain_response(0) && close(open[5]) && rejected(applet, push, 0x1c01);
+        };
+        const std::array<std::uint32_t, 8> common{1, 0x20, 9};
+        const std::array<std::uint32_t, 5> config{0x14, 0x430, 0, 7, 1};
+        const std::array<std::uint32_t, 0x430 / 4> args{0x01010101, single ? 0x101u : 1u};
+        const std::array<std::uint32_t, 22> options{6, 20, 0, 0, 0x00300001, accessor, 0, 0, kSfci, 1, 90};
+        if (!store(common) || !store(config) || !store(args) || !send(applet, options) || !domain_response(0)) {
+            return false;
+        }
+        if (!compatible) {
+            return rejected(applet, message, 0xfe01) && poll_event(0xea01) &&
+                   with_handle(kCloseHandle, changed, 0) && close(accessor);
+        }
+        if (!command(10) || !domain_response(0) || !poll_event(0) || !with_handle(0x17, changed, 0) ||
+            !poll_event(0xea01) || !with_handle(kCloseHandle, changed, 0) || !command(30) || !domain_response(0) ||
+            !command(101) || reply[4] != 1 || !reply[12]) {
+            return false;
+        }
+        auto open = kDomainGetLanguage;
+        open[5] = reply[12];
+        if (!rejected(applet, message, 0xfa01) || !close(accessor) ||
+            !send(applet, open) || reply[4] != 1 || !reply[12]) {
+            return false;
+        }
+        auto read = read_user;
+        read[9] = reply[12];
+        std::array<std::uint32_t, 3> result{};
+        return close(open[5]) && send(applet, BindReceive(read, data, sizeof(result))) && domain_response(0) &&
+               context->read(context->state, data, result.data(), sizeof(result)) &&
+               result == decltype(result){1, expected_id, 0} && close(read[9]);
+    };
+    if (!exercise_controller(0x20, true, true) || !exercise_controller(0, false, false)) {
+        return Failure("Controller support must select handheld only in single mode and signal completion once");
+    }
     set_npad_styles[12] = 1;
     if (!send(hid, set_npad_styles) || !response(0) ||
         !check_word(handheld, 0) || !check_word(handheld + 0x378 + 0x18, 0) ||
         !check_word(player_one, 1) || !check_word(player_one + 0x28 + 0x48, 1)) {
         return Failure("HID must update existing mappings when the supported style changes to FullKey");
+    }
+    if (!exercise_controller(0, false, true) || !with_handle(kCloseHandle, applet, 0)) {
+        return Failure("Controller support must return Player 1 for a compatible FullKey pad");
     }
     set_npad_styles[12] = 4;
     if (!send(hid, set_npad_styles) || !response(0) || !check_word(player_one, 0) ||
@@ -910,8 +1014,9 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     domain_language[5] = root;
     auto invalid_domain = domain_language;
     invalid_domain[4] = 0x00140001;  // The declared CMIF data extends past the HIPC data.
-    auto objects = domain_language;
-    objects[4] |= 0x100;
+    const std::array<std::uint32_t, 15> objects{
+        4, 13, 0, 0, 0x00100101, root, 0, 0, kSfci, 0, 0, 0, root,
+    };
     auto close_object = kDomainCloseObject;
     close_object[5] = other_root;
     if (!rejected(settings, kGetLanguage, 0x1c01) || !rejected(settings, invalid_domain, 0x1c01) ||

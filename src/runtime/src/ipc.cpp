@@ -38,6 +38,23 @@ struct PointerBuffer {
     std::uint8_t index;
 };
 
+struct AppletStorage {
+    explicit AppletStorage(std::size_t size) : bytes(size), writable(true) {}
+    explicit AppletStorage(std::span<const std::byte> input) : bytes(input.begin(), input.end()), writable(false) {}
+
+    std::vector<std::byte> bytes;
+    bool writable;
+};
+
+struct ControllerApplet {
+    // PushInData snapshots each input before the caller closes its IStorage.
+    std::array<std::vector<std::byte>, 3> inputs{};
+    unsigned count = 0;
+    std::shared_ptr<bool> signal = std::make_shared<bool>(false);
+    bool started = false;
+    std::shared_ptr<AppletStorage> output{};
+};
+
 struct IpcRequest {
     IpcProtocol protocol;
     IpcRequestType type;
@@ -45,6 +62,7 @@ struct IpcRequest {
     bool sends_pid = false;
     std::span<const std::uint32_t> payload{};
     std::optional<std::uint32_t> domain_object{};
+    std::optional<std::uint32_t> input_object{};
     std::array<MapAliasBuffer, 3> receive_buffers{};
     std::size_t receive_count = 0;
     const MapAliasBuffer* Output() const { return receive_count ? receive_buffers.data() : nullptr; }
@@ -70,6 +88,9 @@ struct IpcReply {
     std::optional<NewDomainObject> new_object{};
     std::span<const std::byte> output{};
     SaveObject new_save{};
+    std::shared_ptr<AppletStorage> storage{};
+    std::shared_ptr<ControllerApplet> applet{};
+    bool consume_launch_parameter = false;
 };
 
 namespace {
@@ -250,7 +271,7 @@ std::string_view ServiceName(IpcService service) {
         "appletOE/IApplicationFunctions", "appletOE/ILibraryAppletCreator", "appletOE/ICommonStateGetter",
         "appletOE/ISelfController", "appletOE/IWindowController", "appletOE/IAudioController",
         "appletOE/IDisplayController", "appletOE/IDebugFunctions", "KReadableEvent", "KAppletMessageEvent",
-        "KLibraryAppletLaunchableEvent",
+        "KLibraryAppletLaunchableEvent", "appletOE/ILibraryAppletAccessor", "KAppletStateChangedEvent",
         "hid", "hid/IAppletResource", "KSharedMemory", "vi:u", "vi:u/IApplicationDisplayService",
         "vi:u/IHOSBinderDriver",
         "lm", "lm/ILogger", "aoc:u", "ectx:aw", "pctl", "pctl/IParentalControlService", "time:u/KSharedMemory",
@@ -432,7 +453,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         return std::unexpected(kInvalidArgument);
     }
     auto data_bytes = cmif.size_bytes();
-    std::optional<std::uint32_t> domain_object;
+    std::optional<std::uint32_t> domain_object, input_object;
     if (is_domain && is_request) {
         if (cmif.size() < kDomainHeaderWords || cmif[1] == 0) {
             return std::unexpected(kInvalidArgument);
@@ -443,8 +464,16 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
         const auto operation = header & 0xff;
         const auto object_count = (header >> 8) & 0xff;
         const auto data_size = header >> 16;
-        if (object_count != 0) {
-            return std::unexpected(kUnsupported);  // Input object arrays.
+        if (object_count > 1) {
+            return std::unexpected(kUnsupported);
+        }
+        if (object_count) {
+            // CMIF input IDs follow the declared byte payload, before its alignment padding.
+            if (operation != kDomainSendMessage || data_size + sizeof(std::uint32_t) > cmif.size_bytes()) {
+                return std::unexpected(kInvalidArgument);
+            }
+            std::memcpy(&input_object.emplace(), std::as_bytes(cmif).data() + data_size, sizeof(std::uint32_t));
+            cmif = cmif.first(cmif.size() - 1);
         }
         if (data_size > cmif.size_bytes() || cmif.size_bytes() - data_size >= sizeof(std::uint32_t)) {
             return std::unexpected(kInvalidArgument);
@@ -466,7 +495,7 @@ std::expected<IpcRequest, std::uint32_t> ParseRequest(const CommandBuffer& buffe
     return IpcRequest{
         .protocol = IpcProtocol::kCmif, .type = is_request ? IpcRequestType::kRequest : IpcRequestType::kControl,
         .command = cmif[2], .sends_pid = sends_pid,
-        .payload = cmif.subspan(kCmifHeaderWords), .domain_object = domain_object,
+        .payload = cmif.subspan(kCmifHeaderWords), .domain_object = domain_object, .input_object = input_object,
         .receive_buffers = receive_buffers, .receive_count = receive_count,
         .send_pointer_words = pointers, .send_alias_words = aliases,
         .copied_handles = std::span(buffer).subspan(copy_start, copy_count),
@@ -724,6 +753,9 @@ std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
         session->object->service == IpcService::kAudioRendererEvent) {
         return IpcEvent{IpcService::kAudioRendererEvent, session->object->renderer_event};
     }
+    if (handle && session != sessions_.end() && session->object && session->object->applet_signal) {
+        return IpcEvent{IpcService::kAppletStateEvent, {}, session->object->applet_signal};
+    }
     return std::nullopt;
 }
 
@@ -736,7 +768,7 @@ std::chrono::steady_clock::time_point Ipc::EventDeadline(const IpcEvent& event) 
     if (const auto audio = event.renderer.lock()) {
         return audio->EventDeadline();
     }
-    const bool ready = event.kind == IpcService::kAppletLaunchableEvent ||
+    const bool ready = (event.applet_signal && *event.applet_signal) || event.kind == IpcService::kAppletLaunchableEvent ||
                        (event.kind == IpcService::kAppletMessageEvent && initial_focus_pending_);
     return ready ? Clock::time_point::min() : Clock::time_point::max();
 }
@@ -746,6 +778,9 @@ std::uint32_t Ipc::ClearEvent(std::uint32_t handle, bool reset) {
     const auto* session = Find(handle);
     if (!session || !session->object) {
         return kResultInvalidHandle;
+    }
+    if (auto& signal = session->object->applet_signal) {
+        return std::exchange(*signal, false) || !reset ? 0 : kInvalidState;
     }
     if (session->object->service == IpcService::kAppletLaunchableEvent) {
         return 0;
@@ -871,6 +906,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControl(SessionObject& sessi
             const auto* object = FindDomainObject(session.id, request.payload[0]);
             if (!object) {
                 return IpcReply{.result = kDomainObjectNotFound};
+            }
+            if (object->storage || object->applet) {
+                return std::unexpected(kUnsupported);
             }
             const auto copy = Open(object->service, object->service == IpcService::kFilesystem && session.registered,
                                    object->save);
@@ -1430,10 +1468,124 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchTime(IpcService service, con
                     .payload_words = 2};
 }
 
-std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, const IpcRequest& request) {
-    if (!request.domain_object) {
-        return IpcReply{.result = kTargetNotDomain};
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchControllerApplet(
+    const DomainObject& object, const IpcRequest& request, IpcCall* call) {
+    if (object.service == IpcService::kAppletLibrary) {
+        if (request.command == 0 || request.command == 3) {  // CreateLibraryApplet
+            if (request.payload_bytes != (request.command == 0 ? 8u : 16u)) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (request.payload[0] != 0xc || request.payload[1] != 0 ||
+                (request.command == 3 && ReadU64(request.payload, 2) != 1)) {
+                return std::unexpected(kUnsupported);
+            }
+            auto reply = StageDomainObject(IpcService::kLibraryApplet);
+            reply.applet = std::make_shared<ControllerApplet>();
+            return reply;
+        }
+        if (request.command == 10) {  // CreateStorage
+            if (request.payload_bytes != 8) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto size = ReadU64(request.payload, 0);
+            // Bound allocations to the largest supported controller argument.
+            if (!size || size > 0x430) {
+                return std::unexpected(kInvalidSize);
+            }
+            auto reply = StageDomainObject(IpcService::kAppletStorage);
+            reply.storage = std::make_shared<AppletStorage>(size);
+            return reply;
+        }
+        return IpcReply{.result = kUnknownCommand};
     }
+
+    auto& applet = *object.applet;
+    // The SDK sets default launch options before Start.
+    if (request.command == 90 && !applet.started && request.payload_bytes == 0x20 &&
+        std::ranges::all_of(request.payload, [](auto word) { return word == 0; })) {
+        return IpcReply{};
+    }
+    if (request.payload_bytes != 0) {
+        return std::unexpected(kInvalidArgument);
+    }
+    switch (request.command) {
+        case 0: {  // GetAppletStateChangedEvent
+            const auto event = Open(IpcService::kAppletStateEvent);
+            if (event.handle) {
+                Find(event.handle)->object->applet_signal = applet.signal;
+            }
+            return IpcReply{.result = event.result, .copy_handle = event.handle};
+        }
+        case 100: {  // PushInData
+            const auto* input = FindDomainObject(object.owner, request.input_object.value_or(0));
+            if (!input || input->service != IpcService::kAppletStorage) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (applet.started || applet.count == applet.inputs.size()) {
+                return std::unexpected(kInvalidState);
+            }
+            applet.inputs[applet.count++] = input->storage->bytes;
+            return IpcReply{};
+        }
+        case 10: {  // Start
+            if (applet.started || applet.count != applet.inputs.size()) {
+                return std::unexpected(kInvalidState);
+            }
+            const auto& [common, config, args] = applet.inputs;
+            if (common.size() != 0x20 || config.size() != 0x14 || args.size() != 0x430) {
+                return std::unexpected(kUnsupported);
+            }
+            std::array<std::uint32_t, 3> prefix{};
+            std::memcpy(prefix.data(), common.data(), sizeof(prefix));
+            if (prefix[0] != 1 || prefix[1] != common.size() || prefix[2] < 7 || prefix[2] > 9) {
+                return std::unexpected(kUnsupported);
+            }
+            std::array<std::uint32_t, 5> header{};
+            std::memcpy(header.data(), config.data(), config.size());
+            if (header[0] != config.size() || header[1] != args.size() || header[2] != 0) {
+                return std::unexpected(kUnsupported);
+            }
+            const bool single = args[5] != std::byte{};
+            const bool eligible = (header[3] & npad_published_style_) &&
+                (single || (npad_published_style_ != kNpadHandheld && args[0] <= std::byte{1} &&
+                            args[1] >= std::byte{1} && args[1] <= std::byte{8}));
+            if (!eligible) {
+                return std::unexpected(kUnsupported);
+            }
+            const std::array<std::uint32_t, 3> result{
+                1, npad_published_style_ == kNpadHandheld ? kNpadHandheldId : 0u, 0};
+            const auto bytes = std::as_bytes(std::span(result));
+            applet.output = std::make_shared<AppletStorage>(bytes);
+            applet.started = true;
+            *applet.signal = true;
+            if (call) {
+                call->event_schedule_changed = true;
+            }
+            return IpcReply{};
+        }
+        case 30:  // GetResult
+            if (!applet.started) {
+                return std::unexpected(kInvalidState);
+            }
+            return IpcReply{};
+        case 101: {  // PopOutData
+            if (!applet.output) {
+                return std::unexpected(kInvalidState);
+            }
+            auto reply = StageDomainObject(IpcService::kAppletStorage);
+            if (reply.new_object) {
+                reply.storage = std::move(applet.output);
+            }
+            return reply;
+        }
+        default:
+            return IpcReply{.result = kUnknownCommand};
+    }
+}
+
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(
+    const DomainObject& object, const IpcRequest& request, const GuestMemory& memory, IpcCall* call) {
+    const auto service = object.service;
     if (service == IpcService::kAppletRoot && request.command == 0) {
         // OpenApplicationProxy receives the launching process as a copied handle.
         if (!request.sends_pid || request.payload.size() != 2 || request.payload[0] || request.payload[1] ||
@@ -1447,6 +1599,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
     }
     if (request.sends_pid || !request.copied_handles.empty()) {
         return std::unexpected(kInvalidArgument);
+    }
+    if (service == IpcService::kAppletLibrary || service == IpcService::kLibraryApplet) {
+        return DispatchControllerApplet(object, request, call);
     }
     if (service == IpcService::kAppletSelf) {
         // The headless application stays in focus and accepts its requested notifications.
@@ -1466,8 +1621,14 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         if (request.payload_bytes != sizeof(std::uint32_t) || request.payload[0] < 1 || request.payload[0] > 2) {
             return std::unexpected(kInvalidArgument);
         }
-        return request.payload[0] == 2 && preselected_user_pending_ ? StageDomainObject(IpcService::kAppletStorage)
-                                                                  : IpcReply{.result = HorizonResult(128, 2)};
+        if (request.payload[0] != 2 || !preselected_user_pending_) {
+            return IpcReply{.result = HorizonResult(128, 2)};
+        }
+        const auto bytes = std::as_bytes(std::span(&kPreselectedUser, 1));
+        auto reply = StageDomainObject(IpcService::kAppletStorage);
+        reply.storage = std::make_shared<AppletStorage>(bytes);
+        reply.consume_launch_parameter = true;
+        return reply;
     }
     if (service == IpcService::kAppletCommon && request.command == 66) {  // SetCpuBoostMode
         if (request.payload_bytes != sizeof(std::uint32_t) || request.payload[0] > 1) {
@@ -1476,11 +1637,32 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         // Guest boost modes select Switch clock profiles. Host clock policy is independent.
         return IpcReply{};
     }
+    if (service == IpcService::kAppletStorageAccessor && request.command == 10) {  // Write
+        if (!object.storage->writable) {
+            return std::unexpected(kInvalidPermission);
+        }
+        // Auto-select sends one inactive X descriptor alongside the active A buffer.
+        const auto pointers = request.send_pointer_words;
+        const bool inactive = pointers.size() == kPointerWords && !DecodePointer(pointers.first<kPointerWords>()).size;
+        if (request.payload_bytes != 8 || request.send_alias_words.size() != kMapAliasWords ||
+            (!pointers.empty() && !inactive)) {
+            return std::unexpected(kInvalidArgument);
+        }
+        const auto buffer = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+        const auto offset = ReadU64(request.payload, 0);
+        if (buffer.mode != kMapAliasNormal || !nx::RangeFits(offset, buffer.size, object.storage->bytes.size())) {
+            return IpcReply{.result = kOutOfRange};
+        }
+        if (!memory.Read(buffer.address, std::span(object.storage->bytes).subspan(offset, buffer.size))) {
+            return std::unexpected(kInvalidCurrentMemory);
+        }
+        return IpcReply{};
+    }
     if (service == IpcService::kAppletStorageAccessor && request.command == 11) {  // Read
         if (request.payload_bytes != sizeof(std::uint64_t) || !request.Output()) {
             return std::unexpected(kInvalidArgument);
         }
-        const auto input = std::as_bytes(std::span(&kPreselectedUser, 1));
+        const auto input = std::span(object.storage->bytes);
         const auto offset = ReadU64(request.payload, 0);
         const auto size = request.Output()->size;
         if (!nx::RangeFits(offset, size, input.size())) {
@@ -1492,10 +1674,12 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(IpcService service, c
         return std::unexpected(kInvalidArgument);
     }
     if (service == IpcService::kAppletStorage && request.command == 0) {  // Open
-        return StageDomainObject(IpcService::kAppletStorageAccessor);
+        auto reply = StageDomainObject(IpcService::kAppletStorageAccessor);
+        reply.storage = object.storage;
+        return reply;
     }
     if (service == IpcService::kAppletStorageAccessor && request.command == 0) {  // GetSize
-        return IpcReply{.payload = {sizeof(kPreselectedUser)}, .payload_words = 2};
+        return IpcReply{.payload = {static_cast<std::uint32_t>(object.storage->bytes.size())}, .payload_words = 2};
     }
     if (service == IpcService::kAppletSelf && request.command == 1) {  // LockExit
         // Headless startup has no applet manager requesting a process exit.
@@ -2203,9 +2387,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         return DispatchControl(session, request);
     }
     auto service = session.service;
+    const DomainObject* object = nullptr;
     const auto* save_object = &session.save;
     if (request.domain_object) {
-        const auto* object = FindDomainObject(session.id, *request.domain_object);
+        object = FindDomainObject(session.id, *request.domain_object);
         if (!object) {
             return IpcReply{.result = kTargetNotFound};
         }
@@ -2214,6 +2399,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         }
         service = object->service;
         save_object = &object->save;
+    }
+    if (request.input_object && !(service == IpcService::kLibraryApplet && request.command == 100)) {
+        return std::unexpected(kUnsupported);
     }
     if (!request.copied_handles.empty() &&
         ((service != IpcService::kAppletRoot && service != IpcService::kAudioRendererManager) || request.command != 0)) {
@@ -2227,7 +2415,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                                      (request.command == kSetAudioDeviceVolume || request.command == kGetAudioDeviceVolume);
     const bool save_send = service == IpcService::kSaveFilesystem || service == IpcService::kSaveFile;
     if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update && !save_send &&
-        !audio_device_volume &&
+        !audio_device_volume && !(service == IpcService::kAppletStorageAccessor && request.command == 10) &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
         !(service == IpcService::kHid && request.command == kSetSupportedNpadIds) &&
         !(service == IpcService::kBinder && request.command == 0)) {
@@ -2337,7 +2525,11 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kAppletDebug:
         case IpcService::kAppletStorage:
         case IpcService::kAppletStorageAccessor:
-            return DispatchApplet(service, request);
+        case IpcService::kLibraryApplet:
+            if (!object) {
+                return IpcReply{.result = kTargetNotDomain};
+            }
+            return DispatchApplet(*object, request, memory, call);
         case IpcService::kHid:
             return DispatchHid(request, memory);
         case IpcService::kPlatformFonts:
@@ -2363,6 +2555,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kFontSharedMemory:
         case IpcService::kIdleEvent:
         case IpcService::kAppletMessageEvent:
+        case IpcService::kAppletStateEvent:
         case IpcService::kAppletLaunchableEvent:
         case IpcService::kDisplayVsyncEvent:
         case IpcService::kAudioRendererEvent:
@@ -2573,7 +2766,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         return kSessionClosed;
     }
     if (session->service == IpcService::kIdleEvent || session->service == IpcService::kAppletMessageEvent ||
-        session->service == IpcService::kAppletLaunchableEvent ||
+        session->service == IpcService::kAppletLaunchableEvent || session->service == IpcService::kAppletStateEvent ||
         session->service == IpcService::kDisplayVsyncEvent ||
         session->service == IpcService::kAudioRendererEvent || session->service == IpcService::kTransferMemory ||
         IsSharedMemory(session->service)) {
@@ -2637,13 +2830,14 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
     session->registered = reply->registration.value_or(session->registered);
     if (const auto& object = reply->new_object) {
         objects_[object->slot] = DomainObject{.id = object->id, .owner = session->id, .service = object->service,
-                                             .save = std::move(reply->new_save)};
+                                             .save = std::move(reply->new_save), .storage = std::move(reply->storage),
+                                             .applet = std::move(reply->applet)};
         if (request->type == IpcRequestType::kControl && request->command == kConvertCurrentObjectToDomain) {
             session->save = {};
         }
         ++next_domain_id_;
         session->domain = true;
-        if (object->service == IpcService::kAppletStorage) {
+        if (reply->consume_launch_parameter) {
             preselected_user_pending_ = false;
         }
     }
