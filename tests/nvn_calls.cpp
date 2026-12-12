@@ -226,7 +226,8 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
     }
     for (const auto& [format, size] : std::array{std::pair{0x46u, 4096u}, std::pair{0x48u, 8192u}, std::pair{0x49u, 4096u},
                                                 std::pair{0x4bu, 8192u}, std::pair{0x4cu, 8192u},
-                                                std::pair{0x4eu, 8192u}, std::pair{0x87u, 8192u}}) {
+                                                std::pair{0x4eu, 8192u}, std::pair{0x87u, 8192u},
+                                                std::pair{0x92u, 1024u}}) {
         if (call("nvnTextureBuilderSetFormat", {texture_builder, format}) != BIWA_NSO_OK ||
             call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 512 ||
             call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != size ||
@@ -257,6 +258,16 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnTextureBuilderSetWidth", {texture_builder, 65}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1024) {
         std::cerr << "Packaged R8 textures must use one byte per texel in the GOB pitch\n";
+        return false;
+    }
+    // 720 by 519 blocks, with the last block row padded to a 16-GOB boundary.
+    constexpr std::uint64_t tall_layout = 0x1000700000004;
+    if (!Write(&memory, packaged_address, &tall_layout, sizeof(tall_layout)) ||
+        call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, packaged_address}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x92}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 7200, 5184}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 720 * 640 * 16) {
+        std::cerr << "ASTC 10x10 must round partial blocks before applying GOB alignment\n";
         return false;
     }
     if (call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, 0}) != BIWA_NSO_OK ||
@@ -1141,22 +1152,27 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Unexpected RGB565 mip sample\n";
         return false;
     }
-    // One LDR void-extent block encodes the same sRGB color across its 4x4 texels.
-    std::array<std::array<std::uint64_t, 2>, 32> astc;
-    astc.fill({UINT64_C(0xfffffffffffffdfc), UINT64_C(0xffff202040408080)});
-    if (!call("nvnTextureFinalize", {packaged}) ||
-        !Write(&memory, packaged_storage + 512, astc.data(), sizeof(astc)) ||
-        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x87}) ||
-        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
-        !call("nvnTextureViewSetFormat", {view, 0x87}) ||
-        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
-        !run(256, false) || !nvn.pixels()) {
-        return false;
-    }
-    const auto [ar, ag, ab, aa] = nvn.pixels()->center;
-    if (std::abs(ar - 55) > 1 || std::abs(ag - 13) > 1 || std::abs(ab - 4) > 1 || aa != 255) {
-        std::cerr << "Unexpected ASTC sRGB mip sample\n";
-        return false;
+    // The 42x42 base has 5x5 ASTC 10x10 blocks, spanning two GOBs. Its
+    // 21x21 mip has 3x3 blocks, including partial right and bottom edges.
+    for (const auto& [format, width, offset] : std::array{
+             std::tuple{0x87u, 16u, 512u}, std::tuple{0x92u, 42u, 1024u}}) {
+        std::array<std::array<std::uint64_t, 2>, 32> astc;
+        astc.fill({UINT64_C(0xfffffffffffffdfc), UINT64_C(0xffff202040408080)});
+        if (!call("nvnTextureFinalize", {packaged}) ||
+            !Write(&memory, packaged_storage + offset, astc.data(), sizeof(astc)) ||
+            !call("nvnTextureBuilderSetFormat", {texture_builder, format}) ||
+            !call("nvnTextureBuilderSetSize2D", {texture_builder, width, width}) ||
+            !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+            !call("nvnTextureViewSetFormat", {view, format}) ||
+            !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+            !run(256, false) || !nvn.pixels()) {
+            return false;
+        }
+        const auto [ar, ag, ab, aa] = nvn.pixels()->center;
+        if (std::abs(ar - 55) > 1 || std::abs(ag - 13) > 1 || std::abs(ab - 4) > 1 || aa != 255) {
+            std::cerr << "Unexpected ASTC sRGB mip sample for format " << format << '\n';
+            return false;
+        }
     }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});

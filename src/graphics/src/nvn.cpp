@@ -48,6 +48,7 @@ constexpr std::uint32_t kBc5Snorm = 0x4c;
 constexpr std::uint32_t kBc7Unorm = 0x4d;
 constexpr std::uint32_t kBc7Srgb = 0x4e;
 constexpr std::uint32_t kAstc4x4Srgb = 0x87;
+constexpr std::uint32_t kAstc10x10Srgb = 0x92;
 constexpr std::uint32_t kTextureDisplay = 0x01;
 constexpr std::uint32_t kTextureImage = 0x04;
 constexpr std::uint32_t kTextureCompressible = 0x08;
@@ -186,9 +187,15 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
         case kBc5Snorm:
         case kBc7Unorm:
         case kBc7Srgb:
-        case kAstc4x4Srgb: return 16;
+        case kAstc4x4Srgb:
+        case kAstc10x10Srgb: return 16;
         default: return 0;
     }
+}
+
+constexpr unsigned BlockExtent(std::uint32_t format) {
+    if (format == kAstc10x10Srgb) return 10;
+    return CompressedBytes(format) ? 4 : 1;
 }
 
 constexpr unsigned TexelBytes(std::uint32_t format) {
@@ -228,6 +235,7 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
         case kBc7Unorm: return FrameColorFormat::kBc7Unorm;
         case kBc7Srgb: return FrameColorFormat::kBc7Srgb;
         case kAstc4x4Srgb: return FrameColorFormat::kAstc4x4Srgb;
+        case kAstc10x10Srgb: return FrameColorFormat::kAstc10x10Srgb;
     }
     if (format == kRgba32FloatFormat) {
         return FrameColorFormat::kRgba32Float;
@@ -1443,7 +1451,7 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     constexpr std::uint64_t gob_width = 64;
     constexpr std::uint64_t gob_rows = 8;
     constexpr std::uint64_t gob_bytes = gob_width * gob_rows;
-    const auto pixels_per_block = compressed ? 4u : 1u;
+    const auto pixels_per_block = BlockExtent(texture.format);
     const auto bytes_per_block = compressed ? compressed_block_bytes : bytes_per_texel;
     const auto blocks = [pixels_per_block](std::uint32_t pixels) {
         return (pixels + pixels_per_block - 1) / pixels_per_block;
@@ -2540,7 +2548,7 @@ Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, B
         return Fail(Errc::kCorrupt, "sampled texture layout has invalid subresources");
     }
     const auto block_bytes = CompressedBytes(builder.format);
-    const auto block_extent = block_bytes ? 4u : 1u;
+    const auto block_extent = BlockExtent(builder.format);
     const auto element = block_bytes ? block_bytes : TexelBytes(builder.format);
     const auto width = std::max(1u, texture.extent.width >> level);
     const auto height = std::max(1u, texture.extent.height >> level);
