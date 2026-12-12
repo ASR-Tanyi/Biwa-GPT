@@ -58,6 +58,7 @@ constexpr std::uint32_t kMaxTextureExtent = 16384;
 constexpr std::uint32_t kMaxTextureLayers = 2048;
 constexpr std::uint32_t kRg32fFormat = 0x16;
 constexpr std::uint32_t kRgb32fFormat = 0x22;
+constexpr std::uint32_t kRgba16fFormat = 0x29;
 constexpr std::uint32_t kTriangles = 4;
 constexpr std::uint32_t kTriangleFan = 6;
 constexpr std::uint32_t kCpuNoAccess = 0x01;
@@ -3115,16 +3116,21 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         // The current Maxwell translator only consumes attribute zero on stream zero.
         const auto& attrib = recording.attribs[0];
         const auto& stream = recording.streams[0];
-        const unsigned components = attrib.format == kRgb32fFormat ? 3 : attrib.format == kRg32fFormat ? 2 : 0;
-        last_bytes = attrib.offset + components * sizeof(float);
-        if (!recording.shaders[0] || !recording.shaders[1] || !components || attrib.stream != 0 ||
+        std::optional<VertexFormat> position;
+        switch (attrib.format) {
+            case kRg32fFormat: position = VertexFormat::kRg32f; break;
+            case kRgb32fFormat: position = VertexFormat::kRgb32f; break;
+            case kRgba16fFormat: position = VertexFormat::kRgba16f; break;
+        }
+        last_bytes = attrib.offset + (position ? VertexBytes(*position) : 0);
+        if (!recording.shaders[0] || !recording.shaders[1] || !position || attrib.stream != 0 ||
             attrib.offset % 4 || stream.stride % 4 || stream.stride < last_bytes || stream.stride > 2048 ||
             stream.divisor != 0) {
-            return Stop(name, std::format("expected a vertex/fragment pair and RG32F or RGB32F attribute zero on stream zero "
+            return Stop(name, std::format("expected a vertex/fragment pair and RG32F, RGB32F or RGBA16F attribute zero on stream zero "
                                           "(format {:#x}, stream {}, stride {}, offset {}, divisor {})",
                                           attrib.format, attrib.stream, stream.stride, attrib.offset, stream.divisor));
         }
-        draw.layout = {stream.stride, attrib.offset, components};
+        draw.layout = {stream.stride, attrib.offset, *position};
     } else if (pipeline_ != FramePipeline::kPositionColor) {
         return Stop(name, "no graphics program is bound");
     }

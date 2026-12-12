@@ -1168,6 +1168,26 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "RGB32F vertex depth clipped an in-range triangle\n";
         return false;
     }
+    // Same stride, four half floats: Z = 1.5 clips with W = 1 but passes
+    // with W = 2. Keep padding before XYZW to check the attribute offset.
+    std::array<std::array<std::uint16_t, 6>, 3> half{{
+        {0, 0, 0xc000, 0xc000, 0x3e00, 0x3c00},
+        {0, 0, 0x4600, 0xc000, 0x3e00, 0x3c00},
+        {0, 0, 0xc000, 0x4600, 0x3e00, 0x3c00},
+    }};
+    static_assert(sizeof(half) == sizeof(triangle));
+    if (!call("nvnVertexAttribStateSetFormat", {attrib, 0x29, 4}) ||
+        !Write(&memory, vertices, half.data(), sizeof(half)) || !run(257, false) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) {
+        std::cerr << "RGBA16F vertex depth did not clip the triangle\n";
+        return false;
+    }
+    for (auto& v : half) v[5] = 0x4000;
+    if (!Write(&memory, vertices, half.data(), sizeof(half)) || !run(257, false) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "RGBA16F vertex W was not preserved\n";
+        return false;
+    }
     // BC3 uses 16 bytes per block and stores alpha before the RGB565 endpoints.
     constexpr std::array bc3_green{UINT64_C(0x8080), UINT64_C(0x07e007e0)};
     if (!call("nvnTextureFinalize", {packaged}) ||

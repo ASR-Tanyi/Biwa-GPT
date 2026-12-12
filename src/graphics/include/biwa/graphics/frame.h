@@ -43,10 +43,21 @@ static_assert(sizeof(DrawTriangle) == 3 * sizeof(DrawVertex));
 
 using GraphicsShaders = std::array<std::shared_ptr<const MaxwellShader>, 2>;
 
+enum class VertexFormat { kRg32f, kRgb32f, kRgba16f };
+
+constexpr unsigned VertexBytes(VertexFormat format) {
+    switch (format) {
+        case VertexFormat::kRg32f:
+        case VertexFormat::kRgba16f: return 8;
+        case VertexFormat::kRgb32f: return 12;
+    }
+    return 0;
+}
+
 struct VertexLayout {
     std::uint32_t stride = sizeof(DrawVertex);
     std::uint32_t position_offset = 0;
-    std::uint32_t position_components = 2;
+    VertexFormat position = VertexFormat::kRg32f;
     bool operator==(const VertexLayout&) const = default;
 };
 

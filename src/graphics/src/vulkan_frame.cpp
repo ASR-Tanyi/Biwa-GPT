@@ -2123,9 +2123,14 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     const VkVertexInputBindingDescription binding{0, draw.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkFormat position = VK_FORMAT_UNDEFINED;
+    switch (draw.layout.position) {
+        case VertexFormat::kRg32f: position = VK_FORMAT_R32G32_SFLOAT; break;
+        case VertexFormat::kRgb32f: position = VK_FORMAT_R32G32B32_SFLOAT; break;
+        case VertexFormat::kRgba16f: position = VK_FORMAT_R16G16B16A16_SFLOAT; break;
+    }
     const VkVertexInputAttributeDescription attributes[]{
-        {0, 0, draw.layout.position_components == 3 ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32_SFLOAT,
-         draw.layout.position_offset},
+        {0, 0, position, draw.layout.position_offset},
         {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(DrawVertex, color)},
     };
     vertex_input.vertexBindingDescriptionCount = 1;
@@ -2733,10 +2738,10 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                 return Fail(Errc::kInvalidArgument, "invalid Vulkan index upload range");
             }
         }
-        const auto components = draw.layout.position_components;
-        const auto position_end = std::uint64_t{draw.layout.position_offset} + components * sizeof(float);
+        const auto position_bytes = VertexBytes(draw.layout.position);
+        const auto position_end = std::uint64_t{draw.layout.position_offset} + position_bytes;
         const auto last_bytes = programmable ? position_end : sizeof(DrawVertex);
-        if ((components != 2 && components != 3) || programmable != (draw.shaders[1] != nullptr) ||
+        if (!position_bytes || programmable != (draw.shaders[1] != nullptr) ||
             (!programmable && draw.layout != VertexLayout{}) ||
             (programmable && (draw.shaders[0]->stage != ShaderStage::kVertex ||
                               draw.shaders[1]->stage != ShaderStage::kFragment)) ||
