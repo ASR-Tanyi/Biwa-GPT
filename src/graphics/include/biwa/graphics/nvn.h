@@ -357,6 +357,20 @@ class NvnFrame {
     struct Recording {
         std::uint64_t device;
         std::vector<Command> commands;
+        // A called recording can set bindings without issuing a draw. Preserve
+        // the final writes, distinguishing unbound slots from untouched ones.
+        std::uint64_t vertex_buffer = 0;
+        std::uint64_t vertex_address = 0;
+        std::uint64_t vertex_size = 0;
+        std::array<VertexAttribState, 16> attribs{};
+        std::array<VertexStreamState, 16> streams{};
+        ProgramStages shaders{};
+        std::array<StageUniforms, kNvnShaderStages> uniforms{};
+        bool has_attribs = false;
+        bool has_streams = false;
+        std::array<bool, kComputeStage + 1> shader_writes{};
+        std::array<std::array<bool, kMaxwellUniformSlots>, kNvnShaderStages> uniform_writes{};
+        void ApplyBindings(const Recording& source);
         [[nodiscard]] bool References(Object kind, std::uint64_t address) const;
     };
 
@@ -407,11 +421,6 @@ class NvnFrame {
         std::uint64_t texture_pool = 0;
         std::uint64_t sampler_pool = 0;
         FrameColorFormat target_format = FrameColorFormat::kRgba8;
-        std::uint64_t vertex_buffer = 0;
-        std::uint64_t vertex_address = 0;
-        std::uint64_t vertex_size = 0;
-        std::array<VertexAttribState, 16> attribs{};
-        std::array<VertexStreamState, 16> streams{};
         ChannelMaskState channels = ChannelMaskState::Defaults();
         ColorState color = ColorState::Defaults();
         PolygonState polygon = PolygonState::Defaults();
@@ -427,8 +436,6 @@ class NvnFrame {
         std::optional<FrameViewport> viewport;
         std::optional<FrameRect> scissor;
         std::array<float, 2> depth_range{0.f, 1.f};
-        ProgramStages shaders{};
-        std::array<StageUniforms, kNvnShaderStages> uniforms{};
         std::array<std::uint32_t, kMaxwellImageSlots> compute_images{};
         using TextureHandles = std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots>;
         std::array<TextureHandles, kNvnShaderStages> sampled_textures{};
@@ -462,7 +469,7 @@ class NvnFrame {
     template <typename State> BiwaNsoResult StateDefaults(BiwaCpu& cpu, BiwaNsoContext& context);
     template <typename State, unsigned wide_arguments, auto... fields>
     BiwaNsoResult SetStateFields(BiwaCpu& cpu, BiwaNsoContext& context);
-    template <typename State, std::array<State, 16> CommandBuffer::*field>
+    template <typename State, std::array<State, 16> Recording::*field>
     BiwaNsoResult BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context);
     template <typename State, State CommandBuffer::*field>
     BiwaNsoResult BindState(BiwaCpu& cpu, BiwaNsoContext& context);

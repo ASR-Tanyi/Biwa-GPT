@@ -446,9 +446,37 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, triangle_bytes}) != BIWA_NSO_OK ||
         call("nvnCommandBufferDrawArrays", {kCommand, 4, 1, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
         call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
-        call("nvnCommandBufferEndRecording", {kCommand}) != BIWA_NSO_OK ||
-        call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_OK) {
+        call("nvnCommandBufferEndRecording", {kCommand}) != BIWA_NSO_OK) {
         std::cerr << "Drawing must stay within stream zero and recording must hold the bound buffer live\n";
+        return false;
+    }
+    const auto vertex_setup = cpu.x[0];
+    if (call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnDeviceFinalizeCommandHandle", {kDevice, vertex_setup}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferBeginRecording", {kCommand}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 13, vertices, 16}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferEndRecording", {kCommand}) != BIWA_NSO_OK) {
+        return false;
+    }
+    const auto bind = cpu.x[0];
+    if (call("nvnCommandBufferBeginRecording", {kCommand}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 13, 0, 0}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferEndRecording", {kCommand}) != BIWA_NSO_OK) {
+        return false;
+    }
+    const auto unbind = cpu.x[0];
+    if (call("nvnCommandBufferBeginRecording", {kCommand}) != BIWA_NSO_OK ||
+        !Write(&memory, target_pointer, &bind, sizeof(bind)) ||
+        call("nvnCommandBufferCallCommands", {kCommand, 1, target_pointer}) != BIWA_NSO_OK ||
+        call("nvnDeviceFinalizeCommandHandle", {kDevice, bind}) != BIWA_NSO_OK ||
+        call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        !Write(&memory, target_pointer, &unbind, sizeof(unbind)) ||
+        call("nvnCommandBufferCallCommands", {kCommand, 1, target_pointer}) != BIWA_NSO_OK ||
+        call("nvnDeviceFinalizeCommandHandle", {kDevice, unbind}) != BIWA_NSO_OK ||
+        call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferEndRecording", {kCommand}) != BIWA_NSO_OK ||
+        call("nvnDeviceFinalizeCommandHandle", {kDevice, cpu.x[0]}) != BIWA_NSO_OK) {
+        std::cerr << "Called bindings must survive handle finalization until explicitly cleared\n";
         return false;
     }
     return true;
@@ -1056,14 +1084,18 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     const auto run = [&](unsigned texture_id, bool clear_gpu) {
+        // Exercise both a complete secondary draw and a setup-only secondary.
+        // In the latter case the fragment stage and render target belong to the caller.
+        const auto draw_command = clear_gpu ? kCommand : secondary;
         if (!call("nvnCommandBufferBeginRecording", {kCommand}) ||
             (clear_gpu && !call("nvnCommandBufferClearTexture", {kCommand, gpu, 0, data + 0x80, data + 0x60, 15})) ||
             !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors}) ||
             !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers}) ||
+            (clear_gpu && !call("nvnCommandBufferBindProgram", {kCommand, program, 2})) ||
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
-            !call("nvnCommandBufferSetRenderTargets", {secondary, 1, data + 0xa0, 0, 0, 0}) ||
-            !call("nvnCommandBufferClearColor", {secondary, 0, data + 0xb0, 15}) ||
-            !call("nvnCommandBufferBindProgram", {secondary, program, 3}) ||
+            !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, 0, 0}) ||
+            !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
+            !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
             !call("nvnCommandBufferBindVertexAttribState", {secondary, 1, attrib}) ||
             !call("nvnCommandBufferBindVertexStreamState", {secondary, 1, stream}) ||
             !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)}) ||
@@ -1072,8 +1104,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         }
         const auto texture_handle = cpu.x[0];
         if (!Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
-            !call("nvnCommandBufferBindTextures", {secondary, 1, 0, 1, data + 0xc0}) ||
-            !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3}) ||
+            !call("nvnCommandBufferBindTextures", {draw_command, 1, 0, 1, data + 0xc0}) ||
+            (!clear_gpu && !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3})) ||
             !call("nvnCommandBufferEndRecording", {secondary})) {
             return false;
         }
@@ -1081,6 +1113,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
             !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
+            (clear_gpu && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
         }

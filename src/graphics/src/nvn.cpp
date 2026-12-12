@@ -534,9 +534,9 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferBindStorageBuffer", Invoke<&NvnFrame::BindStorageBuffer>},
         {"nvnCommandBufferDispatchCompute", Invoke<&NvnFrame::RecordDispatch>},
         {"nvnCommandBufferBindVertexAttribState",
-         Invoke<&NvnFrame::BindVertexState<VertexAttribState, &CommandBuffer::attribs>>},
+         Invoke<&NvnFrame::BindVertexState<VertexAttribState, &Recording::attribs>>},
         {"nvnCommandBufferBindVertexStreamState",
-         Invoke<&NvnFrame::BindVertexState<VertexStreamState, &CommandBuffer::streams>>},
+         Invoke<&NvnFrame::BindVertexState<VertexStreamState, &Recording::streams>>},
         {"nvnCommandBufferDrawArrays", Invoke<&NvnFrame::RecordDraw<DrawKind::kArrays>>},
         {"nvnCommandBufferDrawArraysInstanced", Invoke<&NvnFrame::RecordDraw<DrawKind::kArraysInstanced>>},
         {"nvnCommandBufferDrawElementsBaseVertex", Invoke<&NvnFrame::RecordDraw<DrawKind::kElementsBaseVertex>>},
@@ -1118,6 +1118,12 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
     if (kind == Object::kDevice) {
         return device == address;
     }
+    if (kind == Object::kBuffer && (vertex_buffer == address ||
+        std::ranges::any_of(uniforms, [&](const StageUniforms& stage) {
+            return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
+        }))) {
+        return true;
+    }
     return std::ranges::any_of(commands, [&](const Command& entry) {
         return std::visit([&](const auto& command) {
             if constexpr (std::is_same_v<std::decay_t<decltype(command)>, DrawRange>) {
@@ -1166,11 +1172,7 @@ bool NvnFrame::InUse(Object kind, std::uint64_t address) const {
             }
         }
         if (const auto* state = std::get_if<CommandBuffer>(&resource.state); state && state->recording) {
-            if ((kind == Object::kBuffer && (state->vertex_buffer == address ||
-                  std::ranges::any_of(state->uniforms, [&](const StageUniforms& stage) {
-                      return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
-                  }))) ||
-                (kind == Object::kTexturePool && state->texture_pool == address) ||
+            if ((kind == Object::kTexturePool && state->texture_pool == address) ||
                 (kind == Object::kSamplerPool && state->sampler_pool == address) ||
                 (kind == Object::kCommandBuffer && other == address) ||
                 state->recording->References(kind, address)) {
@@ -1764,7 +1766,7 @@ BiwaNsoResult NvnFrame::SetMultisampleEnable(BiwaCpu& cpu, BiwaNsoContext& conte
     return WriteGuest(context, cpu.x[0], state) ? BIWA_NSO_OK : MemoryFault(context, cpu.x[0]);
 }
 
-template <typename State, std::array<State, 16> NvnFrame::CommandBuffer::*field>
+template <typename State, std::array<State, 16> NvnFrame::Recording::*field>
 BiwaNsoResult NvnFrame::BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto* state = ActiveCommands(cpu.x[0]);
     const auto count = W(cpu, 1);
@@ -1775,7 +1777,13 @@ BiwaNsoResult NvnFrame::BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (count != 0 && !biwa_checked_read(&context, cpu.x[2], values.data(), count * sizeof(State))) {
         return MemoryFault(context, cpu.x[2]);
     }
-    state->*field = values;
+    auto& recording = *state->recording;
+    recording.*field = values;
+    if constexpr (std::is_same_v<State, VertexAttribState>) {
+        recording.has_attribs = true;
+    } else {
+        recording.has_streams = true;
+    }
     return BIWA_NSO_OK;
 }
 
@@ -1973,11 +1981,13 @@ BiwaNsoResult NvnFrame::BindProgram(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     for (std::size_t i = 0; i < kComputeStage; ++i) {
         if (stages & (1u << i)) {
-            state->shaders[i] = std::move(shaders[i]);
+            state->recording->shader_writes[i] = true;
+            state->recording->shaders[i] = std::move(shaders[i]);
         }
     }
     if (stages & compute) {
-        state->shaders[kComputeStage] = std::move(shaders[kComputeStage]);
+        state->recording->shader_writes[kComputeStage] = true;
+        state->recording->shaders[kComputeStage] = std::move(shaders[kComputeStage]);
     }
     return BIWA_NSO_OK;
 }
@@ -2051,15 +2061,15 @@ BiwaNsoResult NvnFrame::BindStorageBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
 
 BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
     auto* state = ActiveCommands(cpu.x[0]);
-    if (!state || !state->shaders[kComputeStage]) {
+    if (!state || !state->recording->shaders[kComputeStage]) {
         return Stop("nvnCommandBufferDispatchCompute", "expected an active recording and a bound compute stage");
     }
     const std::array groups{W(cpu, 1), W(cpu, 2), W(cpu, 3)};
     if (std::ranges::find(groups, 0) != groups.end()) {
         return BIWA_NSO_OK;
     }
-    DispatchRange dispatch{.groups = groups, .shader = state->shaders[kComputeStage],
-                           .uniforms = state->uniforms[kNvnComputeStage],
+    DispatchRange dispatch{.groups = groups, .shader = state->recording->shaders[kComputeStage],
+                           .uniforms = state->recording->uniforms[kNvnComputeStage],
                            .storage = state->storage[kNvnComputeStage], .texture_handles = state->sampled_textures[kNvnComputeStage]};
     const auto* pool = FindObject(Object::kTexturePool, state->texture_pool);
     if (pool) {
@@ -2254,7 +2264,6 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     auto& state = std::get<CommandBuffer>(object->state);
     state.blends.fill(BlendState::Defaults());
-    state.uniforms = {};
     state.compute_images = {};
     state.sampled_textures = {};
     state.storage = {};
@@ -2875,9 +2884,9 @@ BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     if (!buffer) {
         return Stop("nvnCommandBufferBindVertexBuffer", "vertex range lies outside the buffer");
     }
-    state->vertex_buffer = buffer;
-    state->vertex_address = address;
-    state->vertex_size = size;
+    state->recording->vertex_buffer = buffer;
+    state->recording->vertex_address = address;
+    state->recording->vertex_size = size;
     return BIWA_NSO_OK;
 }
 
@@ -2891,8 +2900,9 @@ BiwaNsoResult NvnFrame::BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     if (!state || stage >= kNvnShaderStages || slot >= kMaxwellUniformSlots || size > kMaxwellUniformBytes) {
         return Stop(name, "invalid shader stage, slot, size, or recording state");
     }
-    auto& range = state->uniforms[stage][slot];
+    auto& range = state->recording->uniforms[stage][slot];
     if (size == 0) {
+        state->recording->uniform_writes[stage][slot] = true;
         range = {};
         return BIWA_NSO_OK;
     }
@@ -2900,6 +2910,7 @@ BiwaNsoResult NvnFrame::BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     if (!buffer || address % kUniformBufferAlignment) {
         return Stop(name, "uniform range is unaligned or lies outside a live buffer");
     }
+    state->recording->uniform_writes[stage][slot] = true;
     range = UniformRange{buffer, address, static_cast<std::uint32_t>(size)};
     return BIWA_NSO_OK;
 }
@@ -3047,17 +3058,21 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     constexpr unsigned instance_arg = indexed ? 6 : 4;
     const auto base_instance = instanced ? W(cpu, instance_arg) : 0;
     const auto instance_count = instanced ? W(cpu, instance_arg + 1) : 1;
-    if (!state || !state->texture || !state->vertex_buffer || primitive < kTriangles || primitive > kTriangleFan ||
+    if (!state || !state->texture || !state->recording->vertex_buffer || primitive < kTriangles || primitive > kTriangleFan ||
         first > INT32_MAX || count > INT32_MAX || (primitive == kTriangles && count % 3 != 0) ||
         base_instance > INT32_MAX || instance_count > INT32_MAX) {
-        return Stop(name, "expected valid vertex and instance ranges for triangles");
+        return Stop(name, std::format("invalid draw (target {}, vertex buffer {}, primitive {:#x}, "
+                                      "first {}, count {}, base instance {}, instances {})",
+                                      state && state->texture, state && state->recording->vertex_buffer,
+                                      primitive, first, count, base_instance, instance_count));
     }
     if (count == 0 || instance_count == 0) {
         return BIWA_NSO_OK;
     }
+    auto& recording = *state->recording;
     FrameDraw draw{.vertex_count = count,
                    .base_instance = base_instance, .instance_count = instance_count};
-    const auto& device = objects_.at(state->recording->device);
+    const auto& device = objects_.at(recording.device);
     draw.zero_to_one_depth = std::get<Device>(device.state).zero_to_one_depth;
     const auto& polygon = state->polygon;
     const auto& depth_stencil = state->depth_stencil;
@@ -3093,12 +3108,12 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         }
     }
     std::uint32_t last_bytes = sizeof(DrawVertex);
-    if (state->shaders[0] || state->shaders[1]) {
+    if (recording.shaders[0] || recording.shaders[1]) {
         // The current Maxwell translator only consumes attribute zero on stream zero.
-        const auto& attrib = state->attribs[0];
-        const auto& stream = state->streams[0];
+        const auto& attrib = recording.attribs[0];
+        const auto& stream = recording.streams[0];
         last_bytes = attrib.offset + 2 * sizeof(float);
-        if (!state->shaders[0] || !state->shaders[1] || attrib.format != kRg32fFormat || attrib.stream != 0 ||
+        if (!recording.shaders[0] || !recording.shaders[1] || attrib.format != kRg32fFormat || attrib.stream != 0 ||
             attrib.offset % 4 || stream.stride % 4 || stream.stride < last_bytes || stream.stride > 2048 ||
             stream.divisor != 0) {
             return Stop(name, std::format("expected a vertex/fragment pair and RG32F attribute zero on stream zero "
@@ -3119,14 +3134,14 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
             return Stop(name, std::format("unsupported index type {:#x}", type));
         }
         const std::uint8_t index_size = type == 1 ? 2 : 4;
-        const auto buffer = FindBuffer(state->recording->device, address, std::uint64_t{count} * index_size);
+        const auto buffer = FindBuffer(recording.device, address, std::uint64_t{count} * index_size);
         if (!buffer || address % index_size) {
             return Stop(name, "invalid index buffer range");
         }
         indices = IndexRange{buffer, address, count, std::bit_cast<std::int32_t>(W(cpu, 5)), index_size};
-        size = state->vertex_size;
+        size = recording.vertex_size;
     }
-    if (offset > state->vertex_size || size > state->vertex_size - offset ||
+    if (offset > recording.vertex_size || size > recording.vertex_size - offset ||
         size > std::numeric_limits<std::size_t>::max()) {
         return Stop(name, "draw exceeds the bound vertex range");
     }
@@ -3142,11 +3157,11 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
             }
         }
     }
-    state->recording->commands.emplace_back(DrawRange{
-        state->texture, state->depth_texture, state->target_format, state->vertex_buffer,
-        state->vertex_address + offset,
-        static_cast<std::size_t>(size), last_bytes, indices, std::move(draw), state->shaders,
-        {state->uniforms[0], state->uniforms[1]}, std::move(sampled),
+    recording.commands.emplace_back(DrawRange{
+        state->texture, state->depth_texture, state->target_format, recording.vertex_buffer,
+        recording.vertex_address + offset,
+        static_cast<std::size_t>(size), last_bytes, indices, std::move(draw), recording.shaders,
+        {recording.uniforms[0], recording.uniforms[1]}, std::move(sampled),
     });
     return BIWA_NSO_OK;
 }
@@ -3224,6 +3239,36 @@ BiwaNsoResult NvnFrame::ReadHandles(BiwaNsoContext& context, std::uint64_t devic
     return BIWA_NSO_OK;
 }
 
+void NvnFrame::Recording::ApplyBindings(const Recording& source) {
+    if (source.vertex_buffer) {
+        vertex_buffer = source.vertex_buffer;
+        vertex_address = source.vertex_address;
+        vertex_size = source.vertex_size;
+    }
+    if (source.has_attribs) {
+        attribs = source.attribs;
+        has_attribs = true;
+    }
+    if (source.has_streams) {
+        streams = source.streams;
+        has_streams = true;
+    }
+    for (std::size_t i = 0; i < shaders.size(); ++i) {
+        if (source.shader_writes[i]) {
+            shaders[i] = source.shaders[i];
+            shader_writes[i] = true;
+        }
+    }
+    for (std::size_t stage = 0; stage < uniforms.size(); ++stage) {
+        for (std::size_t slot = 0; slot < uniforms[stage].size(); ++slot) {
+            if (source.uniform_writes[stage][slot]) {
+                uniforms[stage][slot] = source.uniforms[stage][slot];
+                uniform_writes[stage][slot] = true;
+            }
+        }
+    }
+}
+
 BiwaNsoResult NvnFrame::CallCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto* state = ActiveCommands(cpu.x[0]);
     if (!state) {
@@ -3237,6 +3282,7 @@ BiwaNsoResult NvnFrame::CallCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     std::vector<Command> captured;
     for (const auto* call : calls) {
         captured.insert(captured.end(), call->commands.begin(), call->commands.end());
+        state->recording->ApplyBindings(*call);
     }
     auto& commands = state->recording->commands;
     commands.insert(commands.end(), std::make_move_iterator(captured.begin()), std::make_move_iterator(captured.end()));
