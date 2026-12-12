@@ -1629,6 +1629,40 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_uminp), b.ReadV(n), b.ReadV((word >> 16) & 31), size, q));
             return Lowered::kDone;
         }
+        case Op::SHLL:
+        case Op::SSHLL:
+        case Op::USHLL: {
+            const auto immediate = (word >> 16) & 127;
+            const bool fixed = op == Op::SHLL;
+            const unsigned size = fixed ? (word >> 22) & 3 : immediate < 16 ? 0 : immediate < 32 ? 1 : 2;
+            if (size == 3 || (!fixed && (immediate < 8 || immediate >= 64))) {
+                return Lowered::kUndefined;
+            }
+            const unsigned bits = 8u << size;
+            const unsigned shift = fixed ? bits : immediate - bits;
+            // Q selects the source half. Both forms overwrite all 128 destination bits.
+            b.WriteV(d, b.Call(BIWA_SEM(sem_vector_shll), b.ReadV(n), size, shift, q, op == Op::SSHLL));
+            return Lowered::kDone;
+        }
+        case Op::SHL_1:
+        case Op::SHL_2:
+        case Op::SSHR_1:
+        case Op::SSHR_2:
+        case Op::USHR_1:
+        case Op::USHR_2: {
+            const auto immediate = (word >> 16) & 127;
+            const unsigned size = immediate < 16 ? 0 : immediate < 32 ? 1 : immediate < 64 ? 2 : 3;
+            const bool scalar = op == Op::SHL_1 || op == Op::SSHR_1 || op == Op::USHR_1;
+            if (immediate < 8 || (scalar && size != 3) || (!q && size == 3)) {
+                return Lowered::kUndefined;
+            }
+            const unsigned bits = 8u << size;
+            const unsigned kind = op == Op::SHL_1 || op == Op::SHL_2 ? SEM_VSHL :
+                                  op == Op::SSHR_1 || op == Op::SSHR_2 ? SEM_VSSHR : SEM_VUSHR;
+            const unsigned shift = kind == SEM_VSHL ? immediate - bits : 2 * bits - immediate;
+            WriteVector(b, d, q && !scalar, b.Call(BIWA_SEM(sem_vector_shift), b.ReadV(n), size, shift, kind));
+            return Lowered::kDone;
+        }
         case Op::SHRN:
         case Op::XTN: {
             const bool shifted = op == Op::SHRN;

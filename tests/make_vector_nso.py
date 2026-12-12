@@ -84,6 +84,27 @@ def vector_words(rng):
                 yield (0x0E000000 | (q << 30) | (31 << 16) | (last << 13)
                        | (extend << 12) | (31 << 5) | 31)
 
+    # Immediate shifts including full-width right shifts and both source halves of widening shifts.
+    for q in range(2):
+        for size in range(3 + q):
+            bits = 8 << size
+            for sample in range(6):
+                d, n = code_registers(rng, sample)
+                regs = (q << 30) | (n << 5) | d
+                left = (0, bits - 1)[sample] if sample < 2 else rng.randrange(bits)
+                right = (bits, 1)[sample] if sample < 2 else rng.randrange(1, bits + 1)
+                for form in (0, 0x10000000) if size == 3 else (0,):
+                    yield 0x0F005400 | form | ((bits + left) << 16) | regs
+                    for signedness in (0, 1 << 29):
+                        yield 0x0F000400 | signedness | form | ((2 * bits - right) << 16) | regs
+                if size < 3:
+                    yield 0x2E213800 | (size << 22) | regs
+                    for signedness in (0, 1 << 29):
+                        yield 0x0F00A400 | signedness | ((bits + left) << 16) | regs
+    yield 0x2F10A401  # USHLL V1.4S, V0.4H, #0
+    yield 0x4F3F5421  # SHL V1.4S, V1.4S, #31
+    yield 0x4F210421  # SSHR V1.4S, V1.4S, #31
+
     # Across-vector ADDV, SMAXV, UMAXV, SMINV, UMINV.
     for form in (0x0E31B800, 0x0E30A800, 0x2E30A800, 0x0E31A800, 0x2E31A800):
         for q, sizes in enumerate(((0, 1), (0, 1, 2))):

@@ -1656,6 +1656,49 @@ static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsign
     }
 }
 
+/* Widen the selected 64-bit half before shifting. Shift unsigned lanes even
+   for SSHLL so negative inputs never involve a signed left shift. */
+static inline SemVector sem_vector_shll(SemVector value, unsigned size, unsigned shift, bool upper, bool sign) {
+    const uint64_t half = value[upper];
+#define BIWA_WIDEN(T, S, Wide) do { \
+        typedef S Signed __attribute__((vector_size(8))); \
+        typedef T Unsigned __attribute__((vector_size(8))); \
+        const Wide lanes = sign ? __builtin_convertvector((Signed)half, Wide) \
+                                : __builtin_convertvector((Unsigned)half, Wide); \
+        return (SemVector)(lanes << shift); \
+    } while (0)
+    switch (size) {
+        case 0: BIWA_WIDEN(uint8_t, int8_t, SemVectorHalfwords);
+        case 1: BIWA_WIDEN(uint16_t, int16_t, SemVectorWords);
+        default: BIWA_WIDEN(uint32_t, int32_t, SemVector);
+    }
+#undef BIWA_WIDEN
+}
+
+enum { SEM_VSHL, SEM_VSSHR, SEM_VUSHR };
+
+static inline SemVector sem_vector_shift(SemVector value, unsigned size, unsigned shift, unsigned kind) {
+    const unsigned bits = 8u << size;
+    /* A full-width right shift returns the sign fill or zero. */
+    if (shift == bits) {
+        if (kind == SEM_VUSHR) return sem_vector_halves(0, 0);
+        --shift;
+    }
+#define BIWA_SHIFT(Unsigned, T) do { \
+        typedef T Signed __attribute__((vector_size(16))); \
+        if (kind == SEM_VSHL) return (SemVector)((Unsigned)value << shift); \
+        if (kind == SEM_VSSHR) return (SemVector)((Signed)value >> shift); \
+        return (SemVector)((Unsigned)value >> shift); \
+    } while (0)
+    switch (size) {
+        case 0: BIWA_SHIFT(SemVectorBytes, int8_t);
+        case 1: BIWA_SHIFT(SemVectorHalfwords, int16_t);
+        case 2: BIWA_SHIFT(SemVectorWords, int32_t);
+        default: BIWA_SHIFT(SemVector, int64_t);
+    }
+#undef BIWA_SHIFT
+}
+
 /* SHRN (or XTN with a zero shift) narrows a 128-bit source to a 64-bit destination half. */
 static inline uint64_t sem_vector_shrn(SemVector value, unsigned size, unsigned shift) {
     uint64_t half;
