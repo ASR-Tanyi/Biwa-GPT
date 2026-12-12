@@ -21,12 +21,14 @@ enum class FrameMode { kOffscreen, kWindow };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
 enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float,
                               kBc1Unorm, kBc1Srgb, kBc4Unorm, kBc5Unorm, kBc5Snorm, kBc7Srgb, kBc3Srgb, kRg8Unorm,
-                              kBc7Unorm, kRgb565Unorm, kAstc4x4Srgb, kAstc10x10Srgb };
+                              kBc7Unorm, kRgb565Unorm, kAstc4x4Unorm, kAstc4x4Srgb, kAstc6x5Srgb, kAstc6x6Srgb,
+                              kAstc8x6Srgb, kAstc8x8Srgb, kAstc10x10Srgb, kAstc12x12Srgb };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
     bool operator==(const FrameExtent&) const = default;
 };
+
 using Rgba8 = std::array<std::uint8_t, 4>;
 using FrameClearColor = std::array<float, 4>;
 

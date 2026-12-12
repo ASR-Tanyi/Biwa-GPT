@@ -19,6 +19,8 @@
 
 #include <astcenc.h>
 
+#include "astc_formats.h"
+
 #include "biwa/core/file.h"
 #include "blit_spirv.h"
 #include "position_color_spirv.h"
@@ -50,8 +52,14 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kBc5Snorm: return VK_FORMAT_BC5_SNORM_BLOCK;
         case FrameColorFormat::kBc7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
         case FrameColorFormat::kBc7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
+        case FrameColorFormat::kAstc4x4Unorm: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
         case FrameColorFormat::kAstc4x4Srgb: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+        case FrameColorFormat::kAstc6x5Srgb: return VK_FORMAT_ASTC_6x5_SRGB_BLOCK;
+        case FrameColorFormat::kAstc6x6Srgb: return VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+        case FrameColorFormat::kAstc8x6Srgb: return VK_FORMAT_ASTC_8x6_SRGB_BLOCK;
+        case FrameColorFormat::kAstc8x8Srgb: return VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
         case FrameColorFormat::kAstc10x10Srgb: return VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
+        case FrameColorFormat::kAstc12x12Srgb: return VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
     }
     return VK_FORMAT_UNDEFINED;
 }
@@ -72,6 +80,10 @@ bool CompatibleSampledView(VkFormat base, VkFormat view) {
     return base == view || std::ranges::contains(MutableViewFormats(base), view);
 }
 
+bool IsAstc(VkFormat format) {
+    return format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+}
+
 unsigned CompressedBytes(VkFormat format) {
     switch (format) {
         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
@@ -81,24 +93,21 @@ unsigned CompressedBytes(VkFormat format) {
         case VK_FORMAT_BC5_UNORM_BLOCK:
         case VK_FORMAT_BC5_SNORM_BLOCK:
         case VK_FORMAT_BC7_UNORM_BLOCK:
-        case VK_FORMAT_BC7_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK: return 16;
-        default: return 0;
+        case VK_FORMAT_BC7_SRGB_BLOCK: return 16;
+        default: return IsAstc(format) ? 16 : 0;
     }
 }
 
-unsigned AstcBlockExtent(VkFormat format) {
-    if (format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK) return 4;
-    if (format == VK_FORMAT_ASTC_10x10_SRGB_BLOCK) return 10;
-    return 0;
-}
-
-Result<std::vector<std::byte>> DecodeAstcSrgb(std::span<const std::byte> blocks, std::uint32_t width,
-                                              std::uint32_t height, unsigned block) {
+Result<std::vector<std::byte>> DecodeAstc(std::span<const std::byte> blocks, std::uint32_t width,
+                                          std::uint32_t height, const AstcFormat& format) {
+    const auto [x, y] = format.block;
+    const auto count = std::uint64_t{(width + x - 1) / x} * ((height + y - 1) / y);
+    if (blocks.size() != count * 16) {
+        return Fail(Errc::kCorrupt, "incorrect ASTC mip byte count");
+    }
     astcenc_config config{};
-    auto status = astcenc_config_init(ASTCENC_PRF_LDR_SRGB, block, block, 1, ASTCENC_PRE_FAST,
-                                      ASTCENC_FLG_DECOMPRESS_ONLY, &config);
+    const auto profile = format.srgb ? ASTCENC_PRF_LDR_SRGB : ASTCENC_PRF_LDR;
+    auto status = astcenc_config_init(profile, x, y, 1, ASTCENC_PRE_FAST, ASTCENC_FLG_DECOMPRESS_ONLY, &config);
     if (status != ASTCENC_SUCCESS) {
         return Failf(Errc::kUnsupported, "configure ASTC decoder: {}", astcenc_get_error_string(status));
     }
@@ -869,7 +878,7 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     vk.GetPhysicalDeviceFormatProperties(choice.device, format, &properties);
     const bool depth = format == kDepthFormat;
     const bool compressed = CompressedBytes(format) != 0;
-    const bool astc = AstcBlockExtent(format) != 0;
+    const bool astc = IsAstc(format);
     if (astc && !astc_ldr_supported) {
         return Fail(Errc::kUnsupported, "Vulkan device does not support ASTC LDR texture compression");
     }
@@ -1835,8 +1844,8 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
     std::vector<std::byte> bytes;
     std::vector<VkBufferImageCopy> copies;
     const auto compressed = CompressedBytes(image.format);
-    const auto astc = AstcBlockExtent(ColorFormat(binding.format));
-    const auto block = compressed ? (astc ? astc : 4u) : 1u;
+    const auto* astc = FindAstc(binding.format);
+    const auto block = !compressed ? FrameExtent{1, 1} : astc ? astc->block : FrameExtent{4, 4};
     const bool two_bytes = image.format == VK_FORMAT_R8G8_UNORM || image.format == VK_FORMAT_B5G6R5_UNORM_PACK16;
     const auto element = compressed ? compressed : image.format == VK_FORMAT_R8_UNORM ? 1u
         : two_bytes ? 2u : image.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : 4u;
@@ -1856,13 +1865,14 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
         }
         const auto width = std::max(1u, image.extent.width >> level);
         const auto height = std::max(1u, image.extent.height >> level);
-        if (astc && image.format == VK_FORMAT_R8G8B8A8_SRGB) {
-            mip = DecodeAstcSrgb(*mip, width, height, astc);
+        if (astc && !compressed) {
+            mip = DecodeAstc(*mip, width, height, *astc);
             if (!mip) {
                 return std::unexpected(std::move(mip.error()));
             }
         }
-        const auto expected = std::uint64_t{(width + block - 1) / block} * ((height + block - 1) / block) * element;
+        const auto expected = std::uint64_t{(width + block.width - 1) / block.width} *
+                              ((height + block.height - 1) / block.height) * element;
         if (mip->size() != expected) {
             return Fail(Errc::kInvalidArgument, "sampled texture upload has an incorrect mip byte count");
         }
@@ -1935,9 +1945,9 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             if (!CompatibleSampledView(base, format)) {
                 return Fail(Errc::kUnsupported, "incompatible sampled image view format");
             }
-            if (AstcBlockExtent(base) && !astc_ldr_supported) {
-                // CPU decoding preserves the encoded sRGB bytes. The Vulkan view handles transfer to linear RGB.
-                base = format = VK_FORMAT_R8G8B8A8_SRGB;
+            if (const auto* astc = FindAstc(bound.format); astc && !astc_ldr_supported) {
+                // Preserve the transfer function when sampling the decoded bytes.
+                base = format = astc->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
             }
             auto allocation = TargetImage(bound.texture, bound.extent, base, format, false, bound.levels, bound.layers);
             if (!allocation) {

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "astc_formats.h"
 #include "biwa/runtime/mem_access.h"
 
 namespace biwa::graphics {
@@ -47,8 +48,6 @@ constexpr std::uint32_t kBc5Unorm = 0x4b;
 constexpr std::uint32_t kBc5Snorm = 0x4c;
 constexpr std::uint32_t kBc7Unorm = 0x4d;
 constexpr std::uint32_t kBc7Srgb = 0x4e;
-constexpr std::uint32_t kAstc4x4Srgb = 0x87;
-constexpr std::uint32_t kAstc10x10Srgb = 0x92;
 constexpr std::uint32_t kTextureDisplay = 0x01;
 constexpr std::uint32_t kTextureImage = 0x04;
 constexpr std::uint32_t kTextureCompressible = 0x08;
@@ -178,6 +177,7 @@ constexpr bool CompatibleColorView(std::uint32_t format, std::uint32_t view) {
 }
 
 constexpr unsigned CompressedBytes(std::uint32_t format) {
+    if (FindAstc(format)) return 16;
     switch (format) {
         case kBc1RgbaUnorm:
         case kBc1RgbaSrgb:
@@ -186,16 +186,9 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
         case kBc5Unorm:
         case kBc5Snorm:
         case kBc7Unorm:
-        case kBc7Srgb:
-        case kAstc4x4Srgb:
-        case kAstc10x10Srgb: return 16;
+        case kBc7Srgb: return 16;
         default: return 0;
     }
-}
-
-constexpr unsigned BlockExtent(std::uint32_t format) {
-    if (format == kAstc10x10Srgb) return 10;
-    return CompressedBytes(format) ? 4 : 1;
 }
 
 constexpr unsigned TexelBytes(std::uint32_t format) {
@@ -225,6 +218,7 @@ constexpr std::uint64_t BlockLinearOffset(std::uint64_t byte, std::uint64_t row,
 }
 
 constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
+    if (const auto* astc = FindAstc(format)) return astc->format;
     switch (format) {
         case kBc1RgbaUnorm: return FrameColorFormat::kBc1Unorm;
         case kBc1RgbaSrgb: return FrameColorFormat::kBc1Srgb;
@@ -234,8 +228,6 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
         case kBc5Snorm: return FrameColorFormat::kBc5Snorm;
         case kBc7Unorm: return FrameColorFormat::kBc7Unorm;
         case kBc7Srgb: return FrameColorFormat::kBc7Srgb;
-        case kAstc4x4Srgb: return FrameColorFormat::kAstc4x4Srgb;
-        case kAstc10x10Srgb: return FrameColorFormat::kAstc10x10Srgb;
     }
     if (format == kRgba32FloatFormat) {
         return FrameColorFormat::kRgba32Float;
@@ -256,6 +248,15 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
         return FrameColorFormat::kR11G11B10Float;
     }
     return format == kRgba8SrgbFormat ? FrameColorFormat::kRgba8Srgb : FrameColorFormat::kRgba8;
+}
+
+constexpr FrameExtent BlockExtent(std::uint32_t format) {
+    if (const auto* astc = FindAstc(format)) return astc->block;
+    return CompressedBytes(format) ? FrameExtent{4, 4} : FrameExtent{1, 1};
+}
+
+constexpr unsigned Blocks(unsigned pixels, unsigned extent) {
+    return (pixels + extent - 1) / extent;
 }
 
 constexpr MaxwellImageFormat StorageImageFormat(std::uint32_t format) {
@@ -1453,10 +1454,8 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     constexpr std::uint64_t gob_bytes = gob_width * gob_rows;
     const auto pixels_per_block = BlockExtent(texture.format);
     const auto bytes_per_block = compressed ? compressed_block_bytes : bytes_per_texel;
-    const auto blocks = [pixels_per_block](std::uint32_t pixels) {
-        return (pixels + pixels_per_block - 1) / pixels_per_block;
-    };
-    const auto base_gobs = std::max(1u, blocks(texture.height) * 3 / (2 * static_cast<unsigned>(gob_rows)));
+    const auto base_rows = Blocks(texture.height, pixels_per_block.height);
+    const auto base_gobs = std::max(1u, base_rows * 3 / (2 * static_cast<unsigned>(gob_rows)));
     const auto packaged_height = static_cast<unsigned>(packaged.bits & 15);
     const auto packaged_depth = static_cast<unsigned>((packaged.bits >> 4) & 15);
     if (packaged.present && ((packaged.bits & 0xff00) || packaged_height > 4 || packaged_depth > 4 ||
@@ -1473,8 +1472,8 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     TextureLayout result{};
     const bool minimal = (texture.flags & kTextureMinimalLayout) && !packaged.present;
     for (std::uint32_t level = 0; level < texture.levels; ++level) {
-        const auto row_bytes = bytes_per_block * blocks(std::max(1u, texture.width >> level));
-        const auto rows = blocks(std::max(1u, texture.height >> level));
+        const auto row_bytes = bytes_per_block * Blocks(std::max(1u, texture.width >> level), pixels_per_block.width);
+        const auto rows = Blocks(std::max(1u, texture.height >> level), pixels_per_block.height);
         const auto rows_in_gobs = AlignUp(rows, gob_rows) / gob_rows;
         const auto block_height = std::min<std::uint64_t>(base_block_height, std::bit_ceil(rows_in_gobs));
         const auto slices = volume ? std::max(1u, texture.depth >> level) : 1u;
@@ -1489,7 +1488,7 @@ std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const Textur
     }
     const auto alignment = big_page ? 65536 : gob_bytes;
     if (layered) {
-        const auto first_mip_height = std::bit_ceil(AlignUp(blocks(texture.height), gob_rows) / gob_rows);
+        const auto first_mip_height = std::bit_ceil(AlignUp(base_rows, gob_rows) / gob_rows);
         const auto block_bytes = gob_bytes * std::min<std::uint64_t>(base_block_height, first_mip_height);
         size = AlignUp(size, block_bytes);
     }
@@ -2552,8 +2551,8 @@ Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, B
     const auto element = block_bytes ? block_bytes : TexelBytes(builder.format);
     const auto width = std::max(1u, texture.extent.width >> level);
     const auto height = std::max(1u, texture.extent.height >> level);
-    const auto row_bytes = std::uint64_t{element} * ((width + block_extent - 1) / block_extent);
-    const auto rows = (height + block_extent - 1) / block_extent;
+    const auto row_bytes = std::uint64_t{element} * Blocks(width, block_extent.width);
+    const auto rows = Blocks(height, block_extent.height);
     const auto& mip = layout->mips[level];
     const bool linear = builder.flags & (kTextureLinear | kTextureLinearRenderTarget);
     const auto pitch = builder.stride ? builder.stride :
