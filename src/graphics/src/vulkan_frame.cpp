@@ -2163,8 +2163,8 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     }
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &attachment;
+    blend.attachmentCount = format == VK_FORMAT_UNDEFINED ? 0 : 1;
+    blend.pAttachments = blend.attachmentCount ? &attachment : nullptr;
     VkPipelineDepthStencilStateCreateInfo depth_stencil{};
     depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth_stencil.front.compareMask = depth_stencil.back.compareMask = UINT32_MAX;
@@ -2183,8 +2183,8 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     dynamic.pDynamicStates = states;
     VkPipelineRenderingCreateInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &format;
+    rendering.colorAttachmentCount = blend.attachmentCount;
+    rendering.pColorAttachmentFormats = blend.attachmentCount ? &format : nullptr;
     rendering.depthAttachmentFormat = depth_format;
     rendering.stencilAttachmentFormat = depth_format;
 
@@ -2228,8 +2228,8 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
     render.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     render.renderArea.extent = target.extent;
     render.layerCount = 1;
-    render.colorAttachmentCount = 1;
-    render.pColorAttachments = &attachment;
+    render.colorAttachmentCount = target.view ? 1 : 0;
+    render.pColorAttachments = target.view ? &attachment : nullptr;
     render.pDepthAttachment = depth;
     render.pStencilAttachment = depth;
     vk.CmdBeginRendering(commands, &render);
@@ -3086,13 +3086,13 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         }
         const auto& pass = std::get<FramePass>(command);
         if (pass.first_draw > draws.size() || pass.draw_count > draws.size() - pass.first_draw ||
-            (!pass.clear && !pass.draw_count)) {
+            (!pass.clear && !pass.draw_count) || (!pass.texture && (!pass.depth || pass.clear))) {
             return Fail(Errc::kInvalidArgument, "invalid Vulkan render pass draw range");
         }
-        const auto format = ColorFormat(pass.format);
-        const auto view_format = ColorFormat(pass.view_format);
+        const auto format = pass.texture ? ColorFormat(pass.format) : VK_FORMAT_UNDEFINED;
+        const auto view_format = pass.texture ? ColorFormat(pass.view_format) : VK_FORMAT_UNDEFINED;
         const bool use_view = pass.draw_count != 0 || view_format != format;
-        if (format == VK_FORMAT_UNDEFINED ||
+        if ((pass.texture && format == VK_FORMAT_UNDEFINED) ||
             (view_format != format && (std::ranges::find(kColorFormats, format) == kColorFormats.end() ||
                                        std::ranges::find(kColorFormats, view_format) == kColorFormats.end()))) {
             return Fail(Errc::kUnsupported, "incompatible Vulkan color attachment format");
@@ -3114,19 +3114,25 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             written.insert(depth->image);
         }
         BIWA_RETURN_IF_ERROR(ValidateDraws(pass.extent, depth.has_value(), vertices, pass_draws));
-        auto target = TargetImage(pass.texture, pass.extent, format, view_format, use_view);
-        if (!target) {
-            return std::unexpected(target.error());
+        FrameAttachment target{nullptr, VK_NULL_HANDLE, {pass.extent.width, pass.extent.height}};
+        if (pass.texture) {
+            auto color = TargetImage(*pass.texture, pass.extent, format, view_format, use_view);
+            if (!color) {
+                return std::unexpected(color.error());
+            }
+            target = *color;
         }
         std::map<ImageAllocation*, VkPipelineStageFlags> sample_uses;
         auto draw_pipelines = PrepareDraws(pass_draws, view_format, depth ? kDepthFormat : VK_FORMAT_UNDEFINED,
-                                          graphics, target->image, written, compute, sample_uses);
+                                          graphics, target.image, written, compute, sample_uses);
         if (!draw_pipelines) {
             return std::unexpected(draw_pipelines.error());
         }
-        const bool preserve_contents = target->image->initialized || written.contains(target->image);
-        written.insert(target->image);
-        prepared.emplace_back(PreparedPass{*target, depth, std::move(*draw_pipelines), preserve_contents,
+        const bool preserve_contents = target.image && (target.image->initialized || written.contains(target.image));
+        if (target.image) {
+            written.insert(target.image);
+        }
+        prepared.emplace_back(PreparedPass{target, depth, std::move(*draw_pipelines), preserve_contents,
                                             std::move(sample_uses)});
     }
     if (prepared.empty()) {
@@ -3178,19 +3184,22 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         }
         const auto& pass = std::get<PreparedPass>(prepared[i]);
         const auto& desc = std::get<FramePass>(work[i]);
-        auto& image = *pass.target.image;
-        if (pass.target.view) {
+        if (pass.target.view || !desc.texture) {
             for (const auto& [source, stages] : pass.sample_uses) {
                 UseImage(*source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages, VK_ACCESS_SHADER_READ_BIT);
             }
             // Load prior output whenever this pass starts without a clear. An untouched image
             // has undefined contents and uses a discard load instead.
-            UseImage(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            if (pass.target.image) {
+                UseImage(*pass.target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            }
             const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
             RecordDraws(pass.target, depth ? &*depth : nullptr, desc.clear, draws.subspan(desc.first_draw, desc.draw_count),
                         pass.pipelines, desc.first_draw, !pass.preserve_contents);
         } else {
+            auto& image = *pass.target.image;
             UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                      VK_ACCESS_TRANSFER_WRITE_BIT);
             VkClearColorValue value{};

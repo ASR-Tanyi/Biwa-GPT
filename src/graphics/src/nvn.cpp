@@ -3059,12 +3059,14 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     constexpr unsigned instance_arg = indexed ? 6 : 4;
     const auto base_instance = instanced ? W(cpu, instance_arg) : 0;
     const auto instance_count = instanced ? W(cpu, instance_arg + 1) : 1;
-    if (!state || !state->texture || !state->recording->vertex_buffer || primitive < kTriangles || primitive > kTriangleFan ||
+    if (!state || (!state->texture && !state->depth_texture) || !state->recording->vertex_buffer ||
+        primitive < kTriangles || primitive > kTriangleFan ||
         first > INT32_MAX || count > INT32_MAX || (primitive == kTriangles && count % 3 != 0) ||
         base_instance > INT32_MAX || instance_count > INT32_MAX) {
-        return Stop(name, std::format("invalid draw (target {}, vertex buffer {}, primitive {:#x}, "
+        return Stop(name, std::format("invalid draw (color {}, depth {}, vertex buffer {}, primitive {:#x}, "
                                       "first {}, count {}, base instance {}, instances {})",
-                                      state && state->texture, state && state->recording->vertex_buffer,
+                                      state && state->texture, state && state->depth_texture,
+                                      state && state->recording->vertex_buffer,
                                       primitive, first, count, base_instance, instance_count));
     }
     if (count == 0 || instance_count == 0) {
@@ -3591,15 +3593,24 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         return done;
                     }
                 }
-                auto& texture = *draw.texture;
-                edit(texture, draw.format).reset();
                 const auto depth = draw.depth_texture
                     ? std::optional(FrameDepthTarget{draw.depth_texture->id, draw.depth_texture->extent}) : std::nullopt;
-                auto* previous = last_pass();
-                auto& pass = previous && previous->texture == texture.id && previous->view_format == draw.format &&
-                                     (previous->draw_count == 0 || previous->depth == depth)
-                    ? *previous : start_pass(texture, draw.format, std::nullopt);
-                pass.depth = depth;
+                const auto color = draw.texture ? std::optional(draw.texture->id) : std::nullopt;
+                if (draw.texture) {
+                    edit(*draw.texture, draw.format).reset();
+                }
+                auto* pass = last_pass();
+                if (!pass || pass->texture != color || pass->view_format != draw.format ||
+                    (pass->draw_count && pass->depth != depth)) {
+                    if (draw.texture) {
+                        pass = &start_pass(*draw.texture, draw.format, std::nullopt);
+                    } else {
+                        pass = &std::get<FramePass>(work.emplace_back(FramePass{
+                            .texture = std::nullopt, .extent = depth->extent, .format = draw.format,
+                            .view_format = draw.format, .first_draw = draws.size(), .depth = depth}));
+                    }
+                }
+                pass->depth = depth;
                 auto submitted = draw.draw;
                 auto bytes = draw.bytes;
                 if (draw.indices) {
@@ -3700,7 +3711,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
                 submitted.vertex_offset = first;
                 draws.push_back(std::move(submitted));
-                ++pass.draw_count;
+                ++pass->draw_count;
             }
         }
     }

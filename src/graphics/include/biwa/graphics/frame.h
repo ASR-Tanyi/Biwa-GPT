@@ -168,7 +168,7 @@ struct FrameDepthClear {
 };
 
 struct FramePass {
-    std::uint64_t texture;
+    std::optional<std::uint64_t> texture;  // Absent for a depth-only pass. Zero is a valid target ID.
     FrameExtent extent;
     FrameColorFormat format;
     FrameColorFormat view_format;

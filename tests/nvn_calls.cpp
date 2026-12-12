@@ -715,6 +715,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr biwa::graphics::FrameViewport viewport{0.5f, 0.5f, 48.f, 32.f};
     constexpr biwa::graphics::FrameRect scissor{20, 12, 8, 8};
     constexpr std::array<float, 2> depth_range{1.f, 0.f};
+    constexpr std::array<float, 2> prepass_depth{0.25f, 0.25f};
     constexpr std::array<float, 4> blend_constants{0.f, 0.f, 0.f, 128.f / 255.f};
     constexpr std::array<float, 4> instance_color{0.f, 0.f, 0.f, 0.125f};
     constexpr std::array<std::byte, 16> overwritten{};
@@ -750,7 +751,18 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferSetRenderTargets", {command, 0, 0, 0, depth_texture}) ||
         !clear_depth(0.75f, 0x11) ||
         !call("nvnCommandBufferSetRenderTargets", {command, 0, 0, 0, depth_source}) ||
-        !clear_depth(0.25f, 0x1a) ||
+        // The later GREATER test can only pass if a depth-only draw replaces
+        // the far clear with 0.25 while preserving the stencil clear.
+        !clear_depth(1.f, 0x1a) ||
+        !call("nvnCommandBufferBindVertexBuffer", {command, 0, uniform, sizeof(triangle)}) ||
+        !call("nvnDepthStencilStateSetDefaults", {depth}) ||
+        !call("nvnDepthStencilStateSetDepthWriteEnable", {depth, 1}) ||
+        !call("nvnDepthStencilStateSetDepthTestEnable", {depth, 1}) ||
+        !call("nvnDepthStencilStateSetDepthFunc", {depth, 8}) ||
+        !call("nvnCommandBufferBindDepthStencilState", {command, depth}) ||
+        !Write(&memory, data + 0x18, &prepass_depth, sizeof(prepass_depth)) ||
+        !call("nvnCommandBufferSetDepthRanges", {command, 0, 1, data + 0x18}) ||
+        !call("nvnCommandBufferDrawArraysInstanced", {command, 4, 0, 3, 0, 1}) ||
         !call("nvnCommandBufferCopyTextureToTexture", {command, depth_source, 0, raster_data,
                                                       depth_texture, 0, data + 0x48, 0}) ||
         !call("nvnCommandBufferBarrier", {command, 2}) ||
