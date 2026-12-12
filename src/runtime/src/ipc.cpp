@@ -165,6 +165,7 @@ constexpr std::uint32_t kListAudioDeviceNames = 6;
 constexpr std::uint32_t kSetAudioDeviceVolume = 7;
 constexpr std::uint32_t kGetAudioDeviceVolume = 8;
 constexpr std::uint32_t kSetSupportedNpadIds = 102;
+constexpr std::uint32_t kSendVibrationValues = 206;
 constexpr std::size_t kNpadHoldOffset = 0x3e208;  // Hold orientation within HID's NpadCondition.
 constexpr std::size_t kNpadPlayerOneOffset = 0x9a00;
 constexpr std::size_t kNpadHandheldOffset = kNpadPlayerOneOffset + 8 * 0x5000;
@@ -2299,6 +2300,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
         case 0:  // CreateAppletResource
         case 101:  // GetSupportedNpadStyleSet
         case kSetSupportedNpadIds:
+        case kSendVibrationValues:
         case 120:  // SetNpadJoyHoldType
         case 121:  // GetNpadJoyHoldType
             if (!request.sends_pid || request.payload_bytes != (request.command == 120 ? 16 : 8)) {
@@ -2335,6 +2337,31 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
             break;
         case 101:
             return IpcReply{.payload = {npad_styles_}, .payload_words = 1};
+        case kSendVibrationValues: {
+            const auto pointers = request.send_pointer_words;
+            if (!request.send_alias_words.empty() || pointers.size() != 2 * kPointerWords) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto handles = DecodePointer(pointers.first<kPointerWords>());
+            const auto values = DecodePointer(pointers.last<kPointerWords>());
+            constexpr auto handle_size = sizeof(std::uint32_t);
+            constexpr auto value_size = 4 * sizeof(float);  // Amplitude and frequency for two bands.
+            if (handles.index != 0 || values.index != 1 || handles.size % handle_size ||
+                values.size != (handles.size / handle_size) * value_size) {
+                return std::unexpected(kInvalidArgument);
+            }
+            // CheckSendBuffers validated both ranges. A headless sink only consumes the routing information.
+            for (std::size_t offset = 0; offset < handles.size; offset += handle_size) {
+                std::uint32_t handle{};
+                if (!memory.Read(handles.address + offset, std::as_writable_bytes(std::span(&handle, 1)))) {
+                    return std::unexpected(kInvalidCurrentMemory);
+                }
+                if (!IsVibrationHandle(handle)) {
+                    return std::unexpected(kInvalidArgument);
+                }
+            }
+            return IpcReply{};
+        }
         case kSetSupportedNpadIds: {
             if (!request.send_alias_words.empty() || request.send_pointer_words.size() != kPointerWords) {
                 return std::unexpected(kInvalidArgument);
@@ -2441,7 +2468,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
     if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update && !save_send &&
         !audio_device_volume && !(service == IpcService::kAppletStorageAccessor && request.command == 10) &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
-        !(service == IpcService::kHid && request.command == kSetSupportedNpadIds) &&
+        !(service == IpcService::kHid && (request.command == kSetSupportedNpadIds ||
+                                         request.command == kSendVibrationValues)) &&
         !(service == IpcService::kBinder && request.command == 0)) {
         return std::unexpected(kUnsupported);
     }
