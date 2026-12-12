@@ -688,6 +688,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr biwa::graphics::FrameRect scissor{20, 12, 8, 8};
     constexpr std::array<float, 2> depth_range{1.f, 0.f};
     constexpr std::array<float, 4> blend_constants{0.f, 0.f, 0.f, 128.f / 255.f};
+    constexpr std::array<float, 4> instance_color{0.f, 0.f, 0.f, 0.125f};
     constexpr std::array<std::byte, 16> overwritten{};
     constexpr std::array<std::uint32_t, 6> hdr_region{0, 0, 0, 1, 1, 1};
     constexpr std::array<std::uint32_t, 6> depth_region{0, 0, 0, 24, 16, 1};
@@ -785,6 +786,14 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferSetBlendColor", {command, raster_data}) ||
         !Write(&memory, raster_data, &overwritten, sizeof(overwritten)) ||
         !call("nvnCommandBufferDrawElementsBaseVertex", {command, 5, 2, 3, index_address, UINT32_MAX}) ||
+        // A zero-instance draw must not dereference its unused index address.
+        !call("nvnCommandBufferDrawElementsInstanced", {command, 5, 2, 3, 0, 0, 7, 0}) ||
+        call("nvnCommandBufferDrawElementsInstanced", {command, 5, 2, 3, index_address, 0, 7, UINT32_MAX}) ||
+        !call("nvnBlendStateSetBlendFunc", {blend, 0x63, 2, 2, 1}) ||
+        !call("nvnCommandBufferBindBlendState", {command, blend}) ||
+        !Write(&memory, raster_data, &instance_color, sizeof(instance_color)) ||
+        !call("nvnCommandBufferSetBlendColor", {command, raster_data}) ||
+        !call("nvnCommandBufferDrawElementsInstanced", {command, 5, 2, 3, index_address, UINT32_MAX, 7, 2}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
         std::cerr << "NVN command recording must accept copied pipeline state\n";
         return false;
@@ -803,9 +812,11 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         return false;
     }
     const std::uint8_t blitted_blue = nvn.pixels() ? nvn.pixels()->center[2] : 0;
-    // Vulkan's sRGB blit conversion can round linear 0.5 to either adjacent byte.
-    if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 ||
-        nvn.pixels()->center != biwa::graphics::Rgba8{188, 0, blitted_blue, 255} ||
+    // Two instances add 0.125 each to red over the base draw's 128/255.
+    // Allow adjacent sRGB values after blending into an 8-bit attachment.
+    const auto red_channel = nvn.pixels() ? nvn.pixels()->center[0] : std::uint8_t{};
+    if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 || std::abs(red_channel - 225) > 1 ||
+        nvn.pixels()->center != biwa::graphics::Rgba8{red_channel, 0, blitted_blue, 255} ||
         nvn.pixels()->corner != biwa::graphics::Rgba8{255, 0, 0, 255}) {
         std::cerr << "The draw must test copied depth and stencil and preserve the HDR and R8 blits\n";
         if (nvn.pixels()) {

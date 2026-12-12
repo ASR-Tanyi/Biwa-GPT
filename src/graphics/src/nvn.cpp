@@ -540,6 +540,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferDrawArrays", Invoke<&NvnFrame::RecordDraw<DrawKind::kArrays>>},
         {"nvnCommandBufferDrawArraysInstanced", Invoke<&NvnFrame::RecordDraw<DrawKind::kArraysInstanced>>},
         {"nvnCommandBufferDrawElementsBaseVertex", Invoke<&NvnFrame::RecordDraw<DrawKind::kElementsBaseVertex>>},
+        {"nvnCommandBufferDrawElementsInstanced", Invoke<&NvnFrame::RecordDraw<DrawKind::kElementsInstanced>>},
         {"nvnCommandBufferUpdateUniformBuffer", Invoke<&NvnFrame::UpdateUniformBuffer>},
         {"nvnCommandBufferCallCommands", Invoke<&NvnFrame::CallCommands>},
         {"nvnCommandBufferEndRecording", Invoke<&NvnFrame::EndRecording>},
@@ -3033,16 +3034,19 @@ BiwaNsoResult NvnFrame::SetRasterControl(BiwaCpu& cpu, BiwaNsoContext&) {
 
 template <NvnFrame::DrawKind kind>
 BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
-    constexpr bool indexed = kind == DrawKind::kElementsBaseVertex;
-    constexpr bool instanced = kind == DrawKind::kArraysInstanced;
-    constexpr auto name = indexed ? "nvnCommandBufferDrawElementsBaseVertex" :
-        instanced ? "nvnCommandBufferDrawArraysInstanced" : "nvnCommandBufferDrawArrays";
+    constexpr bool indexed = kind == DrawKind::kElementsBaseVertex || kind == DrawKind::kElementsInstanced;
+    constexpr bool instanced = kind == DrawKind::kArraysInstanced || kind == DrawKind::kElementsInstanced;
+    constexpr auto name = indexed
+        ? (instanced ? "nvnCommandBufferDrawElementsInstanced" : "nvnCommandBufferDrawElementsBaseVertex")
+        : (instanced ? "nvnCommandBufferDrawArraysInstanced" : "nvnCommandBufferDrawArrays");
     auto* state = ActiveCommands(cpu.x[0]);
     const auto primitive = W(cpu, 1);
     const auto first = indexed ? 0u : W(cpu, 2);
     const auto count = W(cpu, 3);
-    const auto base_instance = instanced ? W(cpu, 4) : 0;
-    const auto instance_count = instanced ? W(cpu, 5) : 1;
+    // Indexed draws place the index address and signed vertex bias before the instance range.
+    constexpr unsigned instance_arg = indexed ? 6 : 4;
+    const auto base_instance = instanced ? W(cpu, instance_arg) : 0;
+    const auto instance_count = instanced ? W(cpu, instance_arg + 1) : 1;
     if (!state || !state->texture || !state->vertex_buffer || primitive < kTriangles || primitive > kTriangleFan ||
         first > INT32_MAX || count > INT32_MAX || (primitive == kTriangles && count % 3 != 0) ||
         base_instance > INT32_MAX || instance_count > INT32_MAX) {

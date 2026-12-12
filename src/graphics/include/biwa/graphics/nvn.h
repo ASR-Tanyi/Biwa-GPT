@@ -581,7 +581,7 @@ class NvnFrame {
                                    std::string_view operation);
     BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
-    enum class DrawKind { kArrays, kArraysInstanced, kElementsBaseVertex };
+    enum class DrawKind { kArrays, kArraysInstanced, kElementsBaseVertex, kElementsInstanced };
     template <DrawKind kind> BiwaNsoResult RecordDraw(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult UpdateUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult CallCommands(BiwaCpu& cpu, BiwaNsoContext& context);
