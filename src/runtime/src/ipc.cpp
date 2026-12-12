@@ -2302,14 +2302,17 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
         case kSetSupportedNpadIds:
         case kSendVibrationValues:
         case 120:  // SetNpadJoyHoldType
-        case 121:  // GetNpadJoyHoldType
-            if (!request.sends_pid || request.payload_bytes != (request.command == 120 ? 16 : 8)) {
+        case 121: {  // GetNpadJoyHoldType
+            // The vibration batch supplies its applet ID in the payload without a HIPC PID descriptor.
+            const bool expects_pid = request.command != kSendVibrationValues;
+            if (request.sends_pid != expects_pid || request.payload_bytes != (request.command == 120 ? 16 : 8)) {
                 return std::unexpected(kInvalidArgument);
             }
             if (ReadU64(request.payload, 0) != process_id_) {
                 return IpcReply{.result = kInvalidClient};
             }
             break;
+        }
         case 100:  // SetSupportedNpadStyleSet
         case 106:  // AcquireNpadStyleSetUpdateEventHandle
         case 109:  // ActivateNpadWithRevision

@@ -810,9 +810,9 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     const auto values_address = npad_ids_address + sizeof(devices);
     const auto values_descriptor = static_cast<std::uint32_t>(sizeof(vibration) << 16 |
         ((values_address >> 32) & 0xf) << 12 | ((values_address >> 36) & 0x3f) << 6 | 1);
-    std::array<std::uint32_t, 19> batch{
-        0x00020006, 0x8000000a, 1, 0, 0, x_descriptor, static_cast<std::uint32_t>(npad_ids_address),
-        values_descriptor, static_cast<std::uint32_t>(values_address), 0, 0, 0, kSfci, 1, 206, 0, 1, 0, 0,
+    std::array<std::uint32_t, 16> batch{
+        0x00020006, 10, x_descriptor, static_cast<std::uint32_t>(npad_ids_address),
+        values_descriptor, static_cast<std::uint32_t>(values_address), 0, 0, kSfci, 1, 206, 0, 1, 0, 0,
     };
     if (!context->write(context->state, values_address, vibration.data(), sizeof(vibration)) ||
         !rejected(hid, batch, 0x1c01) ||
@@ -820,21 +820,28 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !send(hid, batch) || !response(0)) {
         return Failure("HID must validate the actuator handles in a two-buffer vibration batch");
     }
-    batch[16] = 2;
+    const std::array<std::uint32_t, 19> batch_with_pid{
+        0x00020006, 0x8000000a, 1, 0, 0, x_descriptor, static_cast<std::uint32_t>(npad_ids_address),
+        values_descriptor, static_cast<std::uint32_t>(values_address), 0, 0, 0, kSfci, 1, 206, 0, 1, 0, 0,
+    };
+    if (!rejected(hid, batch_with_pid, 0x1c01)) {
+        return Failure("SendVibrationValues takes an applet ID without a PID descriptor");
+    }
+    batch[12] = 2;
     if (!send(hid, batch) || !response(0x415)) {
         return Failure("HID must validate the vibration batch applet ID");
     }
-    batch[16] = 1;
-    batch[7] = values_descriptor - (16u << 16);
+    batch[12] = 1;
+    batch[4] = values_descriptor - (16u << 16);
     if (!rejected(hid, batch, 0x1c01)) {
         return Failure("Each handle needs exactly one vibration value");
     }
-    batch[7] = values_descriptor & ~1u;
+    batch[4] = values_descriptor & ~1u;
     if (!rejected(hid, batch, 0x1c01)) {
         return Failure("Vibration value buffers must use pointer index one");
     }
-    batch[7] = (sizeof(vibration) << 16) | 1;
-    batch[8] = 0;
+    batch[4] = (sizeof(vibration) << 16) | 1;
+    batch[5] = 0;
     if (!rejected(hid, batch, 0xd401)) {
         return Failure("Headless vibration must still validate the value buffer is readable");
     }
