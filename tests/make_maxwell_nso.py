@@ -41,14 +41,15 @@ def branch(opcode, source, target):
 def shaders():
     # The vertex stage is based on fixtures/maxwell_driver.vert compiled with devkitPro UAM.
     # The SPHs follow the DKSH code area's 0x30-byte prefix. Padding after EXIT is omitted.
-    # Store position.xyz and exercise the default W of 1.0. A bounded BRX selects
+    # Load attribute zero as XYZW, replace Z from the driver and store position.xyz.
+    # Exercise the default W of 1.0. A bounded BRX selects
     # two alpha values; both cases reconverge via SYNC before writing a[0x80].
     case_zero, case_one, merge = 14, 16, 18
     table = struct.pack("<2I", pc(case_zero), pc(case_one))
     vertex = shader(
         [0x00060461, 0, 0, 0, 0x000ff000, 0, 3, 0, 0, 0, 0, 0, 0, 0x00007000, 0, 0, 0, 0, 0, 0],
         bundle([
-            0xefd8ff800807ff00, driver_operand(0x4cb8000000172a02), 0x0103f8000007f003,
+            0xefd9ff800807ff00, driver_operand(0x4cb8000000172a02), 0x0103f8000007f003,
             0x3968003f80070202,                      # FMUL R2, R2, -1
             0xeff17f800707ff00,                      # AST a[0x70], R0..R2
             driver_operand(0x4c98078000070008),       # MOV R8, BaseInstance

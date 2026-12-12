@@ -2124,7 +2124,8 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     const VkVertexInputBindingDescription binding{0, draw.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX};
     const VkVertexInputAttributeDescription attributes[]{
-        {0, 0, VK_FORMAT_R32G32_SFLOAT, draw.layout.position_offset},
+        {0, 0, draw.layout.position_components == 3 ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32_SFLOAT,
+         draw.layout.position_offset},
         {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(DrawVertex, color)},
     };
     vertex_input.vertexBindingDescriptionCount = 1;
@@ -2732,9 +2733,10 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                 return Fail(Errc::kInvalidArgument, "invalid Vulkan index upload range");
             }
         }
-        const auto position_end = std::uint64_t{draw.layout.position_offset} + 2 * sizeof(float);
+        const auto components = draw.layout.position_components;
+        const auto position_end = std::uint64_t{draw.layout.position_offset} + components * sizeof(float);
         const auto last_bytes = programmable ? position_end : sizeof(DrawVertex);
-        if (programmable != (draw.shaders[1] != nullptr) ||
+        if ((components != 2 && components != 3) || programmable != (draw.shaders[1] != nullptr) ||
             (!programmable && draw.layout != VertexLayout{}) ||
             (programmable && (draw.shaders[0]->stage != ShaderStage::kVertex ||
                               draw.shaders[1]->stage != ShaderStage::kFragment)) ||

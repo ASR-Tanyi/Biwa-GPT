@@ -46,6 +46,7 @@ using GraphicsShaders = std::array<std::shared_ptr<const MaxwellShader>, 2>;
 struct VertexLayout {
     std::uint32_t stride = sizeof(DrawVertex);
     std::uint32_t position_offset = 0;
+    std::uint32_t position_components = 2;
     bool operator==(const VertexLayout&) const = default;
 };
 

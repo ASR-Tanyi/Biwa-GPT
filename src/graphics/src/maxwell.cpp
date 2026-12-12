@@ -314,11 +314,12 @@ Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
         const auto input_ptr = NewId();
         input_ = NewId();
         input_value_ = NewId();
-        Emit(declarations_, Op::kTypePointer, {input_ptr, kInput, vec2_});
+        // Vulkan expands missing vertex components to Z = 0 and W = 1.
+        Emit(declarations_, Op::kTypePointer, {input_ptr, kInput, vec4_});
         Emit(declarations_, Op::kVariable, {input_ptr, input_, kInput});
         Emit(annotations_, Op::kDecorate, {input_, kLocation, 0});
         Emit(annotations_, Op::kDecorate, {output_, kBuiltIn, 0});  // Position
-        Emit(entry_, Op::kLoad, {vec2_, input_value_, input_});
+        Emit(entry_, Op::kLoad, {vec4_, input_value_, input_});
     } else {
         Emit(annotations_, Op::kDecorate, {output_, kLocation, 0});
     }
@@ -2022,7 +2023,7 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         const auto address = (word >> 20) & 0x3ff;
         const auto count = 1 + ((word >> 47) & 3);
         const auto start = load ? 0x80u : 0x70u;
-        const auto end = load ? 0x88u : 0x80u + 4 * kMaxwellVaryingComponents;
+        const auto end = load ? 0x90u : 0x80u + 4 * kMaxwellVaryingComponents;
         if (address < start || address % 4 || address + count * 4 > end || reg + count - 1 > kZeroRegister) {
             return Failf(Errc::kUnsupported, "unsupported Maxwell vertex attribute range at 0x{:x}", address);
         }

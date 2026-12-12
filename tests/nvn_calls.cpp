@@ -987,8 +987,9 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto kGpuOffset = 0x3800;
     constexpr std::array<std::uint32_t, 20> vertex_header{
         0x00060461, 0, 0, 0, 0x000ff000, 0, 3, 0, 0, 0, 0, 0, 0x00007000, 0, 0, 0, 0, 0, 0, 0};
-    constexpr std::array<std::uint64_t, 8> vertex_code{0, 0xefd8ff800807ff00,
-        0x010000000007f002, 0xeff17f800707ff00, 0, 0xe30000000007000f, 0, 0};
+    // Load all four position components, including Vulkan's implicit Z and W.
+    constexpr std::array<std::uint64_t, 8> vertex_code{0, 0xefd9ff800807ff00,
+        0xeff1ff800707ff00, 0xe30000000007000f, 0, 0, 0, 0};
     const auto write_stage = [&](auto addr, const auto& header, const auto& code) {
         constexpr std::uint32_t magic = 0x12345678;
         std::array<std::uint32_t, 0x708 / 4> control{};
@@ -1138,6 +1139,22 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             std::cerr << '\n';
             return false;
         }
+    }
+    // Switch the same shader and stride from two to three components. The third
+    // component must clip the triangle beyond the far plane, then let it through.
+    std::array<std::array<float, 3>, 3> xyz{{{-1, -1, 2}, {3, -1, 2}, {-1, 3, 2}}};
+    static_assert(sizeof(xyz) == sizeof(triangle));
+    if (!call("nvnVertexAttribStateSetFormat", {attrib, 0x22, 0}) ||
+        !Write(&memory, vertices, xyz.data(), sizeof(xyz)) || !run(257, false) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) {
+        std::cerr << "RGB32F vertex depth did not clip the triangle\n";
+        return false;
+    }
+    for (auto& v : xyz) v[2] = 0.5f;
+    if (!Write(&memory, vertices, xyz.data(), sizeof(xyz)) || !run(257, false) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "RGB32F vertex depth clipped an in-range triangle\n";
+        return false;
     }
     // BC3 uses 16 bytes per block and stores alpha before the RGB565 endpoints.
     constexpr std::array bc3_green{UINT64_C(0x8080), UINT64_C(0x07e007e0)};
