@@ -111,7 +111,7 @@ bool TestUnimplementedCalls(GuestMemory& memory, BiwaNsoContext& context, BiwaGu
     return true;
 }
 
-bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup) {
+bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, const NvnFrame& nvn) {
     BiwaCpu cpu{};
     const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
         const auto invoke = Find(memory, context, lookup, name);
@@ -443,6 +443,11 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnCommandBufferBindUniformBuffer", {kCommand, 0, 13, 0, 0}) != BIWA_NSO_OK ||
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices + 4, triangle_bytes}) !=
             BIWA_NSO_HOST_CALLBACK_FAILED ||
+        !nvn.failure() || nvn.failure()->code() != biwa::Errc::kInvalidArgument ||
+        call("nvnCommandBufferBindVertexBuffer", {kCommand, 1, vertices, triangle_bytes}) !=
+            BIWA_NSO_HOST_CALLBACK_FAILED ||
+        !nvn.failure() || nvn.failure()->code() != biwa::Errc::kUnsupported ||
+        nvn.failure()->message().find("unsupported vertex stream 1 at ") == std::string::npos ||
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, triangle_bytes}) != BIWA_NSO_OK ||
         call("nvnCommandBufferDrawArrays", {kCommand, 4, 1, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
         call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
@@ -1559,7 +1564,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto lookup = Slot(context, cpu.x[0]);
-    if (!lookup || !InitializeObjects(memory, context, lookup)) {
+    if (!lookup || !InitializeObjects(memory, context, lookup, nvn)) {
         return 1;
     }
     const auto acquire = Find(memory, context, lookup, "nvnQueueAcquireTexture");

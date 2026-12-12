@@ -2876,15 +2876,25 @@ BiwaNsoResult NvnFrame::RecordColorClear(BiwaNsoContext& context, Recording& rec
 }
 
 BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
+    constexpr auto name = "nvnCommandBufferBindVertexBuffer";
     auto* state = ActiveCommands(cpu.x[0]);
+    const auto stream = W(cpu, 1);
     const auto address = cpu.x[2];
     const auto size = cpu.x[3];
-    if (!state || W(cpu, 1) != 0 || address % alignof(DrawVertex) != 0 || size == 0) {
-        return Stop("nvnCommandBufferBindVertexBuffer", "invalid buffer, stream, or recording state");
+    if (!state) {
+        return Stop(name, "no active command recording");
+    }
+    if (stream >= state->recording->streams.size() || address % alignof(DrawVertex) != 0 || !size) {
+        return Stop(name, std::format("invalid vertex stream {} or range {:#x}+{:#x}", stream, address, size));
     }
     const auto buffer = FindBuffer(state->recording->device, address, size);
     if (!buffer) {
-        return Stop("nvnCommandBufferBindVertexBuffer", "vertex range lies outside the buffer");
+        return Stop(name, std::format("stream {} range {:#x}+{:#x} lies outside a live buffer", stream, address, size));
+    }
+    if (stream != 0) {
+        failure_.emplace(Errc::kUnsupported, std::format("{}: unsupported vertex stream {} at {:#x}, {} bytes",
+                                                       name, stream, address, size));
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     state->recording->vertex_buffer = buffer;
     state->recording->vertex_address = address;
