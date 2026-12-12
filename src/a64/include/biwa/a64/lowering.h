@@ -1029,11 +1029,12 @@ template <class B>
 Lowered SystemRegister(B& b, Op op, std::uint32_t word) {
     constexpr auto writable = SystemRegisterEncoding(3, 3, 13, 0, 2);
     constexpr auto read_only = SystemRegisterEncoding(3, 3, 13, 0, 3);
+    constexpr auto ctr = SystemRegisterEncoding(3, 3, 0, 0, 1);
     constexpr auto dczid = SystemRegisterEncoding(3, 3, 0, 0, 7);
     const auto system_reg = (word >> 5) & 0x7fff;
     const auto general_reg = word & 31;
-    if (op == Op::MRS && system_reg == dczid) {
-        b.WriteX(general_reg, b.Const(SEM_DCZID_EL0));
+    if (op == Op::MRS && (system_reg == ctr || system_reg == dczid)) {
+        b.WriteX(general_reg, b.Const(system_reg == ctr ? SEM_CTR_EL0 : SEM_DCZID_EL0));
         return Lowered::kDone;
     }
     if (system_reg != writable && system_reg != read_only) {
@@ -1711,6 +1712,12 @@ Lowered LowerGeneralRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t 
         case Op::DSB:
             b.Barrier((word >> 8) & 15);
             return Lowered::kDone;
+        // Host RAM is coherent and guest executable text is immutable. Keep
+        // the guest's explicit DSB above and handle DC ZVA as a real store.
+        case Op::DC_CVAC:
+        case Op::DC_CVAU:
+        case Op::DC_CIVAC:
+        case Op::IC_IVAU:
         case Op::ISB:
         case Op::YIELD:  // Host threads are preemptive, so the processor hint has no guest-visible effect.
             return Lowered::kDone;

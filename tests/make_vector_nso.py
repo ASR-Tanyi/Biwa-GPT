@@ -173,6 +173,12 @@ def memory_words(rng):
     for reg in BASE_REGISTERS[:-1]:
         yield 0xD50B7420 | reg  # DC ZVA
     yield 0xD53B00E7            # MRS X7, DCZID_EL0
+    for reg in (9, 31):
+        yield 0xD53B0020 | reg  # MRS Xt, CTR_EL0
+        yield 0xD50B7A20 | reg  # DC CVAC
+        yield 0xD50B7B20 | reg  # DC CVAU
+        yield 0xD50B7E20 | reg  # DC CIVAC
+        yield 0xD50B7520 | reg  # IC IVAU
 
     for size in range(4):
         for lane in range(16 >> size):
