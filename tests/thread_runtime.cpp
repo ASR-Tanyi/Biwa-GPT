@@ -11,6 +11,7 @@
 #include <streambuf>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "biwa/runtime/boot.h"
 #include "biwa/runtime/mem_access.h"
@@ -79,6 +80,15 @@ BiwaNsoResult Worker(BiwaCpu* cpu, BiwaNsoContext* context) {
     std::uint64_t progress = 0;
     if (!BIWA_MEM_LOAD(context, marker, &progress, sizeof(progress)) || progress != 42) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
+    // Revisit the same fallback PC on the worker. Both executions must
+    // contribute to the process count, with a single coverage entry.
+    cpu->x[0] = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        cpu->pc = context->base + 0xbc;  // adds x0, x0, #2
+        if (biwa_nso_fallback(cpu, context, true) != BIWA_NSO_OK || cpu->x[0] != 2 * (i + 1)) {
+            return BIWA_NSO_HOST_CALLBACK_FAILED;
+        }
     }
     return biwa_nso_svc(cpu, context, 0x0a);  // ExitThread
 }
@@ -184,7 +194,8 @@ bool Run(const std::filesystem::path& input, bool fastmem) {
     if (!report) {
         std::cerr << report.error() << '\n';
     }
-    return report && report->result == BIWA_NSO_SUPERVISOR_CALL && report->svc == biwa::runtime::kSvcExitProcess;
+    return report && report->result == BIWA_NSO_SUPERVISOR_CALL && report->svc == biwa::runtime::kSvcExitProcess &&
+           report->interpreted_instructions == 2 && report->coverage == std::vector<std::uint64_t>{0xbc};
 }
 
 }  // namespace

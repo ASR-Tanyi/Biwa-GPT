@@ -306,6 +306,24 @@ bool TestBoot(const std::filesystem::path& path) {
         std::cerr << "The interpreter must see the checked edit to the guest image\n";
         return false;
     }
+    // 0xb8 executes first as fallthrough, then three more times as a branch target.
+    constexpr BiwaCodePatch loop[] = {
+        {0xb4, 0x35ffffac, 0x5280008c},  // mov w12, #4
+        {0xb8, 0xc8dffd6a, 0x7100058c},  // subs w12, w12, #1
+        {0xbc, 0xb1000800, 0x54ffffe1},  // b.ne 0xb8
+    };
+    auto loop_program = biwa_nso_program;
+    loop_program.patches = loop;
+    loop_program.patch_count = std::size(loop);
+    for (const bool fast : {false, true}) {
+        const auto repeated = biwa::runtime::BootNso(path, loop_program, {.base = kBase, .fastmem = fast});
+        if (!repeated || repeated->result != normal->result || repeated->svc != normal->svc ||
+            repeated->cpu.x[0] != 40 || repeated->cpu.x[12] != 0 || repeated->interpreted_instructions != 15 ||
+            repeated->coverage != std::vector<std::uint64_t>{0xa0, 0xb8}) {
+            std::cerr << "Fallback must count cached iterations and record each taken target once\n";
+            return false;
+        }
+    }
     edit.expected = 0;
     const auto stale_patch = biwa::runtime::BootNso(path, patched_program, {.base = kBase});
     if (stale_patch || !stale_patch.error().message().contains("code patch at 0xbc expected")) {

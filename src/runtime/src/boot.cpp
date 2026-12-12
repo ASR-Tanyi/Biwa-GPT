@@ -10,6 +10,7 @@
 #include <exception>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -102,10 +103,22 @@ struct Execution {
     GuestThreads threads;
 };
 
+// Boot maps NSO text RX after patching. No guest service changes or
+// unmaps it. Keep decode results local to this run and dispatch thread.
+struct CachedInstruction {
+    std::uint64_t pc = UINT64_MAX;
+    std::uint32_t word = 0;
+    std::optional<Op> op;
+    bool covered = false;
+};
+
 struct DispatchState {
     Execution& execution;
     const BiwaCpu* owner;
     bool diagnosed = false;
+    std::size_t interpreted = 0;
+    using Cache = std::array<CachedInstruction, 4096>;
+    std::unique_ptr<Cache> cache{};
 };
 
 DispatchState& Dispatch(void* state) { return *static_cast<DispatchState*>(state); }
@@ -631,8 +644,7 @@ bool IsControlStep(Op op) {
     }
 }
 
-BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t word) {
-    const auto op = a64::Decode(word);
+BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t word, std::optional<Op> op) {
     if (word == 0xd503201f) {  // NOP
         cpu.pc += 4;
         return BIWA_NSO_OK;
@@ -670,19 +682,28 @@ BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t w
 }
 
 BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
-    auto& execution = Process(context->state);
-    const auto pc = cpu->pc;
-    std::uint32_t word = 0;
-    if (!execution.memory.Fetch(pc, word)) {
-        context->fault_address = pc;
-        return BIWA_NSO_MEMORY_FAULT;
+    auto& state = Dispatch(context->state);
+    if (!state.cache) {
+        state.cache = std::make_unique<DispatchState::Cache>();
     }
-    const auto result = StepChecked(*cpu, *context, word);
+    const auto pc = cpu->pc;
+    auto& entry = (*state.cache)[(pc / 4) % state.cache->size()];
+    if (entry.pc != pc) {
+        std::uint32_t word;
+        if (!state.execution.memory.Fetch(pc, word)) {
+            context->fault_address = pc;
+            return BIWA_NSO_MEMORY_FAULT;
+        }
+        entry = {.pc = pc, .word = word, .op = a64::Decode(word)};
+    }
+    const auto result = StepChecked(*cpu, *context, entry.word, entry.op);
     if (result == BIWA_NSO_OK || result == BIWA_NSO_SUPERVISOR_CALL) {
-        const std::lock_guard lock(execution.state_mutex);
-        ++execution.interpreted;
-        if (new_entry) {
-            execution.coverage[context->base].insert(pc - context->base);
+        ++state.interpreted;
+        // A fallthrough instruction can become a branch target later.
+        if (new_entry && !entry.covered) {
+            const std::lock_guard lock(state.execution.state_mutex);
+            state.execution.coverage[context->base].insert(pc - context->base);
+            entry.covered = true;
         }
     }
     return result;
@@ -1153,12 +1174,11 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         auto context = MakeContext(state, process->modules.front().base);
         try {
             const auto result = biwa_nso_resume(process->modules.data(), process->modules.size(), &cpu, &context, return_pc);
-            if (result != BIWA_NSO_OK && result != BIWA_NSO_THREAD_EXIT) {
-                const std::lock_guard lock(execution.state_mutex);
-                if (!biwa_nso_stopped(&execution.control)) {
-                    execution.worker_stop.emplace(cpu, result, context.fault_address, context.svc, state.diagnosed);
-                    execution.threads.Stop();
-                }
+            const std::lock_guard lock(execution.state_mutex);
+            execution.interpreted += state.interpreted;
+            if (result != BIWA_NSO_OK && result != BIWA_NSO_THREAD_EXIT && !biwa_nso_stopped(&execution.control)) {
+                execution.worker_stop.emplace(cpu, result, context.fault_address, context.svc, state.diagnosed);
+                execution.threads.Stop();
             }
         } catch (...) {
             const std::lock_guard lock(execution.state_mutex);
@@ -1200,7 +1220,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     if (!diagnosed && report.result != BIWA_NSO_OK && report.result != BIWA_NSO_THREAD_EXIT) {
         execution.trace.Stop(report.cpu, report.result, report.fault_address);
     }
-    report.interpreted_instructions = execution.interpreted;
+    report.interpreted_instructions = execution.interpreted + state.interpreted;
     if (const auto main = execution.coverage.find(process->modules.front().base); main != execution.coverage.end()) {
         report.coverage.assign(main->second.begin(), main->second.end());
     }
