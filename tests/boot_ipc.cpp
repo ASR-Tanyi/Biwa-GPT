@@ -743,6 +743,33 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("SM must open the HID service");
     }
     const auto hid = reply[3];
+    auto open_vibration_list = kGetLanguage;
+    open_vibration_list[6] = 203;
+    if (!send(hid, open_vibration_list) || !moved()) {
+        return Failure("HID must return an active vibration device list");
+    }
+    const auto vibration_list = reply[3];
+    auto actuator = kMakeLanguage;
+    for (auto handle : {0x2004u, 0x12004u, 3u, 0x10003u}) {
+        actuator[6] = 0;
+        actuator[8] = handle;
+        if (!send(vibration_list, actuator) || !response(0)) {
+            return Failure("The headless Npad must accept activation on both sides");
+        }
+        actuator[6] = 200;
+        if (!send(hid, actuator) || !response(0, 8) || reply[8] != 1 || reply[9] != 1 + (handle >> 16)) {
+            return Failure("HID must identify each actuator and its side");
+        }
+    }
+    actuator[8] = 0x22004;
+    if (!rejected(hid, actuator, 0x1c01)) {
+        return Failure("HID must reject an invalid actuator index");
+    }
+    actuator[6] = 0;
+    actuator[8] = 0x2003;
+    if (!rejected(vibration_list, actuator, 0x1c01) || !with_handle(kCloseHandle, vibration_list, 0)) {
+        return Failure("The handheld slot cannot be a FullKey vibration device");
+    }
     const std::array<std::uint32_t, 17> activate_npad{
         6, 0x8000000c, 1, 0, 0, 0, 0, 0, kSfci, 1, 109, 0, 5, 0, 1, 0, 0,
     };

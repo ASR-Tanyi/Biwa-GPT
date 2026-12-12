@@ -33,7 +33,7 @@ enum class IpcService {
     kAppletRoot, kAppletProxy, kAppletFunctions, kAppletLibrary, kAppletCommon, kAppletSelf, kAppletWindow,
     kAppletAudio, kAppletDisplay, kAppletDebug, kIdleEvent, kAppletMessageEvent, kAppletLaunchableEvent,
     kLibraryApplet, kAppletStateEvent,
-    kHid, kHidResource, kHidSharedMemory,
+    kHid, kHidResource, kHidSharedMemory, kVibrationList,
     kViRoot, kViApplication, kBinder,
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
     kAccount, kAppletStorage, kAppletStorageAccessor, kAccountManager,

@@ -272,8 +272,8 @@ std::string_view ServiceName(IpcService service) {
         "appletOE/ISelfController", "appletOE/IWindowController", "appletOE/IAudioController",
         "appletOE/IDisplayController", "appletOE/IDebugFunctions", "KReadableEvent", "KAppletMessageEvent",
         "KLibraryAppletLaunchableEvent", "appletOE/ILibraryAppletAccessor", "KAppletStateChangedEvent",
-        "hid", "hid/IAppletResource", "KSharedMemory", "vi:u", "vi:u/IApplicationDisplayService",
-        "vi:u/IHOSBinderDriver",
+        "hid", "hid/IAppletResource", "KSharedMemory", "hid/IActiveVibrationDeviceList",
+        "vi:u", "vi:u/IApplicationDisplayService", "vi:u/IHOSBinderDriver",
         "lm", "lm/ILogger", "aoc:u", "ectx:aw", "pctl", "pctl/IParentalControlService", "time:u/KSharedMemory",
         "acc:u0", "appletOE/IStorage", "appletOE/IStorageAccessor", "acc:u0/IManagerForApplication",
         "vi:m", "vi:m/IApplicationDisplayService", "vi:s", "vi:s/IApplicationDisplayService",
@@ -293,6 +293,14 @@ bool IsSharedMemory(IpcService service) {
 }
 
 bool IsNpadId(std::uint32_t id) { return id <= 7 || id == 0x10 || id == 0x20; }
+
+// Vibration handles encode a style index, Npad ID and left/right actuator.
+// The SDK can prepare handles before a particular pad is connected.
+bool IsVibrationHandle(std::uint32_t handle) {
+    const auto style = handle & 0xff;
+    const auto id = (handle >> 8) & 0xff;
+    return (handle >> 16) <= 1 && ((style == 3 && id <= 7) || (style == 4 && id == kNpadHandheldId));
+}
 
 bool IsViApplication(IpcService service) {
     return service == IpcService::kViApplication || service == IpcService::kViManagerApplication ||
@@ -2272,6 +2280,22 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioRenderer(
 
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& request, GuestMemory& memory) {
     switch (request.command) {
+        case 200:  // GetVibrationDeviceInfo
+            if (request.sends_pid || request.payload_bytes != 4 || !IsVibrationHandle(request.payload[0])) {
+                return std::unexpected(kInvalidArgument);
+            }
+            // Linear resonant actuator, left (1) or right (2).
+            return IpcReply{.payload = {1, 1 + (request.payload[0] >> 16)}, .payload_words = 2};
+        case 203: {  // CreateActiveVibrationDeviceList
+            if (request.sends_pid || request.payload_bytes) {
+                return std::unexpected(kInvalidArgument);
+            }
+            if (request.domain_object) {
+                return StageDomainObject(IpcService::kVibrationList);
+            }
+            const auto list = Open(IpcService::kVibrationList);
+            return IpcReply{.result = list.result, .move_handle = list.handle};
+        }
         case 0:  // CreateAppletResource
         case 101:  // GetSupportedNpadStyleSet
         case kSetSupportedNpadIds:
@@ -2540,6 +2564,14 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             return DispatchAudioRenderer(session, request, memory, call);
         case IpcService::kAudioDevice:
             return DispatchAudioDevice(request, memory);
+        case IpcService::kVibrationList:
+            if (request.command != 0) {  // ActivateVibrationDevice
+                return IpcReply{.result = kUnknownCommand};
+            }
+            if (request.sends_pid || request.payload_bytes != 4 || !IsVibrationHandle(request.payload[0])) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{};  // The headless pad has no host actuator to power on.
         case IpcService::kHidResource: {
             if (request.command != 0) {  // GetSharedMemoryHandle
                 return IpcReply{.result = kUnknownCommand};
