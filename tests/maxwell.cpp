@@ -196,6 +196,31 @@ bool CheckUnsupportedResources(std::span<const std::byte> header) {
     return true;
 }
 
+bool CheckGraphicsBuffers(const char* path, const char* dump) {
+    using namespace biwa::graphics;
+    const auto read = biwa::ReadFileBytes(path);
+    if (!read || read->size() < kMaxwellHeaderSize) return false;
+    constexpr std::array<std::uint64_t, 12> code{
+        0, 0xefd9ff800807ff00, 0xefd87f800f07ff07, 0xef94006002070706,  // ALD loc 0, loc 7, LDC c6[R7+32]
+        0, 0x4c10800004470604, 0x4c1008000457ff05, 0xeed4200000070403,  // IADD.CC, IADD.X, LDG
+        0, 0xeff1ff800707ff00, 0xe30000000007000f, 0};
+    std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
+    std::memcpy(image.data(), read->data(), kMaxwellHeaderSize);
+    std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+    const auto disabled = TranslateMaxwell(image);
+    if (disabled || disabled.error().message().find("disabled vertex location 7") == std::string::npos) return false;
+    auto inputs = kPositionInput;
+    inputs[7] = VertexClass::kUInt;
+    const auto shader = TranslateMaxwell(image, {}, inputs);
+    if (!shader) {
+        std::cerr << shader.error() << '\n';
+        return false;
+    }
+    return shader->inputs == inputs && shader->indexed_uniform_slot == 3 &&
+           shader->graphics_storage.count() == 1 && shader->graphics_storage[0] && shader->buffers[0].read &&
+           (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
+}
+
 bool Check(const char* path, ShaderStage stage, const char* dump) {
     auto read = biwa::ReadFileBytes(path);
     if (!read) {
@@ -262,14 +287,15 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
         !CheckComputeResources(argc >= 7 ? argv[6] : nullptr) ||
-        !CheckSampled(argc == 8 ? argv[7] : nullptr)) {
+        !CheckSampled(argc >= 8 ? argv[7] : nullptr) ||
+        !CheckGraphicsBuffers(argv[1], argc >= 9 ? argv[8] : nullptr)) {
         std::cerr << "Maxwell translation, driver reflection, or malformed stage validation failed\n";
         return 1;
     }

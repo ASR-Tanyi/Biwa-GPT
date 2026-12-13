@@ -25,6 +25,8 @@ inline constexpr unsigned kMaxwellSampledSlots = 32;
 inline constexpr unsigned kMaxwellStorageSlots = 16;
 // Compute c[0] has 16 UBOs followed by 16 SSBOs.
 inline constexpr unsigned kMaxwellBufferSlots = 2 * kMaxwellStorageSlots;
+inline constexpr unsigned kGraphicsStorageBinding = 2 * kMaxwellSampledSlots;
+inline constexpr unsigned kGraphicsDriverWords = 2 + 4 * kMaxwellStorageSlots;
 inline constexpr unsigned kMaxwellBufferBase = 2 + kMaxwellImageSlots;
 inline constexpr unsigned kMaxwellComputeDriverWords = kMaxwellBufferBase + 4 * kMaxwellBufferSlots;
 inline constexpr unsigned kMaxwellComputeConstantsBinding = 2;
@@ -70,6 +72,7 @@ struct MaxwellShader {
     std::array<MaxwellImageAccess, kMaxwellBufferSlots> buffers{};
     std::bitset<kMaxwellSampledSlots> cubes{};
     std::bitset<kMaxwellSampledSlots> sampled_2d{};
+    std::bitset<kMaxwellStorageSlots> graphics_storage{};
     VertexClasses inputs{};  // Only locations actually read by the shader.
 };
 

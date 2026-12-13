@@ -1118,6 +1118,12 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
     if (kind == Object::kDevice) {
         return device == address;
     }
+    const auto references_pool = [&](const auto& stages) {
+        return std::ranges::any_of(stages, [&](const StageStorage& stage) {
+            return std::ranges::find(stage, address, &StorageRange::pool) != stage.end();
+        });
+    };
+    if (kind == Object::kPool && references_pool(storage)) return true;
     if (kind == Object::kBuffer && (std::ranges::find(vertices, address, &VertexRange::buffer) != vertices.end() ||
         std::ranges::any_of(uniforms, [&](const StageUniforms& stage) {
             return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
@@ -1128,7 +1134,7 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
         return std::visit([&](const auto& command) {
             if constexpr (std::is_same_v<std::decay_t<decltype(command)>, DrawRange>) {
                 if (kind == Object::kPool) {
-                    return std::ranges::any_of(command.sampled, [&](const auto& stage) {
+                    return references_pool(command.storage) || std::ranges::any_of(command.sampled, [&](const auto& stage) {
                         return std::ranges::any_of(stage, [&](const auto& binding) {
                             return binding.texture && binding.texture->builder.storage == address;
                         });
@@ -2043,8 +2049,10 @@ BiwaNsoResult NvnFrame::BindStorageBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
         (size && (address % 32 || size % 4))) {
         return Stop(name, "invalid stage, slot, alignment, or storage range");
     }
-    auto& range = state->storage[stage][slot];
+    auto& range = state->recording->storage[stage][slot];
+    auto& written = state->recording->storage_writes[stage][slot];
     if (!size) {
+        written = true;
         range = {};
         return BIWA_NSO_OK;
     }
@@ -2054,6 +2062,7 @@ BiwaNsoResult NvnFrame::BindStorageBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
             !(pool.flags & kGpuNoAccess) && address >= pool.storage &&
             address - pool.storage < pool.byte_count_or_offset &&
             size <= pool.byte_count_or_offset - (address - pool.storage)) {
+            written = true;
             range = {id, address - pool.storage, static_cast<std::uint32_t>(size)};
             return BIWA_NSO_OK;
         }
@@ -2072,7 +2081,7 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     DispatchRange dispatch{.groups = groups, .shader = state->recording->shaders[kComputeStage],
                            .uniforms = state->recording->uniforms[kNvnComputeStage],
-                           .storage = state->storage[kNvnComputeStage], .texture_handles = state->sampled_textures[kNvnComputeStage]};
+                           .storage = state->recording->storage[kNvnComputeStage], .texture_handles = state->sampled_textures[kNvnComputeStage]};
     const auto* pool = FindObject(Object::kTexturePool, state->texture_pool);
     if (pool) {
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
@@ -2268,7 +2277,6 @@ BiwaNsoResult NvnFrame::BeginRecording(BiwaCpu& cpu, BiwaNsoContext&) {
     state.blends.fill(BlendState::Defaults());
     state.compute_images = {};
     state.sampled_textures = {};
-    state.storage = {};
     state.recording.emplace(Recording{.device = object->builder.device});
     return BIWA_NSO_OK;
 }
@@ -3203,6 +3211,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     recording.commands.emplace_back(DrawRange{
         state->texture, state->depth_texture, state->target_format, vertices, indices, std::move(draw), recording.shaders,
         {recording.uniforms[0], recording.uniforms[1]}, std::move(sampled),
+        {recording.storage[0], recording.storage[1]},
     });
     return BIWA_NSO_OK;
 }
@@ -3302,6 +3311,12 @@ void NvnFrame::Recording::ApplyBindings(const Recording& source) {
         }
     }
     for (std::size_t stage = 0; stage < uniforms.size(); ++stage) {
+        for (unsigned slot = 0; slot < storage[stage].size(); ++slot) {
+            if (source.storage_writes[stage][slot]) {
+                storage[stage][slot] = source.storage[stage][slot];
+                storage_writes[stage][slot] = true;
+            }
+        }
         for (std::size_t slot = 0; slot < uniforms[stage].size(); ++slot) {
             if (source.uniform_writes[stage][slot]) {
                 uniforms[stage][slot] = source.uniforms[stage][slot];
@@ -3701,6 +3716,19 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         if (!shader) {
                             failure_ = std::move(shader.error()).WithContext("nvnQueueSubmitCommands");
                             return BIWA_NSO_HOST_CALLBACK_FAILED;
+                        }
+                        for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
+                            if (!(*shader)->graphics_storage[slot]) continue;
+                            const auto& range = draw.storage[i][slot];
+                            const auto* pool = FindObject(Object::kPool, range.pool);
+                            if (!pool || !range.size) {
+                                return Stop("nvnQueueSubmitCommands", std::format("graphics stage {} SSBO {} unbound", i, slot));
+                            }
+                            auto& buffer = submitted.storage[i][slot];
+                            buffer.address = pool->builder.storage + range.offset;
+                            buffer.bytes.resize(range.size);
+                            if (!snapshot(buffer.address, buffer.bytes)) return MemoryFault(context, buffer.address);
+                            storage_bound.push_back({buffer.address, range.size});
                         }
                         const auto& words = (*shader)->uniform_words;
                         auto& values = submitted.uniform_words[i];

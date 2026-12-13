@@ -175,6 +175,11 @@ struct FrameSampledTexture {
     std::function<Result<std::vector<std::byte>>(std::uint32_t, std::uint32_t)> load;
 };
 
+struct FrameBufferData {
+    std::uint64_t address;
+    std::vector<std::byte> bytes;
+};
+
 struct FrameDraw {
     GraphicsShaders shaders;
     VertexLayout layout;
@@ -190,6 +195,7 @@ struct FrameDraw {
     std::array<std::vector<std::uint32_t>, 2> uniform_words{};
     std::array<std::vector<std::byte>, 2> indexed_uniforms{};
     std::array<std::vector<FrameSampledTexture>, 2> sampled{};
+    std::array<std::array<FrameBufferData, kMaxwellStorageSlots>, 2> storage{};
 };
 
 struct FramePixels {
@@ -248,11 +254,6 @@ struct FrameStorageImage {
     std::uint32_t layers = 1;
     std::uint32_t level = 0;
     std::uint32_t layer = 0;
-};
-
-struct FrameBufferData {
-    std::uint64_t address;
-    std::vector<std::byte> bytes;
 };
 
 struct FrameCube {

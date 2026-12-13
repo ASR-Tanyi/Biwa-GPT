@@ -291,6 +291,12 @@ class NvnFrame {
         std::uint64_t address;
     };
 
+    struct StorageRange {
+        std::uint64_t pool = 0;
+        std::uint64_t offset = 0;
+        std::uint32_t size = 0;
+    };
+    using StageStorage = std::array<StorageRange, kMaxwellStorageSlots>;
     struct VertexRange {
         std::uint64_t buffer = 0;
         std::uint64_t address = 0;
@@ -307,6 +313,7 @@ class NvnFrame {
         ProgramStages shaders;
         std::array<StageUniforms, kComputeStage> uniforms{};
         std::array<std::vector<SampledBinding>, 2> sampled{};
+        std::array<StageStorage, 2> storage{};
     };
 
     struct UniformUpdate {
@@ -333,12 +340,6 @@ class NvnFrame {
         std::uint32_t handle = 0;
     };
 
-    struct StorageRange {
-        std::uint64_t pool = 0;
-        std::uint64_t offset = 0;
-        std::uint32_t size = 0;
-    };
-    using StageStorage = std::array<StorageRange, kMaxwellStorageSlots>;
     struct SampledCube {
         std::shared_ptr<Texture> texture;
         FrameCube view;
@@ -368,6 +369,8 @@ class NvnFrame {
         std::array<VertexStreamState, 16> streams{};
         ProgramStages shaders{};
         std::array<StageUniforms, kNvnShaderStages> uniforms{};
+        std::array<StageStorage, kNvnShaderStages> storage{};
+        std::array<std::array<bool, kMaxwellStorageSlots>, kNvnShaderStages> storage_writes{};
         bool has_attribs = false;
         bool has_streams = false;
         std::array<bool, kComputeStage + 1> shader_writes{};
@@ -441,7 +444,6 @@ class NvnFrame {
         std::array<std::uint32_t, kMaxwellImageSlots> compute_images{};
         using TextureHandles = std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots>;
         std::array<TextureHandles, kNvnShaderStages> sampled_textures{};
-        std::array<StageStorage, kNvnShaderStages> storage{};
     };
 
     struct Device {

@@ -143,11 +143,13 @@ constexpr TextureOpcode kTextureOpcodes[]{
 constexpr unsigned kComputeBufferTable = 0x210;
 constexpr unsigned kSampledHandleBase = 0x20;
 
-std::optional<unsigned> BufferDriverWord(std::uint64_t word) {
+std::optional<unsigned> BufferDriverWord(std::uint64_t word, ShaderStage stage) {
     const auto offset = ((word >> 20) & 0x3fff) * 4;
-    if (((word >> 34) & 31) == 0 && offset >= kComputeBufferTable &&
-        offset < kComputeBufferTable + 16 * kMaxwellBufferSlots && offset % 16 != 12) {
-        return (offset - kComputeBufferTable) / 4;
+    const bool compute = stage == ShaderStage::kCompute;
+    const auto base = compute ? kComputeBufferTable : stage == ShaderStage::kVertex ? 0x110u : 0x510u;
+    const auto slots = compute ? kMaxwellBufferSlots : kMaxwellStorageSlots;
+    if (((word >> 34) & 31) == 0 && offset >= base && offset < base + 16 * slots && offset % 16 != 12) {
+        return (offset - base) / 4;
     }
     return std::nullopt;
 }
@@ -270,6 +272,7 @@ class Translator {
     std::array<Id, kMaxwellBufferSlots> buffer_vars_{};
     Id buffer_block_ptr_ = 0;
     Id buffer_word_ptr_ = 0;
+    std::bitset<kMaxwellStorageSlots> graphics_storage_;
     Id carry_ = 0;
     Id float3_ = 0;
     Id cube_type_ = 0;
@@ -312,6 +315,7 @@ Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
         uniform_values_.resize(kMaxwellComputeDriverWords);
         return;
     }
+    uniform_values_.resize(kGraphicsDriverWords);
     const auto output_ptr = NewId();
     output_ = NewId();
     Emit(declarations_, Op::kTypePointer, {output_ptr, kOutput, vec4_});
@@ -480,10 +484,11 @@ Result<Id> Translator::ReadConstantBank(std::uint64_t word) {
     if (compute_ && bank == 0 && offset >= 0x200 && offset < 0x20c) {
         return ComputeBuiltin(2, (offset - 0x200) / 4);
     }
+    if (const auto member = BufferDriverWord(word, stage_)) {
+        if (!compute_) graphics_storage_.set(*member / 4);
+        return UniformWord((compute_ ? kMaxwellBufferBase : 2u) + *member);
+    }
     if (compute_) {
-        if (const auto member = BufferDriverWord(word)) {
-            return UniformWord(kMaxwellBufferBase + *member);
-        }
         if (const auto slot = ImageHandleSlot(word)) {
             return UniformWord(2 + *slot);
         }
@@ -497,7 +502,7 @@ Result<Id> Translator::ReadConstantBank(std::uint64_t word) {
     if (bank >= kFirstApplicationBank && bank < kFirstApplicationBank + kMaxwellUniformSlots) {
         const MaxwellUniformWord location{bank - kFirstApplicationBank, offset};
         const auto existing = std::ranges::find(uniform_words_, location);
-        const auto member = (compute_ ? kMaxwellComputeDriverWords : 2) +
+        const auto member = (compute_ ? kMaxwellComputeDriverWords : kGraphicsDriverWords) +
                             static_cast<unsigned>(existing - uniform_words_.begin());
         if (existing == uniform_words_.end()) {
             if (uniform_values_.size() == kMaxwellUniformBytes / 4) {
@@ -1438,8 +1443,12 @@ Id Translator::BufferVariable(unsigned slot) {
     if (!variable) {
         variable = NewId();
         Emit(declarations_, Op::kVariable, {buffer_block_ptr_, variable, kStorageBuffer});
-        Emit(annotations_, Op::kDecorate, {variable, kDescriptorSet, 0});
-        Emit(annotations_, Op::kDecorate, {variable, kBinding, kMaxwellStorageBufferBinding + slot});
+        const auto binding = compute_ ? kMaxwellStorageBufferBinding + slot :
+            kGraphicsStorageBinding + static_cast<unsigned>(stage_) * kMaxwellStorageSlots + slot;
+        Emit(annotations_, Op::kDecorate, {variable, kDescriptorSet, compute_ ? 0u : 1u});
+        Emit(annotations_, Op::kDecorate, {variable, kBinding, binding});
+        if (!compute_) Emit(annotations_, Op::kDecorate, {variable, 24});  // NonWritable
+
     }
     return variable;
 }
@@ -1468,10 +1477,14 @@ Status Translator::GlobalAccess(std::uint64_t word, bool write) {
         return Fail(Errc::kUnsupported, "Maxwell LDG/STG address is not derived from a single c[0] buffer slot");
     }
     const auto slot = binding->second;
+    if (!compute_ && write) {
+        return Fail(Errc::kUnsupported, "Maxwell graphics storage writes are unsupported");
+    }
+    if (!compute_) graphics_storage_.set(slot);
     if (write && slot < kMaxwellStorageSlots) {
         return Fail(Errc::kUnsupported, "Maxwell STG targets a read-only UBO binding");
     }
-    const auto member = kMaxwellBufferBase + 4 * slot;
+    const auto member = (compute_ ? kMaxwellBufferBase : 2u) + 4 * slot;
     const auto low = ReadRegister(addr);
     const auto high = ReadRegister(addr + 1);
     if (!low || !high) {
@@ -1538,7 +1551,7 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
     // Collect exactly the registers lowered by each instruction, including pair
     // and vector destinations. Transfer c[0] provenance only through address
     // arithmetic and copies. A disagreement at a CFG join loses provenance.
-    Translator probe(stage_, bank_one_, compute_, image_formats_);
+    Translator probe(stage_, bank_one_, compute_, image_formats_, vertex_classes_);
     probe.provenance_probe_ = true;
     BIWA_RETURN_IF_ERROR(probe.LowerFlow(graph));
     using Origins = std::array<std::uint8_t, 256>;
@@ -1605,7 +1618,7 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
                 std::uint8_t origin = 0;
                 if (op == UINT64_C(0x4c98000000000000) || op == UINT64_C(0x4c10000000000000) ||
                     op == UINT64_C(0x4c18000000000000)) {
-                    if (const auto member = BufferDriverWord(word); member && *member % 4 < 2) {
+                    if (const auto member = BufferDriverWord(word, stage_); member && *member % 4 < 2) {
                         origin = static_cast<std::uint8_t>(*member + 1);
                     }
                 } else if (op == UINT64_C(0x5c98000000000000)) {
@@ -1703,6 +1716,13 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     if (compute_) {
         if (auto lowered = LowerComputeInstruction(word)) {
             return std::move(*lowered);
+        }
+    }
+    if (!compute_) {
+        const auto op = word & UINT64_C(0xfff8000000000000);
+        if (IsGlobalAccess(word)) return GlobalAccess(word, op == UINT64_C(0xeed8000000000000));
+        if (op == UINT64_C(0x4c10000000000000) || op == UINT64_C(0x4c18000000000000)) {
+            return IntegerAdd(word);
         }
     }
     constexpr auto dst = Field(0, 8);
@@ -2289,7 +2309,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
         return std::unexpected(std::move(graph.error()).WithContext(
             std::format("Maxwell {} CFG", StageName(stage_))));
     }
-    if (compute_ && std::ranges::any_of(graph->instructions, [](const auto& item) {
+    if (std::ranges::any_of(graph->instructions, [](const auto& item) {
             return IsGlobalAccess(item.second.word);
         })) {
         BIWA_RETURN_IF_ERROR(AnalyzeBufferAddresses(*graph));
@@ -2303,7 +2323,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
 
     DeclareUniforms();
     const auto entry_label = NewId();
-    Words spirv{0x07230203, compute_ ? 0x00010300u : 0x00010000u, 0, next_id_, 0};
+    Words spirv{0x07230203, compute_ || buffer_block_ptr_ ? 0x00010300u : 0x00010000u, 0, next_id_, 0};
     Emit(spirv, Op::kCapability, {1});  // Shader
     if (uint2_) {
         Emit(spirv, Op::kCapability, {50});  // ImageQuery
@@ -2353,7 +2373,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     spirv.insert(spirv.end(), entry_.begin(), entry_.end());
     spirv.insert(spirv.end(), body_.begin(), body_.end());
     return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
-                         std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, used_inputs_};
+                         std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, graphics_storage_, used_inputs_};
 }
 
 }  // namespace

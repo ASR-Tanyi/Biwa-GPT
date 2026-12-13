@@ -1102,6 +1102,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     }
     bool sparse = false;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
+    bool storage_read = false;
+    constexpr auto storage_address = kPoolStorage + 0x3420;
     const auto run = [&](unsigned texture_id, bool clear_gpu) {
         // Exercise both a complete secondary draw and a setup-only secondary.
         // In the latter case the fragment stage and render target belong to the caller.
@@ -1120,6 +1122,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)})) ||
             (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
                         !call("nvnCommandBufferBindVertexBuffer", {secondary, 1, vertices + 24, 8}))) ||
+            (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
+                              !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
             return false;
         }
@@ -1318,6 +1322,24 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             std::cerr << "Sparse instanced vertex input lost stream, numeric type or W\n";
             return false;
         }
+    }
+    // Use an indexed UBO word as the byte offset into a graphics SSBO.
+    // The IADD pair carries the full guest address. LDG supplies clip W.
+    constexpr std::array<std::uint64_t, 12> global_code{
+        0, 0xefd9ff800807ff00, 0xef9400600207ff06, 0x4c10800004470604,
+        0, 0x4c1008000457ff05, 0xeed4200000070403, 0xeff1ff800707ff00,
+        0, 0xe30000000007000f, 0, 0};
+    constexpr std::uint32_t offset = 4;
+    constexpr std::array<float, 8> storage{0, 1};
+    storage_read = true;
+    if (!write_stage(vertex, vertex_header, global_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !Write(&memory, vertices + 32, &offset, sizeof(offset)) ||
+        !Write(&memory, storage_address, storage.data(), sizeof(storage)) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "Vertex LDG lost the indexed UBO offset or the inherited graphics SSBO\n";
+        return false;
     }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});

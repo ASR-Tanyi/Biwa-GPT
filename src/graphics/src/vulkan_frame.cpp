@@ -338,7 +338,7 @@ struct DrawPipeline {
 bool ReadsUniforms(const FrameDraw& draw) {
     return std::ranges::any_of(draw.shaders, [](const auto& shader) {
         return shader && (shader->reads_base_instance || shader->reads_frame_height ||
-                          !shader->uniform_words.empty() || shader->indexed_uniform_slot);
+                          !shader->uniform_words.empty() || shader->indexed_uniform_slot || shader->graphics_storage.any());
     });
 }
 
@@ -521,7 +521,7 @@ struct VulkanFrame::Impl {
     VkDescriptorPool driver_pool = VK_NULL_HANDLE;
     VkDescriptorSet driver_set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    std::map<std::array<std::uint32_t, 2>, DrawTextureLayout> texture_layouts;
+    std::map<std::array<std::uint32_t, 4>, DrawTextureLayout> texture_layouts;
     VkDescriptorSetLayout blit_descriptor_layout = VK_NULL_HANDLE;
     VkPipelineLayout blit_pipeline_layout = VK_NULL_HANDLE;
     std::array<VkSampler, 2> blit_samplers{};
@@ -1190,29 +1190,37 @@ struct VulkanFrame::Impl::ComputeBatch {
         return result;
     }
 
-    Status PrepareBuffers(std::span<const FrameCommand> work) {
+    Status PrepareBuffers(std::span<const FrameCommand> work, std::span<const FrameDraw> draws) {
         const auto alignment = std::max<VkDeviceSize>(4, owner.limits.minStorageBufferOffsetAlignment);
         std::vector<Interval> all, dirty;
+        std::vector<const FrameBufferData*> inputs;
+        const auto add = [&](const FrameBufferData& buffer, bool write) -> Status {
+            const auto prefix = buffer.address % alignment;
+            if (buffer.bytes.empty() || buffer.address % 4 || buffer.bytes.size() % 4 ||
+                prefix + buffer.bytes.size() > owner.limits.maxStorageBufferRange ||
+                buffer.bytes.size() > UINT64_MAX - buffer.address) {
+                return Fail(Errc::kInvalidArgument, "invalid Vulkan storage buffer range");
+            }
+            const auto end = buffer.address + buffer.bytes.size();
+            all.emplace_back(buffer.address - prefix, end);
+            if (write) dirty.emplace_back(buffer.address, end);
+            inputs.push_back(&buffer);
+            return {};
+        };
         for (const auto& command : work) {
             const auto* dispatch = std::get_if<FrameDispatch>(&command);
-            if (!dispatch || !dispatch->shader) {
-                continue;
-            }
+            if (!dispatch || !dispatch->shader) continue;
             for (unsigned i = 0; i < dispatch->buffers.size(); ++i) {
-                if (!dispatch->shader->buffers[i].used()) {
-                    continue;
-                }
-                const auto& buffer = dispatch->buffers[i];
-                const auto prefix = buffer.address % alignment;
-                if (buffer.bytes.empty() || buffer.address % 4 || buffer.bytes.size() % 4 ||
-                    prefix + buffer.bytes.size() > owner.limits.maxStorageBufferRange ||
-                    buffer.bytes.size() > UINT64_MAX - buffer.address) {
-                    return Failf(Errc::kInvalidArgument, "invalid compute buffer slot {}", i);
-                }
-                const auto end = buffer.address + buffer.bytes.size();
-                all.emplace_back(buffer.address - prefix, end);
-                if (dispatch->shader->buffers[i].write) {
-                    dirty.emplace_back(buffer.address, end);
+                const auto access = dispatch->shader->buffers[i];
+                if (access.used()) BIWA_RETURN_IF_ERROR(add(dispatch->buffers[i], access.write));
+            }
+        }
+        for (const auto& draw : draws) {
+            for (unsigned stage = 0; stage < draw.shaders.size(); ++stage) {
+                const auto& shader = draw.shaders[stage];
+                if (!shader) continue;
+                for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
+                    if (shader->graphics_storage[slot]) BIWA_RETURN_IF_ERROR(add(draw.storage[stage][slot], false));
                 }
             }
         }
@@ -1230,17 +1238,8 @@ struct VulkanFrame::Impl::ComputeBatch {
         }
         dirty_ranges = Merge(std::move(dirty));
         std::vector<std::byte> data(byte_count);
-        for (const auto& command : work) {
-            const auto* dispatch = std::get_if<FrameDispatch>(&command);
-            if (!dispatch || !dispatch->shader) {
-                continue;
-            }
-            for (unsigned i = 0; i < dispatch->buffers.size(); ++i) {
-                if (dispatch->shader->buffers[i].used()) {
-                    const auto& buffer = dispatch->buffers[i];
-                    std::ranges::copy(buffer.bytes, data.begin() + Offset(buffer.address));
-                }
-            }
+        for (const auto* buffer : inputs) {
+            std::ranges::copy(buffer->bytes, data.begin() + Offset(buffer->address));
         }
         BIWA_RETURN_IF_ERROR(owner.CreateBuffer(storage, data.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
@@ -1292,8 +1291,8 @@ struct VulkanFrame::Impl::ComputeBatch {
         return {};
     }
 
-    Status Prepare(std::span<const FrameCommand> work) {
-        BIWA_RETURN_IF_ERROR(PrepareBuffers(work));
+    Status Prepare(std::span<const FrameCommand> work, std::span<const FrameDraw> draws) {
+        BIWA_RETURN_IF_ERROR(PrepareBuffers(work, draws));
         std::vector<std::byte> data;
         std::uint64_t image_count = 0, uniform_count = 0, storage_count = 0, cubes = 0;
         const auto alignment = std::max<VkDeviceSize>(1, owner.limits.minUniformBufferOffsetAlignment);
@@ -1670,11 +1669,12 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
     if (!std::ranges::any_of(draws, ReadsUniforms)) {
         return {};
     }
-    VkDeviceSize range = sizeof(DriverConstants);
+    constexpr auto driver_bytes = kGraphicsDriverWords * sizeof(std::uint32_t);
+    VkDeviceSize range = driver_bytes;
     bool uses_indexed = false;
     for (const auto& draw : draws) {
         for (const auto& words : draw.uniform_words) {
-            range = std::max<VkDeviceSize>(range, sizeof(DriverConstants) + std::span(words).size_bytes());
+            range = std::max<VkDeviceSize>(range, driver_bytes + std::span(words).size_bytes());
         }
         uses_indexed |= std::ranges::any_of(draw.shaders, [](const auto& shader) {
             return shader && shader->indexed_uniform_slot;
@@ -1767,9 +1767,18 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
                 if (draw.shaders[stage]) {
                     auto* destination = values.data() + i * per_draw + stage * driver_stride;
                     std::memcpy(destination, &constants, sizeof(constants));
+                    for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
+                        if (!draw.shaders[stage]->graphics_storage[slot]) continue;
+                        const auto& buffer = draw.storage[stage][slot];
+                        const auto align = std::max<VkDeviceSize>(4, limits.minStorageBufferOffsetAlignment);
+                        const std::uint32_t descriptor[]{static_cast<std::uint32_t>(buffer.address),
+                            static_cast<std::uint32_t>(buffer.address >> 32), static_cast<std::uint32_t>(buffer.bytes.size()),
+                            static_cast<std::uint32_t>(buffer.address % align / 4)};
+                        std::memcpy(destination + sizeof(constants) + slot * sizeof(descriptor), descriptor, sizeof(descriptor));
+                    }
                     const auto words = std::span(draw.uniform_words[stage]);
                     if (!words.empty()) {
-                        std::memcpy(destination + sizeof(constants), words.data(), words.size_bytes());
+                        std::memcpy(destination + driver_bytes, words.data(), words.size_bytes());
                     }
                     const auto& indexed = draw.indexed_uniforms[stage];
                     if (!indexed.empty()) {
@@ -1794,23 +1803,25 @@ struct VulkanFrame::Impl::DrawBatch {
     }
 
     Status Prepare(std::span<const FrameDraw> draws) {
-        std::uint64_t descriptor_count = 0;
-        std::uint64_t sets = 0;
+        std::uint64_t images = 0, buffers = 0, sets = 0;
         for (const auto& draw : draws) {
-            const auto count = draw.sampled[0].size() + draw.sampled[1].size();
-            descriptor_count += count;
-            sets += count != 0;
+            const auto before = images + buffers;
+            images += draw.sampled[0].size() + draw.sampled[1].size();
+            for (const auto& shader : draw.shaders) {
+                if (shader) buffers += shader->graphics_storage.count();
+            }
+            sets += before != images + buffers;
         }
-        if (!sets) {
-            return {};
+        if (!sets) return {};
+        if (images + buffers > UINT32_MAX) {
+            return Fail(Errc::kInvalidArgument, "too many graphics descriptors in a submission");
         }
-        if (descriptor_count > UINT32_MAX) {
-            return Fail(Errc::kInvalidArgument, "too many sampled graphics descriptors in a submission");
-        }
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                        static_cast<std::uint32_t>(descriptor_count)};
+        std::array<VkDescriptorPoolSize, 2> sizes{};
+        std::uint32_t count = 0;
+        if (images) sizes[count++] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<std::uint32_t>(images)};
+        if (buffers) sizes[count++] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(buffers)};
         const VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
-                                              static_cast<std::uint32_t>(sets), 1, &size};
+                                              static_cast<std::uint32_t>(sets), count, sizes.data()};
         return VkCheck(owner.vk.CreateDescriptorPool(owner.device, &info, nullptr, &pool),
                        "create graphics texture descriptor pool");
     }
@@ -1823,11 +1834,24 @@ struct VulkanFrame::Impl::DrawBatch {
 };
 
 Result<const DrawTextureLayout*> VulkanFrame::Impl::DrawLayout(const FrameDraw& draw) {
-    std::array<std::uint32_t, 2> key{};
+    std::array<std::uint32_t, 4> key{};
+    std::size_t storage_count = 0;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
-    for (unsigned stage = 0; stage < key.size(); ++stage) {
+    for (unsigned stage = 0; stage < draw.shaders.size(); ++stage) {
         if (!draw.shaders[stage]) {
             continue;
+        }
+        const auto storage = draw.shaders[stage]->graphics_storage;
+        if (storage.count() > limits.maxPerStageDescriptorStorageBuffers) {
+            return Fail(Errc::kUnsupported, "graphics SSBOs exceed per-stage Vulkan limits");
+        }
+        storage_count += storage.count();
+        key[stage + 2] = static_cast<std::uint32_t>(storage.to_ulong());
+        for (unsigned slot = 0; slot < storage.size(); ++slot) {
+            if (storage[slot]) {
+                bindings.push_back({kGraphicsStorageBinding + stage * kMaxwellStorageSlots + slot,
+                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kShaderStages[stage], nullptr});
+            }
         }
         const auto mask = draw.shaders[stage]->sampled_2d;
         if (mask.count() > std::min(limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages)) {
@@ -1844,7 +1868,8 @@ Result<const DrawTextureLayout*> VulkanFrame::Impl::DrawLayout(const FrameDraw& 
     if (bindings.empty()) {
         return nullptr;
     }
-    if (bindings.size() > std::min(limits.maxDescriptorSetSamplers, limits.maxDescriptorSetSampledImages)) {
+    if (storage_count > limits.maxDescriptorSetStorageBuffers ||
+        bindings.size() - storage_count > std::min(limits.maxDescriptorSetSamplers, limits.maxDescriptorSetSampledImages)) {
         return Fail(Errc::kUnsupported, "graphics texture bindings exceed aggregate Vulkan limits");
     }
     const auto [it, inserted] = texture_layouts.try_emplace(key);
@@ -1949,6 +1974,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
         VK_SAMPLER_ADDRESS_MODE_MAX_ENUM, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     std::array<VkDescriptorImageInfo, 2 * kMaxwellSampledSlots> descriptors{};
+    std::array<VkDescriptorBufferInfo, 2 * kMaxwellStorageSlots> buffers{};
     std::vector<VkWriteDescriptorSet> writes;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (!batch.pool) {
@@ -1960,6 +1986,13 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
     for (unsigned stage = 0; stage < draw.sampled.size(); ++stage) {
         if (!draw.shaders[stage]) {
             continue;
+        }
+        for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
+            if (!draw.shaders[stage]->graphics_storage[slot]) continue;
+            const auto index = stage * kMaxwellStorageSlots + slot;
+            buffers[index] = compute.Buffer(draw.storage[stage][slot]);
+            writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, kGraphicsStorageBinding + index,
+                              0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[index], nullptr});
         }
         const auto mask = draw.shaders[stage]->sampled_2d;
         for (unsigned slot = 0; slot < mask.size(); ++slot) {
@@ -3075,7 +3108,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
     ComputeBatch compute(*this);
     BlitBatch blit(*this, work);
     DrawBatch graphics(*this);
-    BIWA_RETURN_IF_ERROR(compute.Prepare(work));
+    BIWA_RETURN_IF_ERROR(compute.Prepare(work, draws));
     BIWA_RETURN_IF_ERROR(graphics.Prepare(draws));
     if (!compute.dirty_ranges.empty() && !writes) {
         return Fail(Errc::kInvalidArgument, "compute storage writes require a readback destination");
@@ -3263,6 +3296,15 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
             RecordDraws(pass.target, depth ? &*depth : nullptr, desc.clear, draws.subspan(desc.first_draw, desc.draw_count),
                         pass.pipelines, desc.first_draw, !pass.preserve_contents);
+            // Compute dispatches already publish their writes to all shader stages.
+            // Order the inverse WAR hazard before a later dispatch overwrites shared storage.
+            const auto pass_draws = draws.subspan(desc.first_draw, desc.draw_count);
+            if (!compute.dirty_ranges.empty() && std::ranges::any_of(pass_draws, [](const FrameDraw& draw) {
+                    return std::ranges::any_of(draw.shaders, [](const auto& s) { return s && s->graphics_storage.any(); });
+                })) {
+                vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+            }
         } else {
             auto& image = *pass.target.image;
             UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
