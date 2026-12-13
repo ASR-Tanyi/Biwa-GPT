@@ -541,6 +541,7 @@ class NvnFrame {
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
     BiwaNsoResult BindTexture(BiwaCpu& cpu, BiwaNsoContext& context);
+    void ResolveCompute(DispatchRange& dispatch, const Resource* pool, const Resource* sampler_pool) const;
     void ResolveSampled(SampledBinding& binding, const Resource* texture_pool, const Resource* sampler_pool) const;
     Result<FrameSampledTexture> SampledTexture(const SampledBinding& binding, BiwaNsoContext& context);
     Result<std::vector<std::byte>> SampledTexels(const Texture& texture, BiwaNsoContext& context,

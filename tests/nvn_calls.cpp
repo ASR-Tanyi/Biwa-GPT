@@ -1323,13 +1323,14 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
-    // Use an indexed UBO word as the byte offset into a graphics SSBO.
-    // The IADD pair carries the full guest address. LDG supplies clip W.
-    constexpr std::array<std::uint64_t, 12> global_code{
-        0, 0xefd9ff800807ff00, 0xef9400600207ff06, 0x4c10800004470604,
+    // Scale an indexed UBO word by four using both halves of XMAD, then
+    // subtract 0x40000. Only the correct byte offset gives clip W = 1.
+    constexpr std::array<std::uint64_t, 16> global_code{
+        0, 0xefd9ff800807ff00, 0xef9400600207ff06, 0x36007f8000470607,
+        0, 0x3620039000470606, 0x1c0fffc000070606, 0x4c10800004470604,
         0, 0x4c1008000457ff05, 0xeed4200000070403, 0xeff1ff800707ff00,
         0, 0xe30000000007000f, 0, 0};
-    constexpr std::uint32_t offset = 4;
+    constexpr std::uint32_t offset = 0x10001;
     constexpr std::array<float, 8> storage{0, 1};
     storage_read = true;
     if (!write_stage(vertex, vertex_header, global_code) ||
@@ -1517,6 +1518,9 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         }
     }
 
+    // Neither pool is installed in the secondary buffer. Resolve its texture
+    // handle against the caller, even after the secondary handle is finalized.
+    constexpr auto child = kMemory + 0x8000;
     constexpr float initial = 10.f;
     constexpr std::uint32_t sentinel = 0x12345678;
     if (!Write(&memory, kResourceStorage + 32, &initial, sizeof(initial)) ||
@@ -1524,13 +1528,22 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnCommandBufferBeginRecording", {command}) ||
         !call("nvnCommandBufferSetTexturePool", {command, descriptors}) ||
         !call("nvnCommandBufferSetSamplerPool", {command, sampler_pool}) ||
-        !call("nvnCommandBufferBindProgram", {command, program, 0x20}) ||
+        !call("nvnCommandBufferInitialize", {child, kDevice}) ||
+        !call("nvnCommandBufferBeginRecording", {child}) ||
+        !call("nvnCommandBufferBindProgram", {child, program, 0x20}) ||
         !call("nvnDeviceGetTextureHandle", {kDevice, cube_id, sampler_id}) ||
-        !call("nvnCommandBufferBindTexture", {command, 5, 0, cpu.x[0]}) ||
-        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 0, kResourceStorage, 64}) ||
-        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) ||
-        !call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) ||
-        !call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) ||
+        !call("nvnCommandBufferBindTexture", {child, 5, 0, cpu.x[0]}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {child, 5, 0, kResourceStorage, 64}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {child, 5, 1, kResourceStorage + 32, 32}) ||
+        !call("nvnCommandBufferDispatchCompute", {child, 1, 1, 1}) ||
+        !call("nvnCommandBufferDispatchCompute", {child, 1, 1, 1}) ||
+        !call("nvnCommandBufferEndRecording", {child})) {
+        return false;
+    }
+    const auto child_handle = cpu.x[0];
+    if (!Write(&memory, data, &child_handle, sizeof(child_handle)) ||
+        !call("nvnCommandBufferCallCommands", {command, 1, data}) ||
+        !call("nvnDeviceFinalizeCommandHandle", {kDevice, child_handle}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
         return false;
     }
@@ -1550,6 +1563,33 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         return false;
     }
 
+    // Replay with a packaged BC1 sRGB array viewed as a cube. Only +X at
+    // mip 1 has half-intensity sRGB red (about 0.23 after decoding).
+    constexpr auto array_texture = kMemory + 0x8500;
+    constexpr std::uint64_t layout = 0x1000700000000;
+    std::array<std::byte, 6 * 1024> blocks{};
+    constexpr std::uint64_t red = 0x80008000;
+    std::memcpy(blocks.data() + 512, &red, sizeof(red));
+    if (!Write(&memory, kShaderStorage + 0x1000 + cube_offset, blocks.data(), blocks.size()) ||
+        !Write(&memory, data + 0x40, &layout, sizeof(layout)) ||
+        !call("nvnTextureBuilderSetTarget", {texture_builder, 4}) ||
+        !call("nvnTextureBuilderSetDepth", {texture_builder, 6}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x46}) ||
+        !call("nvnTextureBuilderSetPackagedTextureLayout", {texture_builder, data + 0x40}) ||
+        !call("nvnTextureBuilderGetStorageSize", {texture_builder}) || cpu.x[0] != blocks.size() ||
+        !call("nvnTextureInitialize", {array_texture, texture_builder}) || cpu.x[0] != 1 ||
+        !call("nvnTextureViewSetDefaults", {view}) || !call("nvnTextureViewSetTarget", {view, 8}) ||
+        !call("nvnTextureViewSetLayers", {view, 0, 6}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, cube_id, array_texture, view}) ||
+        !Write(&memory, kResourceStorage + 32, &initial, sizeof(initial)) ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data}) || !call("nvnQueueFinish", {kQueue}) ||
+        !Read(&memory, kResourceStorage + 32, &actual, sizeof(actual)) || !(actual > 10.44f && actual < 10.49f)) {
+        std::cerr << "Expected two linearized BC1 samples, got " << actual << '\n';
+        return false;
+    }
+
+    const auto before_optional = actual;
+
     // A port may supply a neutral value for an intentionally omitted cube. An
     // explicit bad handle must still fail, even when the port opts in.
     nvn.SetOptionalComputeCube([](const biwa::Sha256Digest&, unsigned slot,
@@ -1566,7 +1606,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
             Write(&memory, data, &cpu.x[0], sizeof(cpu.x[0]));
     };
     if (!record(false) || !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
-        !Read(&memory, kResourceStorage + 32, &actual, sizeof(actual)) || actual != 12.f || !record(true)) {
+        !Read(&memory, kResourceStorage + 32, &actual, sizeof(actual)) || actual != before_optional || !record(true)) {
         std::cerr << "Optional cube must sample zero for an omitted descriptor\n";
         return false;
     }

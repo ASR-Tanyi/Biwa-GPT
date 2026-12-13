@@ -200,9 +200,10 @@ bool CheckGraphicsBuffers(const char* path, const char* dump) {
     using namespace biwa::graphics;
     const auto read = biwa::ReadFileBytes(path);
     if (!read || read->size() < kMaxwellHeaderSize) return false;
-    constexpr std::array<std::uint64_t, 12> code{
-        0, 0xefd9ff800807ff00, 0xefd87f800f07ff07, 0xef94006002070706,  // ALD loc 0, loc 7, LDC c6[R7+32]
-        0, 0x4c10800004470604, 0x4c1008000457ff05, 0xeed4200000070403,  // IADD.CC, IADD.X, LDG
+    constexpr std::array<std::uint64_t, 16> code{
+        0, 0xefd9ff800807ff00, 0xefd87f800f07ff07, 0x36007f8003070708,  // ALD loc 0, loc 7, XMAD R8,R7,48,RZ
+        0, 0x3620041003070707, 0xef94006002070706, 0x4c10800004470604,  // XMAD.PSL, LDC c6[R7+32], IADD.CC
+        0, 0x4c1008000457ff05, 0xeed4200000070403, 0x50b0000000070f00,  // IADD.X, LDG, NOP
         0, 0xeff1ff800707ff00, 0xe30000000007000f, 0};
     std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
     std::memcpy(image.data(), read->data(), kMaxwellHeaderSize);

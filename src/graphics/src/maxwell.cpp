@@ -1346,14 +1346,18 @@ Status Translator::ShiftFunnelLeft(std::uint64_t word) {
 }
 
 Status Translator::MultiplyHalfWords(std::uint64_t word) {
-    constexpr auto operands = kDestination | kSourceA | kSourceB | Field(35, 3) | Field(39, 8) |
-                              Field(48, 5) | Field(53, 1);
+    // Immediate XMAD packs the unsigned 16-bit multiplier into bits 20..35.
+    // Only the plain and PSL forms are supported for this encoding.
+    const bool immediate = (word >> 56) == 0x36;
+    constexpr auto common = kDestination | kSourceA | Field(39, 8) | Field(53, 1);
     const auto mode = static_cast<unsigned>((word >> 50) & 7);
-    if (!Matches(word, UINT64_C(0x5b00000000070000), operands) || (mode > 2 && mode != 4)) {
+    if (immediate ? !Matches(word, UINT64_C(0x3600000000070000), common | Field(20, 17))
+                  : !Matches(word, UINT64_C(0x5b00000000070000),
+                             common | kSourceB | Field(35, 3) | Field(48, 5)) || (mode > 2 && mode != 4)) {
         return Fail(Errc::kUnsupported, "unsupported Maxwell XMAD modifiers");
     }
     const auto a = ReadRegister(SourceA(word));
-    const auto b = ReadRegister((word >> 20) & 255);
+    const auto b = immediate ? Constant((word >> 20) & 0xffff) : ReadRegister((word >> 20) & 255);
     auto c = ReadRegister((word >> 39) & 255);
     if (!a || !b || !c) {
         return Fail(Errc::kCorrupt, "Maxwell XMAD reads an undefined register");
@@ -1366,7 +1370,7 @@ Status Translator::MultiplyHalfWords(std::uint64_t word) {
         return is_signed ? Bitcast(uint_, value) : value;
     };
     auto product = Binary(Op::kIMul, uint_, half(a, (word >> 53) & 1, (word >> 48) & 1),
-                          half(b, (word >> 35) & 1, (word >> 49) & 1));
+                          immediate ? b : half(b, (word >> 35) & 1, (word >> 49) & 1));
     const auto high_b = Binary(Op::kShiftLeftLogical, uint_, b, Constant(16));
     if (word & Field(36, 1)) {
         product = Binary(Op::kShiftLeftLogical, uint_, product, Constant(16));
@@ -1670,9 +1674,6 @@ std::optional<Status> Translator::LowerComputeInstruction(std::uint64_t word) {
     if ((word & UINT64_C(0xfef8000000000000)) == UINT64_C(0x36f8000000000000)) {
         return ShiftFunnelLeft(word);
     }
-    if ((word & UINT64_C(0xffc0000000000000)) == UINT64_C(0x5b00000000000000)) {
-        return MultiplyHalfWords(word);
-    }
     constexpr auto opcode = UINT64_C(0xfff8000000000000);
     switch (word & opcode) {
         case 0xf0c8000000000000: {
@@ -1713,6 +1714,10 @@ std::optional<Status> Translator::LowerComputeInstruction(std::uint64_t word) {
 }
 
 Status Translator::LowerInstruction(std::uint64_t word) {
+    const auto family = word & UINT64_C(0xffc0000000000000);
+    if (family == UINT64_C(0x5b00000000000000) || family == UINT64_C(0x3600000000000000)) {
+        return MultiplyHalfWords(word);
+    }
     if (compute_) {
         if (auto lowered = LowerComputeInstruction(word)) {
             return std::move(*lowered);

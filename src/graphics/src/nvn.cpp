@@ -2082,12 +2082,21 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
     DispatchRange dispatch{.groups = groups, .shader = state->recording->shaders[kComputeStage],
                            .uniforms = state->recording->uniforms[kNvnComputeStage],
                            .storage = state->recording->storage[kNvnComputeStage], .texture_handles = state->sampled_textures[kNvnComputeStage]};
-    const auto* pool = FindObject(Object::kTexturePool, state->texture_pool);
+    for (unsigned slot = 0; slot < dispatch.images.size(); ++slot) {
+        dispatch.images[slot].handle = state->compute_images[slot];
+    }
+    ResolveCompute(dispatch, FindObject(Object::kTexturePool, state->texture_pool),
+                   FindObject(Object::kSamplerPool, state->sampler_pool));
+    state->recording->commands.emplace_back(std::move(dispatch));
+    return BIWA_NSO_OK;
+}
+
+void NvnFrame::ResolveCompute(DispatchRange& dispatch, const Resource* pool, const Resource* sampler_pool) const {
     if (pool) {
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
         for (std::size_t slot = 0; slot < dispatch.images.size(); ++slot) {
             auto& binding = dispatch.images[slot];
-            binding.handle = state->compute_images[slot];
+            if (binding.view) continue;
             const auto descriptor = descriptors.find(binding.handle);
             if (descriptor == descriptors.end()) {
                 continue;
@@ -2114,15 +2123,14 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
             binding.texture = std::move(texture);
         }
     }
-    const auto* sampler_pool = FindObject(Object::kSamplerPool, state->sampler_pool);
     if (pool && sampler_pool) {
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
         const auto& samplers = std::get<SamplerDescriptorPool>(sampler_pool->state);
         for (std::size_t slot = 0; slot < dispatch.cubes.size(); ++slot) {
-            if (!state->sampled_textures[kNvnComputeStage][slot]) {
+            if (dispatch.cubes[slot] || !dispatch.texture_handles[slot]) {
                 continue;
             }
-            const auto handle = *state->sampled_textures[kNvnComputeStage][slot];
+            const auto handle = *dispatch.texture_handles[slot];
             const auto descriptor = descriptors.find(handle & (kMaxTextureDescriptors - 1));
             const auto sampler = samplers.find(handle >> kTextureIdBits);
             if (descriptor == descriptors.end() || sampler == samplers.end()) {
@@ -2137,7 +2145,9 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
             }
             const auto format = view.format ? view.format : texture->format;
             const auto& state = sampler->second;
-            if (!CompatibleColorView(texture->format, format) || state.compare_mode || state.reduction ||
+            const auto bc1 = [](auto f) { return f == kBc1RgbaUnorm || f == kBc1RgbaSrgb; };
+            if ((!CompatibleColorView(texture->format, format) && !(bc1(texture->format) && bc1(format))) ||
+                state.compare_mode || state.reduction ||
                 state.max_anisotropy > 1.f) {
                 continue;
             }
@@ -2148,8 +2158,6 @@ BiwaNsoResult NvnFrame::RecordDispatch(BiwaCpu& cpu, BiwaNsoContext&) {
             dispatch.cubes[slot] = SampledCube{std::move(texture), cube};
         }
     }
-    state->recording->commands.emplace_back(std::move(dispatch));
-    return BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::FinalizeHandle(BiwaCpu& cpu, BiwaNsoContext&) {
@@ -2614,7 +2622,7 @@ Status NvnFrame::OpenRenderer() {
 
 Result<FrameCube> NvnFrame::ZeroCube() {
     // ID zero is reserved for the renderer. Guest texture IDs start at one.
-    constexpr FrameCube cube{0, {1, 1}, FrameColorFormat::kRgba8, FrameColorFormat::kRgba8,
+    const FrameCube cube{0, {1, 1}, FrameColorFormat::kRgba8, FrameColorFormat::kRgba8,
         1, 6, 0, 1, 0, {7, 7, 7}, 0, 0, 0, 0, 0};
     if (!zero_cube_uploaded_) {
         constexpr std::array<Rgba8, 6> texels{};
@@ -3481,7 +3489,12 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 work.emplace_back(copy->copy);
             } else if (const auto* clear_depth = std::get_if<ClearDepthTarget>(&command)) {
                 work.emplace_back(clear_depth->clear);
-            } else if (const auto* dispatch = std::get_if<DispatchRange>(&command)) {
+            } else if (const auto* recorded = std::get_if<DispatchRange>(&command)) {
+                // Preserve descriptors captured locally, resolving missing inherited
+                // bindings against the pools active at this invocation only.
+                auto resolved = *recorded;
+                ResolveCompute(resolved, texture_pool, sampler_pool);
+                const auto* dispatch = &resolved;
                 std::array<MaxwellImageFormat, kMaxwellImageSlots> formats;
                 std::ranges::transform(dispatch->images, formats.begin(), &ComputeImage::format);
                 auto shader = CachedShader(*dispatch->shader, formats);
@@ -3577,12 +3590,41 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         continue;
                     }
                     if (dispatch->cubes[slot]) {
-                        job.cubes[slot] = dispatch->cubes[slot]->view;
+                        const auto& binding = *dispatch->cubes[slot];
+                        job.cubes[slot] = binding.view;
+                        if (binding.texture->packaged.present) {
+                            job.cubes[slot]->load = [this, texture = binding.texture, &context](auto level, auto layer) {
+                                return SampledTexels(*texture, context, level, layer);
+                            };
+                        }
                         continue;
                     }
                     if (const auto handle = dispatch->texture_handles[slot]) {
+                        std::string detail;
+                        if (texture_pool) {
+                            const auto& descriptors = std::get<TextureDescriptorPool>(texture_pool->state);
+                            const auto found = descriptors.find(*handle & (kMaxTextureDescriptors - 1));
+                            if (found != descriptors.end()) {
+                                const auto& v = found->second.view;
+                                if (auto t = found->second.texture.lock()) {
+                                    detail = std::format("target {}, format {:#x}, view {} format {:#x}, layers {}+{}, "
+                                                         "levels {}+{}, swizzle {:#x}", t->target, t->format, v.target,
+                                                         v.format, v.first_layer, v.layers, v.first_level, v.levels, v.swizzle);
+                                }
+                            }
+                        }
+                        if (sampler_pool) {
+                            const auto& samplers = std::get<SamplerDescriptorPool>(sampler_pool->state);
+                            const auto found = samplers.find(*handle >> kTextureIdBits);
+                            if (found != samplers.end()) {
+                                const auto& sampler = found->second;
+                                detail += std::format(", compare {}, reduction {}, anisotropy {}",
+                                                      sampler.compare_mode, sampler.reduction, sampler.max_anisotropy);
+                            }
+                        }
                         return Stop("nvnQueueSubmitCommands", std::format(
-                            "compute cube texture slot {} has unsupported texture/sampler handle {:#x}", slot, *handle));
+                            "compute cube texture slot {} has unsupported texture/sampler handle {:#x} "
+                            "(pools {}/{}, {})", slot, *handle, texture_pool != nullptr, sampler_pool != nullptr, detail));
                     }
                     const auto values = std::span(job.constants).subspan(kMaxwellComputeDriverWords);
                     if (!optional_compute_cube_ ||

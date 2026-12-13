@@ -272,6 +272,7 @@ struct FrameCube {
     float min_lod;
     float max_lod;
     float bias;
+    std::function<Result<std::vector<std::byte>>(std::uint32_t, std::uint32_t)> load{};
 };
 
 struct FrameDispatch {

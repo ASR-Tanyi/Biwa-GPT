@@ -1561,6 +1561,15 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
         }
         auto* image = texture->image;
         const auto in_batch = batch.written_slices.find(image);
+        if (cube->load) {
+            FrameSampledTexture source{.slot = i, .texture = cube->texture, .format = cube->format,
+                .first_level = cube->first_level, .level_count = cube->level_count, .load = cube->load};
+            for (unsigned face = 0; face < 6; ++face) {
+                source.layer = cube->first_layer + face;
+                BIWA_RETURN_IF_ERROR(UploadSampled(*image, source, false,
+                    in_batch == batch.written_slices.end() ? nullptr : &in_batch->second));
+            }
+        }
         for (unsigned level = cube->first_level; level < cube->first_level + cube->level_count; ++level) {
             for (unsigned layer = cube->first_layer; layer < cube->first_layer + 6; ++layer) {
                 if (!image->initialized_slices.contains({level, layer}) &&
@@ -2165,7 +2174,11 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     if (!vert) {
         return std::unexpected(vert.error());
     }
-    const auto frag = Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[1]->spirv) : kPositionColorFragment);
+    // The built-in fragment shader only writes color. Guest shaders may discard.
+    const bool has_fragment = programmable || format != VK_FORMAT_UNDEFINED;
+    const auto frag = has_fragment
+        ? Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[1]->spirv) : kPositionColorFragment)
+        : Result<VkShaderModule>{VK_NULL_HANDLE};
     if (!frag) {
         vk.DestroyShaderModule(device, *vert, nullptr);
         return std::unexpected(frag.error());
@@ -2266,7 +2279,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     VkGraphicsPipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     info.pNext = &rendering;
-    info.stageCount = 2;
+    info.stageCount = has_fragment ? 2 : 1;
     info.pStages = stages;
     info.pVertexInputState = &vertex_input;
     info.pInputAssemblyState = &assembly;
