@@ -56,9 +56,6 @@ constexpr std::uint32_t kTextureLinearRenderTarget = 0x40;
 constexpr std::uint32_t kTextureMinimalLayout = 0x200;
 constexpr std::uint32_t kMaxTextureExtent = 16384;
 constexpr std::uint32_t kMaxTextureLayers = 2048;
-constexpr std::uint32_t kRg32fFormat = 0x16;
-constexpr std::uint32_t kRgb32fFormat = 0x22;
-constexpr std::uint32_t kRgba16fFormat = 0x29;
 constexpr std::uint32_t kTriangles = 4;
 constexpr std::uint32_t kTriangleFan = 6;
 constexpr std::uint32_t kCpuNoAccess = 0x01;
@@ -527,7 +524,8 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferSetDepthRanges", Invoke<&NvnFrame::SetDepthRange<true>>},
         {"nvnCommandBufferSetScissor", Invoke<&NvnFrame::SetScissor<false>>},
         {"nvnCommandBufferSetScissors", Invoke<&NvnFrame::SetScissor<true>>},
-        {"nvnCommandBufferBindVertexBuffer", Invoke<&NvnFrame::BindVertexBuffer>},
+        {"nvnCommandBufferBindVertexBuffer", Invoke<&NvnFrame::BindVertexBuffer<false>>},
+        {"nvnCommandBufferBindVertexBuffers", Invoke<&NvnFrame::BindVertexBuffer<true>>},
         {"nvnCommandBufferBindUniformBuffer", Invoke<&NvnFrame::BindUniformBuffer>},
         {"nvnCommandBufferBindProgram", Invoke<&NvnFrame::BindProgram>},
         {"nvnCommandBufferBindImage", Invoke<&NvnFrame::BindImage>},
@@ -1120,7 +1118,7 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
     if (kind == Object::kDevice) {
         return device == address;
     }
-    if (kind == Object::kBuffer && (vertex_buffer == address ||
+    if (kind == Object::kBuffer && (std::ranges::find(vertices, address, &VertexRange::buffer) != vertices.end() ||
         std::ranges::any_of(uniforms, [&](const StageUniforms& stage) {
             return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
         }))) {
@@ -1137,7 +1135,8 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
                     });
                 }
                 return kind == Object::kBuffer &&
-                    (command.buffer == address || (command.indices && command.indices->buffer == address) ||
+                    (std::ranges::find(command.vertices, address, &VertexRange::buffer) != command.vertices.end() ||
+                     (command.indices && command.indices->buffer == address) ||
                      std::ranges::any_of(command.uniforms, [&](const StageUniforms& stage) {
                          return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
                      }));
@@ -1817,12 +1816,13 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 }
 
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
-    const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats) {
+    const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs) {
     auto digest = source.digest;
-    if (source.compute) {
+    if (source.compute || inputs != VertexClasses{}) {
         Sha256 key;
         key.Update(std::as_bytes(std::span(digest)));
         key.Update(std::as_bytes(std::span(formats)));
+        key.Update(std::as_bytes(std::span(inputs)));
         digest = key.Finish();
     }
     if (const auto it = shader_cache_.find(digest); it != shader_cache_.end()) {
@@ -1833,7 +1833,7 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     const auto code = image.first(source.code_size);
     const auto constants = image.subspan(source.code_size);
     auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
-                                     : TranslateMaxwell(code, constants);
+                                     : TranslateMaxwell(code, constants, inputs);
     if (!translated) {
         return std::unexpected(std::move(translated).error());
     }
@@ -2875,30 +2875,41 @@ BiwaNsoResult NvnFrame::RecordColorClear(BiwaNsoContext& context, Recording& rec
     return BIWA_NSO_OK;
 }
 
-BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
-    constexpr auto name = "nvnCommandBufferBindVertexBuffer";
+template <bool many>
+BiwaNsoResult NvnFrame::BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context) {
+    constexpr auto name = many ? "nvnCommandBufferBindVertexBuffers" : "nvnCommandBufferBindVertexBuffer";
     auto* state = ActiveCommands(cpu.x[0]);
-    const auto stream = W(cpu, 1);
-    const auto address = cpu.x[2];
-    const auto size = cpu.x[3];
-    if (!state) {
-        return Stop(name, "no active command recording");
+    const auto first = W(cpu, 1);
+    const auto count = many ? W(cpu, 2) : 1u;
+    struct Range { std::uint64_t address, size; };
+    std::array<Range, 16> ranges{};
+    if (!state || first >= ranges.size() || count > ranges.size() - first) {
+        return Stop(name, "invalid vertex stream range or recording state");
     }
-    if (stream >= state->recording->streams.size() || address % alignof(DrawVertex) != 0 || !size) {
-        return Stop(name, std::format("invalid vertex stream {} or range {:#x}+{:#x}", stream, address, size));
+    if constexpr (many) {
+        if (count && !biwa_checked_read(&context, cpu.x[3], ranges.data(), count * sizeof(Range))) {
+            return MemoryFault(context, cpu.x[3]);
+        }
+    } else {
+        ranges[0] = {cpu.x[2], cpu.x[3]};
     }
-    const auto buffer = FindBuffer(state->recording->device, address, size);
-    if (!buffer) {
-        return Stop(name, std::format("stream {} range {:#x}+{:#x} lies outside a live buffer", stream, address, size));
+    // Validate the entire batch before changing any binding.
+    auto& recording = *state->recording;
+    VertexRanges validated{};
+    for (unsigned i = 0; i < count; ++i) {
+        const auto [address, size] = ranges[i];
+        if (!size) continue;
+        const auto buffer = FindBuffer(recording.device, address, size);
+        if (!address || !buffer) {
+            return Stop(name, std::format("stream {} range {:#x}+{:#x} lies outside a live buffer",
+                                          first + i, address, size));
+        }
+        validated[i] = {buffer, address, size};
     }
-    if (stream != 0) {
-        failure_.emplace(Errc::kUnsupported, std::format("{}: unsupported vertex stream {} at {:#x}, {} bytes",
-                                                       name, stream, address, size));
-        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    for (unsigned i = 0; i < count; ++i) {
+        recording.vertices[first + i] = validated[i];
+        recording.vertex_writes[first + i] = true;
     }
-    state->recording->vertex_buffer = buffer;
-    state->recording->vertex_address = address;
-    state->recording->vertex_size = size;
     return BIWA_NSO_OK;
 }
 
@@ -3070,14 +3081,14 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     constexpr unsigned instance_arg = indexed ? 6 : 4;
     const auto base_instance = instanced ? W(cpu, instance_arg) : 0;
     const auto instance_count = instanced ? W(cpu, instance_arg + 1) : 1;
-    if (!state || (!state->texture && !state->depth_texture) || !state->recording->vertex_buffer ||
+    if (!state || (!state->texture && !state->depth_texture) ||
         primitive < kTriangles || primitive > kTriangleFan ||
         first > INT32_MAX || count > INT32_MAX || (primitive == kTriangles && count % 3 != 0) ||
         base_instance > INT32_MAX || instance_count > INT32_MAX) {
         return Stop(name, std::format("invalid draw (color {}, depth {}, vertex buffer {}, primitive {:#x}, "
                                       "first {}, count {}, base instance {}, instances {})",
                                       state && state->texture, state && state->depth_texture,
-                                      state && state->recording->vertex_buffer,
+                                      state && state->recording->vertices[0].buffer,
                                       primitive, first, count, base_instance, instance_count));
     }
     if (count == 0 || instance_count == 0) {
@@ -3121,32 +3132,49 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
             return Stop(name, "unsupported blend factor or equation");
         }
     }
-    std::uint32_t last_bytes = sizeof(DrawVertex);
     if (recording.shaders[0] || recording.shaders[1]) {
-        // The current Maxwell translator only consumes attribute zero on stream zero.
-        const auto& attrib = recording.attribs[0];
-        const auto& stream = recording.streams[0];
-        std::optional<VertexFormat> position;
-        switch (attrib.format) {
-            case kRg32fFormat: position = VertexFormat::kRg32f; break;
-            case kRgb32fFormat: position = VertexFormat::kRgb32f; break;
-            case kRgba16fFormat: position = VertexFormat::kRgba16f; break;
+        if (!recording.shaders[0] || !recording.shaders[1]) {
+            return Stop(name, "expected a vertex/fragment pair");
         }
-        last_bytes = attrib.offset + (position ? VertexBytes(*position) : 0);
-        if (!recording.shaders[0] || !recording.shaders[1] || !position || attrib.stream != 0 ||
-            attrib.offset % 4 || stream.stride % 4 || stream.stride < last_bytes || stream.stride > 2048 ||
-            stream.divisor != 0) {
-            return Stop(name, std::format("expected a vertex/fragment pair and RG32F, RGB32F or RGBA16F attribute zero on stream zero "
-                                          "(format {:#x}, stream {}, stride {}, offset {}, divisor {})",
-                                          attrib.format, attrib.stream, stream.stride, attrib.offset, stream.divisor));
+        for (unsigned i = 0; i < recording.attribs.size(); ++i) {
+            const auto a = recording.attribs[i];
+            if (!a.format) continue;
+            const VertexAttribute attribute{a.format, a.stream, a.offset};
+            const auto alignment = attribute.Alignment();
+            if (!alignment || a.stream >= recording.streams.size()) {
+                return Stop(name, std::format("unsupported vertex location {} format {:#x} stream {}",
+                                              i, a.format, a.stream));
+            }
+            const auto stream = recording.streams[a.stream];
+            auto& binding = draw.layout.bindings[a.stream];
+            const auto end = a.offset + attribute.Bytes();
+            if (stream.divisor > 1 || stream.stride > 2048 || stream.stride % alignment ||
+                (recording.vertices[a.stream].address + a.offset) % alignment || a.offset % alignment) {
+                return Stop(name, std::format("invalid vertex location {} stream {} stride {} offset {} divisor {}",
+                                              i, a.stream, stream.stride, a.offset, stream.divisor));
+            }
+            draw.layout.attributes[i] = attribute;
+            binding = {stream.stride, stream.divisor, std::max(binding.end, end)};
         }
-        draw.layout = {stream.stride, attrib.offset, *position};
-    } else if (pipeline_ != FramePipeline::kPositionColor) {
+    } else if (pipeline_ == FramePipeline::kPositionColor) {
+        draw.layout.bindings[0] = {sizeof(DrawVertex), 0, sizeof(DrawVertex)};
+    } else {
         return Stop(name, "no graphics program is bound");
     }
-    const auto offset = std::uint64_t{first} * draw.layout.stride;
+    VertexRanges vertices{};
+    for (unsigned i = 0; i < vertices.size(); ++i) {
+        const auto& binding = draw.layout.bindings[i];
+        if (!binding.end) continue;
+        const auto& range = recording.vertices[i];
+        const auto offset = binding.divisor ? 0 : std::uint64_t{first} * binding.stride;
+        const auto size = binding.Size(indexed ? 1 : count, base_instance, instance_count);
+        if (!range.buffer || offset > range.size || size > range.size - offset || range.address % 4) {
+            return Stop(name, std::format("vertex stream {} needs {} bytes at offset {}, bound {:#x}+{:#x}",
+                                          i, size, offset, range.address, range.size));
+        }
+        vertices[i] = {range.buffer, range.address + offset, range.size - offset};
+    }
     std::optional<IndexRange> indices;
-    auto size = std::uint64_t{count - 1} * draw.layout.stride + last_bytes;
     if constexpr (indexed) {
         const auto type = W(cpu, 2);
         const auto address = cpu.x[4];
@@ -3159,11 +3187,6 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
             return Stop(name, "invalid index buffer range");
         }
         indices = IndexRange{buffer, address, count, std::bit_cast<std::int32_t>(W(cpu, 5)), index_size};
-        size = recording.vertex_size;
-    }
-    if (offset > recording.vertex_size || size > recording.vertex_size - offset ||
-        size > std::numeric_limits<std::size_t>::max()) {
-        return Stop(name, "draw exceeds the bound vertex range");
     }
     std::array<std::vector<SampledBinding>, 2> sampled;
     const auto* texture_pool = FindObject(Object::kTexturePool, state->texture_pool);
@@ -3178,9 +3201,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         }
     }
     recording.commands.emplace_back(DrawRange{
-        state->texture, state->depth_texture, state->target_format, recording.vertex_buffer,
-        recording.vertex_address + offset,
-        static_cast<std::size_t>(size), last_bytes, indices, std::move(draw), recording.shaders,
+        state->texture, state->depth_texture, state->target_format, vertices, indices, std::move(draw), recording.shaders,
         {recording.uniforms[0], recording.uniforms[1]}, std::move(sampled),
     });
     return BIWA_NSO_OK;
@@ -3260,10 +3281,11 @@ BiwaNsoResult NvnFrame::ReadHandles(BiwaNsoContext& context, std::uint64_t devic
 }
 
 void NvnFrame::Recording::ApplyBindings(const Recording& source) {
-    if (source.vertex_buffer) {
-        vertex_buffer = source.vertex_buffer;
-        vertex_address = source.vertex_address;
-        vertex_size = source.vertex_size;
+    for (unsigned i = 0; i < vertices.size(); ++i) {
+        if (source.vertex_writes[i]) {
+            vertices[i] = source.vertices[i];
+            vertex_writes[i] = true;
+        }
     }
     if (source.has_attribs) {
         attribs = source.attribs;
@@ -3594,7 +3616,9 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
             } else {
                 const auto& draw = std::get<DrawRange>(command);
-                const bool dependent = overlaps(storage_dirty, draw.address, draw.bytes) ||
+                const bool dependent = std::ranges::any_of(draw.vertices, [&](const VertexRange& input) {
+                        return input.size && overlaps(storage_dirty, input.address, input.size);
+                    }) ||
                     (draw.indices && overlaps(storage_dirty, draw.indices->address,
                                               std::uint64_t{draw.indices->count} * draw.indices->index_size)) ||
                     std::ranges::any_of(draw.uniforms, [&](const StageUniforms& uniforms) {
@@ -3628,7 +3652,6 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
                 pass->depth = depth;
                 auto submitted = draw.draw;
-                auto bytes = draw.bytes;
                 if (draw.indices) {
                     const auto& index = *draw.indices;
                     const auto offset = vertices.size();
@@ -3652,25 +3675,29 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         }
                         last = std::max(last, static_cast<std::uint32_t>(vertex));
                     }
-                    const auto used = std::uint64_t{last} * submitted.layout.stride + draw.last_vertex_bytes;
-                    if (used > bytes) {
-                        return Stop("nvnQueueSubmitCommands", "indexed draw exceeds the bound vertex range");
-                    }
-                    bytes = static_cast<std::size_t>(used);
                     submitted.vertex_count = last + 1;
                     submitted.indices = FrameIndices{offset, index.count, index.base_vertex, index.index_size};
                 }
-                const auto first = vertices.size();
-                if (bytes > vertices.max_size() - first) {
-                    return Stop("nvnQueueSubmitCommands", "vertex upload size overflows");
-                }
-                vertices.resize(first + bytes);
-                if (!snapshot(draw.address, std::span(vertices).subspan(first, bytes))) {
-                    return MemoryFault(context, draw.address);
+                for (unsigned slot = 0; slot < draw.vertices.size(); ++slot) {
+                    const auto& binding = submitted.layout.bindings[slot];
+                    if (!binding.end) continue;
+                    const auto& input = draw.vertices[slot];
+                    const auto bytes = binding.Size(submitted.vertex_count, submitted.base_instance,
+                                                    submitted.instance_count);
+                    const auto first = vertices.size();
+                    if (bytes > input.size || AlignUp(bytes, 4) > vertices.max_size() - first) {
+                        return Stop("nvnQueueSubmitCommands", std::format("vertex stream {} needs {} bytes, bound {}",
+                                                                         slot, bytes, input.size));
+                    }
+                    vertices.resize(first + AlignUp(bytes, 4));
+                    if (!snapshot(input.address, std::span(vertices).subspan(first, bytes))) {
+                        return MemoryFault(context, input.address);
+                    }
+                    submitted.vertex_offsets[slot] = first;
                 }
                 for (std::size_t i = 0; i < submitted.shaders.size(); ++i) {
                     if (draw.shaders[i]) {
-                        auto shader = CachedShader(*draw.shaders[i]);
+                        auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{});
                         if (!shader) {
                             failure_ = std::move(shader.error()).WithContext("nvnQueueSubmitCommands");
                             return BIWA_NSO_HOST_CALLBACK_FAILED;
@@ -3725,7 +3752,6 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         submitted.shaders[i] = std::move(*shader);
                     }
                 }
-                submitted.vertex_offset = first;
                 draws.push_back(std::move(submitted));
                 ++pass->draw_count;
             }

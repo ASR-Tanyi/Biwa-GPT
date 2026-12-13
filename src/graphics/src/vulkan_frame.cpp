@@ -34,6 +34,38 @@ constexpr auto kDepthAspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCI
 constexpr VkImageSubresourceRange kColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr std::array kColorFormats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
 
+constexpr VkFormat VertexFormat(unsigned format) {
+    constexpr std::array formats{
+        VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UINT,
+        VK_FORMAT_R8_SINT,
+        VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM,
+        VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
+        VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
+        VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UINT,
+        VK_FORMAT_R8G8_SINT,
+        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM,
+        VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT,
+        VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT,
+        VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8_UINT,
+        VK_FORMAT_R8G8B8_SINT,
+        VK_FORMAT_R16G16B16_SFLOAT, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16_SNORM,
+        VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16_SINT,
+        VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT,
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT,
+        VK_FORMAT_R8G8B8A8_SINT,
+        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM,
+        VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT,
+    };
+    if (format && format <= formats.size()) return formats[format - 1];
+    switch (format) {
+        case 0x3d: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case 0x3e: return VK_FORMAT_A2B10G10R10_UINT_PACK32;
+        case 0x69: return VK_FORMAT_A2B10G10R10_SNORM_PACK32;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
 constexpr VkFormat ColorFormat(FrameColorFormat format) {
     switch (format) {
         case FrameColorFormat::kRgba8: return kColorFormats[0];
@@ -2122,21 +2154,26 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
 
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    const VkVertexInputBindingDescription binding{0, draw.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX};
-    VkFormat position = VK_FORMAT_UNDEFINED;
-    switch (draw.layout.position) {
-        case VertexFormat::kRg32f: position = VK_FORMAT_R32G32_SFLOAT; break;
-        case VertexFormat::kRgb32f: position = VK_FORMAT_R32G32B32_SFLOAT; break;
-        case VertexFormat::kRgba16f: position = VK_FORMAT_R16G16B16A16_SFLOAT; break;
+    std::array<VkVertexInputBindingDescription, 16> bindings{};
+    std::array<VkVertexInputAttributeDescription, 16> attributes{};
+    for (unsigned i = 0; i < bindings.size(); ++i) {
+        const auto& binding = draw.layout.bindings[i];
+        if (binding.end) {
+            bindings[vertex_input.vertexBindingDescriptionCount++] = {
+                i, binding.stride, binding.divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+        }
+        if (programmable && draw.shaders[0]->inputs[i] != VertexClass::kDisabled) {
+            const auto& a = draw.layout.attributes[i];
+            attributes[vertex_input.vertexAttributeDescriptionCount++] = {i, a.stream, VertexFormat(a.format), a.offset};
+        }
     }
-    const VkVertexInputAttributeDescription attributes[]{
-        {0, 0, position, draw.layout.position_offset},
-        {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(DrawVertex, color)},
-    };
-    vertex_input.vertexBindingDescriptionCount = 1;
-    vertex_input.pVertexBindingDescriptions = &binding;
-    vertex_input.vertexAttributeDescriptionCount = programmable ? 1 : std::size(attributes);
-    vertex_input.pVertexAttributeDescriptions = attributes;
+    if (!programmable) {
+        attributes[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+        attributes[1] = {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(DrawVertex, color)};
+        vertex_input.vertexAttributeDescriptionCount = 2;
+    }
+    vertex_input.pVertexBindingDescriptions = bindings.data();
+    vertex_input.pVertexAttributeDescriptions = attributes.data();
     VkPipelineInputAssemblyStateCreateInfo assembly{};
     assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2284,8 +2321,11 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
             vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i].layout,
                                      0, 1, &driver_set, std::size(offsets), offsets);
         }
-        const VkDeviceSize buffer_offset = draw.vertex_offset;
-        vk.CmdBindVertexBuffers(commands, 0, 1, &vertex_buffer.buffer, &buffer_offset);
+        for (unsigned slot = 0; slot < draw.layout.bindings.size(); ++slot) {
+            if (!draw.layout.bindings[slot].end) continue;
+            const VkDeviceSize offset = draw.vertex_offsets[slot];
+            vk.CmdBindVertexBuffers(commands, slot, 1, &vertex_buffer.buffer, &offset);
+        }
         if (draw.indices) {
             const auto& indices = *draw.indices;
             const auto type = indices.index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
@@ -2738,21 +2778,41 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                 return Fail(Errc::kInvalidArgument, "invalid Vulkan index upload range");
             }
         }
-        const auto position_bytes = VertexBytes(draw.layout.position);
-        const auto position_end = std::uint64_t{draw.layout.position_offset} + position_bytes;
-        const auto last_bytes = programmable ? position_end : sizeof(DrawVertex);
-        if (!position_bytes || programmable != (draw.shaders[1] != nullptr) ||
-            (!programmable && draw.layout != VertexLayout{}) ||
+        if (programmable != (draw.shaders[1] != nullptr) ||
             (programmable && (draw.shaders[0]->stage != ShaderStage::kVertex ||
                               draw.shaders[1]->stage != ShaderStage::kFragment)) ||
-            draw.layout.stride < last_bytes || draw.layout.stride > limits.maxVertexInputBindingStride ||
-            draw.layout.position_offset > limits.maxVertexInputAttributeOffset ||
-            draw.layout.stride % 4 || draw.layout.position_offset % 4 ||
-            draw.vertex_count == 0 || draw.vertex_offset % 4 || vertices.size() % 4 ||
-            draw.vertex_offset > vertices.size() ||
-            std::uint64_t{draw.vertex_count - 1} * draw.layout.stride + last_bytes >
-                vertices.size() - draw.vertex_offset) {
-            return Fail(Errc::kInvalidArgument, "invalid Vulkan draw layout, shaders, or vertex range");
+            !draw.vertex_count || !draw.instance_count || vertices.size() % 4) {
+            return Fail(Errc::kInvalidArgument, "invalid Vulkan shaders or vertex count");
+        }
+        if (!programmable && (draw.layout.bindings[0].end != sizeof(DrawVertex) ||
+                              draw.layout.bindings[0].stride != sizeof(DrawVertex) || draw.layout.bindings[0].divisor)) {
+            return Fail(Errc::kInvalidArgument, "invalid built-in vertex layout");
+        }
+        for (unsigned slot = 0; slot < draw.layout.bindings.size(); ++slot) {
+            const auto binding = draw.layout.bindings[slot];
+            if (!binding.end) continue;
+            const auto offset = draw.vertex_offsets[slot];
+            if (slot >= limits.maxVertexInputBindings || binding.divisor > 1 ||
+                binding.stride > limits.maxVertexInputBindingStride || offset % 4 || offset > vertices.size() ||
+                binding.Size(draw.vertex_count, draw.base_instance, draw.instance_count) > vertices.size() - offset) {
+                return Failf(Errc::kInvalidArgument, "invalid Vulkan vertex binding {}", slot);
+            }
+        }
+        for (unsigned i = 0; programmable && i < draw.layout.attributes.size(); ++i) {
+            const auto type = draw.shaders[0]->inputs[i];
+            if (type == VertexClass::kDisabled) continue;
+            const auto& a = draw.layout.attributes[i];
+            if (type != a.Class() || a.stream >= draw.layout.bindings.size() ||
+                i >= limits.maxVertexInputAttributes || a.offset > limits.maxVertexInputAttributeOffset ||
+                a.offset + a.Bytes() > draw.layout.bindings[a.stream].end || a.offset % a.Alignment() ||
+                draw.layout.bindings[a.stream].stride % a.Alignment()) {
+                return Failf(Errc::kInvalidArgument, "incompatible Vulkan vertex location {}", i);
+            }
+            VkFormatProperties features{};
+            vk.GetPhysicalDeviceFormatProperties(choice.device, VertexFormat(a.format), &features);
+            if (!(features.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
+                return Failf(Errc::kUnsupported, "device cannot fetch vertex format {:#x} at location {}", a.format, i);
+            }
         }
         for (std::size_t i = 0; i < draw.shaders.size(); ++i) {
             const auto expected = draw.shaders[i] ? draw.shaders[i]->uniform_words.size() : 0;
@@ -3325,7 +3385,8 @@ Result<std::optional<FramePixels>> VulkanFrame::Render(const Rgba8& background,
     if (triangles.size() > UINT32_MAX / 3) {
         return Fail(Errc::kInvalidArgument, "too many vertices in the frame");
     }
-    const FrameDraw draw{.vertex_count = static_cast<std::uint32_t>(triangles.size() * 3)};
+    FrameDraw draw{.vertex_count = static_cast<std::uint32_t>(triangles.size() * 3)};
+    draw.layout.bindings[0] = {sizeof(DrawVertex), 0, sizeof(DrawVertex)};
     const auto draws = triangles.empty() ? std::span<const FrameDraw>{} : std::span(&draw, 1);
     return RenderTexture(0, impl_ ? impl_->default_extent : FrameExtent{}, background, std::as_bytes(triangles), draws,
                          impl_ ? impl_->default_format : FrameColorFormat::kRgba8);

@@ -53,6 +53,10 @@ struct MaxwellUniformWord {
     bool operator==(const MaxwellUniformWord&) const = default;
 };
 
+enum class VertexClass : std::uint8_t { kDisabled, kFloat, kSInt, kUInt };
+using VertexClasses = std::array<VertexClass, 16>;
+inline constexpr VertexClasses kPositionInput{VertexClass::kFloat};
+
 struct MaxwellShader {
     ShaderStage stage;
     std::vector<std::uint32_t> spirv;
@@ -66,6 +70,7 @@ struct MaxwellShader {
     std::array<MaxwellImageAccess, kMaxwellBufferSlots> buffers{};
     std::bitset<kMaxwellSampledSlots> cubes{};
     std::bitset<kMaxwellSampledSlots> sampled_2d{};
+    VertexClasses inputs{};  // Only locations actually read by the shader.
 };
 
 struct DriverConstants {
@@ -84,7 +89,8 @@ Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image);
 // Accepts a Maxwell Shader Program Header followed by scheduled instructions.
 // Reports unsupported stages, instructions, and resource accesses at translation time.
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
-                                       std::span<const std::byte> constants = {});
+                                       std::span<const std::byte> constants = {},
+                                       VertexClasses inputs = kPositionInput);
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

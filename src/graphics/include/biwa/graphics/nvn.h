@@ -291,14 +291,17 @@ class NvnFrame {
         std::uint64_t address;
     };
 
+    struct VertexRange {
+        std::uint64_t buffer = 0;
+        std::uint64_t address = 0;
+        std::uint64_t size = 0;
+    };
+    using VertexRanges = std::array<VertexRange, 16>;
     struct DrawRange {
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
         FrameColorFormat format;
-        std::uint64_t buffer;
-        std::uint64_t address;
-        std::size_t bytes;
-        std::uint32_t last_vertex_bytes;
+        VertexRanges vertices;
         std::optional<IndexRange> indices;
         FrameDraw draw;
         ProgramStages shaders;
@@ -359,9 +362,8 @@ class NvnFrame {
         std::vector<Command> commands;
         // A called recording can set bindings without issuing a draw. Preserve
         // the final writes, distinguishing unbound slots from untouched ones.
-        std::uint64_t vertex_buffer = 0;
-        std::uint64_t vertex_address = 0;
-        std::uint64_t vertex_size = 0;
+        VertexRanges vertices{};
+        std::array<bool, 16> vertex_writes{};
         std::array<VertexAttribState, 16> attribs{};
         std::array<VertexStreamState, 16> streams{};
         ProgramStages shaders{};
@@ -532,7 +534,7 @@ class NvnFrame {
     template <bool extended>
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
-        const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {});
+        const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {});
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
@@ -586,7 +588,7 @@ class NvnFrame {
     BiwaNsoResult RecordColorClear(BiwaNsoContext& context, Recording& recording, std::shared_ptr<Texture> texture,
                                    FrameColorFormat format, std::uint64_t values, std::uint32_t mask,
                                    std::string_view operation);
-    BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool many> BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     enum class DrawKind { kArrays, kArraysInstanced, kElementsBaseVertex, kElementsInstanced };
     template <DrawKind kind> BiwaNsoResult RecordDraw(BiwaCpu& cpu, BiwaNsoContext& context);

@@ -165,7 +165,8 @@ class Translator {
    public:
     Translator(ShaderStage stage, std::span<const std::byte> constants,
                std::optional<MaxwellComputeLayout> compute = {},
-               std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {});
+               std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {},
+               VertexClasses inputs = {});
     Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {});
 
    private:
@@ -232,6 +233,11 @@ class Translator {
     Id next_id_ = 1;
     Words annotations_, declarations_, variables_, entry_, body_;
     Id main_, void_, uint_, int_, float_, vec2_, vec4_, fn_;
+    VertexClasses vertex_classes_{};
+    VertexClasses used_inputs_{};
+    std::array<Id, 16> vertex_inputs_{}, vertex_values_{};
+    Id uint4_ = 0;
+    Id int4_ = 0;
     Id input_ = 0;
     Id input_value_ = 0;
     Id output_ = 0;
@@ -290,7 +296,7 @@ class Translator {
 
 Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
                        std::optional<MaxwellComputeLayout> compute,
-                       std::array<MaxwellImageFormat, kMaxwellImageSlots> formats)
+                       std::array<MaxwellImageFormat, kMaxwellImageSlots> formats, VertexClasses inputs)
     : stage_(stage), bank_one_(constants.first(std::min<std::size_t>(constants.size(), kMaxwellUniformBytes))),
       compute_(compute), image_formats_(formats),
       main_(NewId()), void_(NewId()), uint_(NewId()), int_(NewId()),
@@ -311,15 +317,8 @@ Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
     Emit(declarations_, Op::kTypePointer, {output_ptr, kOutput, vec4_});
     Emit(declarations_, Op::kVariable, {output_ptr, output_, kOutput});
     if (stage_ == ShaderStage::kVertex) {
-        const auto input_ptr = NewId();
-        input_ = NewId();
-        input_value_ = NewId();
-        // Vulkan expands missing vertex components to Z = 0 and W = 1.
-        Emit(declarations_, Op::kTypePointer, {input_ptr, kInput, vec4_});
-        Emit(declarations_, Op::kVariable, {input_ptr, input_, kInput});
-        Emit(annotations_, Op::kDecorate, {input_, kLocation, 0});
+        vertex_classes_ = inputs;
         Emit(annotations_, Op::kDecorate, {output_, kBuiltIn, 0});  // Position
-        Emit(entry_, Op::kLoad, {vec4_, input_value_, input_});
     } else {
         Emit(annotations_, Op::kDecorate, {output_, kLocation, 0});
     }
@@ -549,14 +548,17 @@ Result<Id> Translator::ReadIndexedConstant(unsigned bank, Id offset) {
     }
     if (!indexed_slot_) {
         indexed_slot_ = slot;
-        const auto uvec4 = NewId();
+
         const auto vectors = NewId();
         const auto block = NewId();
         const auto block_ptr = NewId();
         indexed_word_ptr_ = NewId();
         indexed_buffer_ = NewId();
-        Emit(declarations_, Op::kTypeVector, {uvec4, uint_, 4});
-        Emit(declarations_, Op::kTypeArray, {vectors, uvec4, Constant(kMaxwellUniformBytes / 16)});
+        if (!uint4_) {
+            uint4_ = NewId();
+            Emit(declarations_, Op::kTypeVector, {uint4_, uint_, 4});
+        }
+        Emit(declarations_, Op::kTypeArray, {vectors, uint4_, Constant(kMaxwellUniformBytes / 16)});
         Emit(declarations_, Op::kTypeStruct, {block, vectors});
         Emit(declarations_, Op::kTypePointer, {block_ptr, kUniform, block});
         Emit(declarations_, Op::kTypePointer, {indexed_word_ptr_, kUniform, uint_});
@@ -2023,16 +2025,39 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         const auto address = (word >> 20) & 0x3ff;
         const auto count = 1 + ((word >> 47) & 3);
         const auto start = load ? 0x80u : 0x70u;
-        const auto end = load ? 0x90u : 0x80u + 4 * kMaxwellVaryingComponents;
+        const auto end = load ? 0x180u : 0x80u + 4 * kMaxwellVaryingComponents;
         if (address < start || address % 4 || address + count * 4 > end || reg + count - 1 > kZeroRegister) {
             return Failf(Errc::kUnsupported, "unsupported Maxwell vertex attribute range at 0x{:x}", address);
         }
         for (unsigned i = 0; i < count; ++i) {
             const auto component = static_cast<std::uint32_t>((address - start) / 4 + i);
             if (load) {
+                const auto location = component / 4;
+                const auto type = vertex_classes_[location];
+                if (type == VertexClass::kDisabled) {
+                    return Failf(Errc::kUnsupported, "Maxwell ALD reads disabled vertex location {}", location);
+                }
+                const auto scalar = type == VertexClass::kFloat ? float_ : type == VertexClass::kUInt ? uint_ : int_;
+                auto& vector = type == VertexClass::kFloat ? vec4_ : type == VertexClass::kUInt ? uint4_ : int4_;
+                auto& variable = vertex_inputs_[location];
+                auto& loaded = vertex_values_[location];
+                if (!variable) {
+                    if (!vector) {
+                        vector = NewId();
+                        Emit(declarations_, Op::kTypeVector, {vector, scalar, 4});
+                    }
+                    const auto pointer = NewId();
+                    variable = NewId();
+                    loaded = NewId();
+                    used_inputs_[location] = type;
+                    Emit(declarations_, Op::kTypePointer, {pointer, kInput, vector});
+                    Emit(declarations_, Op::kVariable, {pointer, variable, kInput});
+                    Emit(annotations_, Op::kDecorate, {variable, kLocation, location});
+                    Emit(entry_, Op::kLoad, {vector, loaded, variable});
+                }
                 const auto value = NewId();
-                Emit(body_, Op::kCompositeExtract, {float_, value, input_value_, component});
-                WriteRegister(reg + i, Bitcast(uint_, value));
+                Emit(body_, Op::kCompositeExtract, {scalar, value, loaded, component % 4});
+                WriteRegister(reg + i, scalar == uint_ ? value : Bitcast(uint_, value));
             } else {
                 const auto value = ReadRegister(reg + i);
                 if (value == 0) {
@@ -2301,6 +2326,9 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
             interfaces.push_back(input);
         }
     }
+    for (auto variable : vertex_inputs_) {
+        if (variable) interfaces.push_back(variable);
+    }
     if (input_) {
         interfaces.push_back(input_);
     }
@@ -2325,7 +2353,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     spirv.insert(spirv.end(), entry_.begin(), entry_.end());
     spirv.insert(spirv.end(), body_.begin(), body_.end());
     return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
-                         std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_};
+                         std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, used_inputs_};
 }
 
 }  // namespace
@@ -2346,7 +2374,8 @@ Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image) {
     return Failf(Errc::kUnsupported, "unsupported Maxwell header type {} for stage {}", type, stage);
 }
 
-Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants) {
+Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants,
+                                       VertexClasses inputs) {
     auto stage = ReadMaxwellStage(image);
     if (!stage) {
         return std::unexpected(std::move(stage.error()));
@@ -2355,7 +2384,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
         (Read<std::uint32_t>(image, 0x48) != 0xf || Read<std::uint32_t>(image, 0x4c) != 0)) {
         return Fail(Errc::kUnsupported, "expected a single RGBA Maxwell fragment output");
     }
-    return Translator(*stage, constants).Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize));
+    return Translator(*stage, constants, {}, {}, inputs).Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize));
 }
 
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

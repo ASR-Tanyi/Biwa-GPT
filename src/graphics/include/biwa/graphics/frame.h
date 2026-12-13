@@ -43,22 +43,54 @@ static_assert(sizeof(DrawTriangle) == 3 * sizeof(DrawVertex));
 
 using GraphicsShaders = std::array<std::shared_ptr<const MaxwellShader>, 2>;
 
-enum class VertexFormat { kRg32f, kRgb32f, kRgba16f };
+// NVN formats 1..48 contain the same twelve scalar encodings for R, RG,
+// RGB and RGBA. Packed formats have their own alignment and numeric class.
+struct VertexAttribute {
+    std::uint8_t format = 0;
+    std::uint8_t stream = 0;
+    std::uint16_t offset = 0;
+    bool operator==(const VertexAttribute&) const = default;
 
-constexpr unsigned VertexBytes(VertexFormat format) {
-    switch (format) {
-        case VertexFormat::kRg32f:
-        case VertexFormat::kRgba16f: return 8;
-        case VertexFormat::kRgb32f: return 12;
+    constexpr unsigned Alignment() const {
+        if (format == 0x3d || format == 0x3e || format == 0x69) return 4;
+        if (!format || format > 48) return 0;
+        const unsigned scalar = (format - 1) % 12;
+        return scalar < 4 ? 1 : scalar < 9 ? 2 : 4;
     }
-    return 0;
-}
+    constexpr unsigned Bytes() const {
+        return format > 48 ? Alignment() : Alignment() * (1 + (format - 1) / 12);
+    }
+    constexpr VertexClass Class() const {
+        if (!Alignment()) return VertexClass::kDisabled;
+        if (format > 48) return format == 0x3e ? VertexClass::kUInt : VertexClass::kFloat;
+        switch ((format - 1) % 12) {
+            case 2: case 7: case 10: return VertexClass::kUInt;
+            case 3: case 8: case 11: return VertexClass::kSInt;
+            default: return VertexClass::kFloat;
+        }
+    }
+};
+
+struct VertexBinding {
+    std::uint32_t stride = 0;
+    std::uint32_t divisor = 0;
+    std::uint32_t end = 0;
+    bool operator==(const VertexBinding&) const = default;
+    std::uint64_t Size(unsigned vertices, unsigned base, unsigned instances) const {
+        const auto count = divisor ? std::uint64_t{base} + instances : vertices;
+        return count && end ? (count - 1) * stride + end : 0;
+    }
+};
 
 struct VertexLayout {
-    std::uint32_t stride = sizeof(DrawVertex);
-    std::uint32_t position_offset = 0;
-    VertexFormat position = VertexFormat::kRg32f;
+    std::array<VertexAttribute, 16> attributes{};
+    std::array<VertexBinding, 16> bindings{};
     bool operator==(const VertexLayout&) const = default;
+    VertexClasses Classes() const {
+        VertexClasses result{};
+        for (unsigned i = 0; i < result.size(); ++i) result[i] = attributes[i].Class();
+        return result;
+    }
 };
 
 struct FrameRect {
@@ -146,7 +178,7 @@ struct FrameSampledTexture {
 struct FrameDraw {
     GraphicsShaders shaders;
     VertexLayout layout;
-    std::size_t vertex_offset = 0;
+    std::array<std::size_t, 16> vertex_offsets{};
     std::uint32_t vertex_count = 0;
     std::uint32_t base_instance = 0;
     std::uint32_t instance_count = 1;

@@ -444,10 +444,9 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices + 4, triangle_bytes}) !=
             BIWA_NSO_HOST_CALLBACK_FAILED ||
         !nvn.failure() || nvn.failure()->code() != biwa::Errc::kInvalidArgument ||
-        call("nvnCommandBufferBindVertexBuffer", {kCommand, 1, vertices, triangle_bytes}) !=
-            BIWA_NSO_HOST_CALLBACK_FAILED ||
-        !nvn.failure() || nvn.failure()->code() != biwa::Errc::kUnsupported ||
-        nvn.failure()->message().find("unsupported vertex stream 1 at ") == std::string::npos ||
+        call("nvnCommandBufferBindVertexBuffer", {kCommand, 1, vertices, triangle_bytes}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferBindVertexBuffer", {kCommand, 1, 0, 0}) != BIWA_NSO_OK ||
+        call("nvnCommandBufferBindVertexBuffers", {kCommand, 15, 2, 0}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
         call("nvnCommandBufferBindVertexBuffer", {kCommand, 0, vertices, triangle_bytes}) != BIWA_NSO_OK ||
         call("nvnCommandBufferDrawArrays", {kCommand, 4, 1, 3}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
         call("nvnBufferFinalize", {kBuffer}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
@@ -1101,6 +1100,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnCommandBufferInitialize", {secondary, kDevice})) {
         return false;
     }
+    bool sparse = false;
+    constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     const auto run = [&](unsigned texture_id, bool clear_gpu) {
         // Exercise both a complete secondary draw and a setup-only secondary.
         // In the latter case the fragment stage and render target belong to the caller.
@@ -1114,9 +1115,11 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, 0, 0}) ||
             !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
-            !call("nvnCommandBufferBindVertexAttribState", {secondary, 1, attrib}) ||
-            !call("nvnCommandBufferBindVertexStreamState", {secondary, 1, stream}) ||
-            !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)}) ||
+            !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? 8u : 1u, sparse ? inputs : attrib}) ||
+            !call("nvnCommandBufferBindVertexStreamState", {secondary, sparse ? 2u : 1u, sparse ? bindings : stream}) ||
+            (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)})) ||
+            (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
+                        !call("nvnCommandBufferBindVertexBuffer", {secondary, 1, vertices + 24, 8}))) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
             return false;
         }
@@ -1131,7 +1134,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
             !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
-            (clear_gpu && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
+            (clear_gpu && !sparse && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
+            (sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
         }
@@ -1286,6 +1290,32 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (std::abs(ar - (unorm ? 128 : 55)) > 1 || std::abs(ag - (unorm ? 64 : 13)) > 1 ||
             std::abs(ab - (unorm ? 32 : 4)) > 1 || aa != 255) {
             std::cerr << "Unexpected ASTC mip sample for format " << format << '\n';
+            return false;
+        }
+    }
+    // Sparse ALD location 7 replaces W with the raw bits from stream 1.
+    // Base instance 1 selects W=1. The parent's second stream points at W=0
+    // until CallCommands replaces it, leaving stream 0 intact.
+    sparse = true;
+    constexpr std::array<std::uint64_t, 8> sparse_code{
+        0, 0xefd9ff800807ff00, 0xefd87f800f07ff03, 0xeff1ff800707ff00, 0, 0xe30000000007000f, 0, 0};
+    constexpr std::array<float, 9> xy{-1, -1, 3, -1, -1, 3, 0, 1, 0};
+    constexpr std::array<std::uint64_t, 4> buffers{vertices, 24, vertices + 28, 8};
+    constexpr std::array<std::uint32_t, 4> streams{8, 0, 4, 1};
+    std::array<std::uint32_t, 8> attrs{0x16};
+    if (!write_stage(vertex, vertex_header, sparse_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !Write(&memory, vertices, xy.data(), sizeof(xy)) ||
+        !Write(&memory, bindings, streams.data(), sizeof(streams)) ||
+        !Write(&memory, ranges, buffers.data(), sizeof(buffers))) {
+        return false;
+    }
+    for (auto format : {0x0bu, 0x0cu, 0x0au}) {  // R32UI, R32I, R32F with identical shader bytes.
+        attrs[7] = 0x100 | format;
+        if (!Write(&memory, inputs, attrs.data(), sizeof(attrs)) || !run(257, true) ||
+            !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+            std::cerr << "Sparse instanced vertex input lost stream, numeric type or W\n";
             return false;
         }
     }
