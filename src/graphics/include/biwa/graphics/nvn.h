@@ -536,7 +536,8 @@ class NvnFrame {
     template <bool extended>
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
-        const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {});
+        const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {},
+        std::span<const MaxwellSelector> selectors = {});
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
@@ -614,6 +615,7 @@ class NvnFrame {
         std::shared_ptr<const MaxwellShader> shader;
         std::uint64_t last_use;
     };
+    std::map<std::pair<Sha256Digest, VertexClasses>, std::vector<MaxwellUniformWord>> selector_plans_;
     std::map<Sha256Digest, CachedStage> shader_cache_;
     std::uint64_t shader_use_ = 0;
     std::size_t shader_cache_bytes_ = 0;

@@ -100,6 +100,128 @@ constexpr auto kSourceB = Field(20, 8);
 constexpr auto kCbufOperand = Field(20, 19);
 constexpr auto kImmediate = kCbufOperand | Field(56, 1);
 constexpr unsigned kFirstApplicationBank = 3;
+// A specialization proof never crosses a block boundary. Only an integer
+// comparison or a small, statically bounded table may consume a selector.
+struct SelectorEdge {
+    Pc pc;
+    MaxwellUniformWord word;
+    std::optional<MaxwellUniformWord> zero_test;
+    unsigned literal;
+    bool table;
+};
+
+std::optional<SelectorEdge> SelectorAt(const Graph& graph, Pc pc, const Instruction& node) {
+    auto cursor = pc;
+    const auto previous = [&]() -> std::uint64_t {
+        if (graph.leaders.contains(cursor)) return 0;
+        cursor = Previous(cursor);
+        return graph.instructions.at(cursor).word;
+    };
+    const auto location = [](std::uint64_t w) -> std::optional<MaxwellUniformWord> {
+        const auto slot = unsigned((w >> 34) & 31) - kFirstApplicationBank;
+        if (slot >= kMaxwellUniformSlots) return {};
+        return MaxwellUniformWord{slot, unsigned(w >> 20 & 0x3fff) * 4};
+    };
+    const auto move = [&](unsigned reg) -> std::optional<MaxwellUniformWord> {
+        const auto w = previous();
+        if (reg == 255 || !Matches(w, 0x4c98078000070000ull | reg, kCbufOperand)) return {};
+        return location(w);
+    };
+    const auto pred = Predicate(node.word);
+    if (node.flow == Flow::kIndirect && pred == kAlways) {
+        const auto& targets = graph.indirect_targets.at(pc);
+        if (targets.size() < 2 || targets.size() > 16) return {};
+        // MOV cN; [IADD32I -1]; IMNMX.U32; SHL 2; LDC c1; BRX
+        const auto w = previous();
+        const auto load = DecodeConstantLoad(w);
+        if (!load || load->bank != 1 || load->words != 1 || Destination(w) != SourceA(node.word)) return {};
+        const auto shl = previous();
+        const auto clamp = previous();
+        if (!IsImmediateShiftLeft(shl) || Destination(shl) != SourceA(w) || SourceA(w) == 255 ||
+            ((shl >> 20) & 0x7ffff) != 2 || !IsUnsignedImmediateMin(clamp) ||
+            Destination(clamp) != SourceA(shl) || SourceA(shl) == 255 ||
+            ((clamp >> 20) & 0x7ffff) != targets.size() - 1 || SourceA(clamp) == 255) return {};
+        const auto start = cursor;
+        const auto add = previous();
+        const bool decrement = Matches(add, 0x1c0ffffffff70000ull | SourceA(clamp), kSourceA);
+        if (!decrement) cursor = start;
+        if (auto key = move(decrement ? SourceA(add) : SourceA(clamp))) {
+            return SelectorEdge{pc, *key, {}, unsigned(decrement), true};
+        }
+    } else if (node.flow == Flow::kJump && pred != kAlways && node.word >> 48 == 0xe240) {
+        auto flag = pred & 7;
+        auto cmp = previous();
+        std::optional<MaxwellUniformWord> zero;
+        // Optional ISETP.EQ.OR PT-destination, RZ, cN, Pn.
+        if (Matches(cmp, 0x4b6420000007ff07ull | (flag << 3), kCbufOperand | Field(39, 3) | Field(48, 1))) {
+            zero = location(cmp);
+            flag = (cmp >> 39) & 7;
+            if (!zero || flag == 7) return {};
+            cmp = previous();
+        }
+        if (Matches(cmp, 0x3664038000070007ull | (flag << 3), kSourceA | Field(20, 4) | Field(48, 1))) {
+            if (auto key = move(SourceA(cmp))) return SelectorEdge{pc, *key, zero, unsigned(cmp >> 20 & 15), false};
+        }
+    }
+    return {};
+}
+
+std::set<Pc> Reachable(const Graph& graph, Pc start) {
+    std::set<Pc> seen;
+    std::vector<Pc> pending{start};
+    while (!pending.empty()) {
+        auto pc = pending.back();
+        pending.pop_back();
+        if (pc == kExit || !seen.insert(pc).second) continue;
+        const auto& node = graph.instructions.at(pc);
+        if (node.flow == Flow::kIndirect) {
+            const auto& targets = graph.indirect_targets.at(pc);
+            pending.insert(pending.end(), targets.begin(), targets.end());
+        } else if (node.flow == Flow::kJump) {
+            pending.push_back(node.taken);
+        }
+        if (node.flow == Flow::kInstruction || node.flow == Flow::kSsy || Predicate(node.word) != kAlways) {
+            pending.push_back(node.next);
+        }
+    }
+    return seen;
+}
+
+void Specialize(Graph& graph, std::span<const MaxwellSelector> selectors) {
+    const auto read = [&](MaxwellUniformWord word) -> std::optional<unsigned> {
+        const auto it = std::ranges::find(selectors, word, &MaxwellSelector::word);
+        if (it == selectors.end() || it->value > 15) return {};
+        return it->value;
+    };
+    for (auto& [pc, node] : graph.instructions) {
+        const auto edge = SelectorAt(graph, pc, node);
+        if (!edge) continue;
+        auto value = read(edge->word);
+        if (!value) continue;
+        if (edge->table) {
+            const auto& targets = graph.indirect_targets.at(pc);
+            node.taken = targets[std::min<std::size_t>(*value - edge->literal, targets.size() - 1)];
+        } else {
+            bool match = *value == edge->literal;
+            if (edge->zero_test) {
+                auto second = read(*edge->zero_test);
+                if (!second) continue;
+                match |= *second == 0;
+            }
+            if (match == bool(Predicate(node.word) & 8)) node.taken = node.next;
+        }
+        node.flow = Flow::kJump;
+        node.word = (node.word & ~kPredicate) | (kAlways << 16);
+        graph.dispatch = true;
+    }
+    const auto live = Reachable(graph, kEntry);
+    std::erase_if(graph.instructions, [&](const auto& x) { return !live.contains(x.first); });
+    std::erase_if(graph.leaders, [&](Pc pc) { return !live.contains(pc); });
+    std::erase_if(graph.indirect_targets, [&](const auto& x) {
+        return !live.contains(x.first) || graph.instructions.at(x.first).flow != Flow::kIndirect;
+    });
+}
+
 constexpr unsigned kImageHandleBase = 0x120;
 
 constexpr std::string_view StageName(ShaderStage stage) {
@@ -169,7 +291,8 @@ class Translator {
                std::optional<MaxwellComputeLayout> compute = {},
                std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {},
                VertexClasses inputs = {});
-    Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {});
+    Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {},
+                              std::span<const MaxwellSelector> selectors = {});
 
    private:
     Status LowerInstruction(std::uint64_t word);
@@ -2302,7 +2425,8 @@ Status Translator::StoreGraphicsOutput() {
     return {};
 }
 
-Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span<const std::byte> header) {
+Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span<const std::byte> header,
+                                       std::span<const MaxwellSelector> selectors) {
     if (code.size() > UINT32_MAX - 32) {
         return Fail(Errc::kCorrupt, "Maxwell code span exceeds 32-bit addressing");
     }
@@ -2313,6 +2437,12 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     if (!graph) {
         return std::unexpected(std::move(graph.error()).WithContext(
             std::format("Maxwell {} CFG", StageName(stage_))));
+    }
+    if (!selectors.empty()) {
+        if (stage_ != ShaderStage::kVertex || selectors.size() > kMaxwellSelectorLimit) {
+            return Fail(Errc::kInvalidArgument, "invalid Maxwell vertex specialization");
+        }
+        Specialize(*graph, selectors);
     }
     if (std::ranges::any_of(graph->instructions, [](const auto& item) {
             return IsGlobalAccess(item.second.word);
@@ -2399,8 +2529,50 @@ Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image) {
     return Failf(Errc::kUnsupported, "unsupported Maxwell header type {} for stage {}", type, stage);
 }
 
+std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image,
+    std::span<const std::byte> constants, VertexClasses inputs) {
+    if (ReadMaxwellStage(image) != ShaderStage::kVertex || image.size() > UINT32_MAX - 32) return {};
+    auto graph = BuildGraph(image.subspan(kMaxwellHeaderSize), constants.first(std::min<std::size_t>(
+        constants.size(), kMaxwellUniformBytes)));
+    if (!graph) return {}; // Normal translation will report the CFG error.
+    std::set<Pc> ambiguous;
+    for (const auto& [pc, node] : graph->instructions) {
+        auto w = node.word;
+        if (Predicate(w) == kNever || !Matches(w, 0xefd87f800000ff00ull,
+            kPredicate | kDestination | Field(20, 10) | Field(47, 2))) continue;
+        const auto address = unsigned(w >> 20 & 1023);
+        for (unsigned i = 0; i <= ((w >> 47) & 3); ++i) {
+            const auto loc = (address + i * 4 - 0x80) / 16;
+            if (loc < inputs.size() && inputs[loc] == VertexClass::kDisabled) ambiguous.insert(pc);
+        }
+    }
+    if (ambiguous.empty()) return {};
+    std::vector<MaxwellUniformWord> result;
+    unsigned budget = 32;
+    for (const auto& [pc, node] : graph->instructions) {
+        const auto edge = SelectorAt(*graph, pc, node);
+        if (!edge) continue;
+        // Ignore branches whose successors all reach the same disabled loads.
+        auto successors = edge->table ? graph->indirect_targets.at(pc) : std::vector<Pc>{node.next, node.taken};
+        if (successors.size() > budget) break;
+        budget -= unsigned(successors.size());
+        const auto first = Reachable(*graph, successors.front());
+        if (std::ranges::none_of(std::span(successors).subspan(1), [&](Pc target) {
+            const auto other = Reachable(*graph, target);
+            return std::ranges::any_of(ambiguous, [&](Pc load) { return first.contains(load) != other.contains(load); });
+        })) continue;
+        const auto add = [&](MaxwellUniformWord word) {
+            if (std::ranges::find(result, word) == result.end()) result.push_back(word);
+        };
+        add(edge->word);
+        if (edge->zero_test) add(*edge->zero_test);
+        if (result.size() > kMaxwellSelectorLimit) return {};
+    }
+    return result;
+}
+
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants,
-                                       VertexClasses inputs) {
+                                       VertexClasses inputs, std::span<const MaxwellSelector> selectors) {
     auto stage = ReadMaxwellStage(image);
     if (!stage) {
         return std::unexpected(std::move(stage.error()));
@@ -2409,7 +2581,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
         (Read<std::uint32_t>(image, 0x48) != 0xf || Read<std::uint32_t>(image, 0x4c) != 0)) {
         return Fail(Errc::kUnsupported, "expected a single RGBA Maxwell fragment output");
     }
-    return Translator(*stage, constants, {}, {}, inputs).Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize));
+    return Translator(*stage, constants, {}, {}, inputs).Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors);
 }
 
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

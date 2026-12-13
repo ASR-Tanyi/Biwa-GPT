@@ -89,11 +89,22 @@ inline constexpr std::uint32_t kMaxwellZeroToOneDepthSpecId = 0;
 // Identifies a supported graphics stage from its header without translating its code.
 Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image);
 
+inline constexpr unsigned kMaxwellSelectorLimit = 2;
+struct MaxwellSelector {
+    MaxwellUniformWord word;
+    std::uint32_t value;
+};
+
+// Only integer selectors that distinguish paths to disabled vertex inputs.
+std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image,
+    std::span<const std::byte> constants, VertexClasses inputs);
+
 // Accepts a Maxwell Shader Program Header followed by scheduled instructions.
 // Reports unsupported stages, instructions, and resource accesses at translation time.
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        std::span<const std::byte> constants = {},
-                                       VertexClasses inputs = kPositionInput);
+                                       VertexClasses inputs = kPositionInput,
+                                       std::span<const MaxwellSelector> selectors = {});
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

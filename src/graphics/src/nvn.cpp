@@ -1822,13 +1822,18 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 }
 
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
-    const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs) {
+    const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs,
+    std::span<const MaxwellSelector> selectors) {
     auto digest = source.digest;
-    if (source.compute || inputs != VertexClasses{}) {
+    if (source.compute || inputs != VertexClasses{} || !selectors.empty()) {
         Sha256 key;
         key.Update(std::as_bytes(std::span(digest)));
         key.Update(std::as_bytes(std::span(formats)));
         key.Update(std::as_bytes(std::span(inputs)));
+        for (const auto& selector : selectors) {
+            const std::array item{selector.word.slot, selector.word.offset, selector.value};
+            key.Update(std::as_bytes(std::span(item)));
+        }
         digest = key.Finish();
     }
     if (const auto it = shader_cache_.find(digest); it != shader_cache_.end()) {
@@ -1839,7 +1844,7 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     const auto code = image.first(source.code_size);
     const auto constants = image.subspan(source.code_size);
     auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
-                                     : TranslateMaxwell(code, constants, inputs);
+                                     : TranslateMaxwell(code, constants, inputs, selectors);
     if (!translated) {
         return std::unexpected(std::move(translated).error());
     }
@@ -3673,6 +3678,39 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
             } else {
                 const auto& draw = std::get<DrawRange>(command);
+                // Resolve against this invocation's inherited bindings, before a
+                // dependent submit can erase the pending GPU writer ranges.
+                std::array<MaxwellSelector, kMaxwellSelectorLimit> selection{};
+                std::size_t selected = 0;
+                if (const auto& vertex = draw.shaders[0]) {
+                    const auto inputs = draw.draw.layout.Classes();
+                    const auto key = std::pair{vertex->digest, inputs};
+                    if (selector_plans_.size() >= 256 && !selector_plans_.contains(key)) selector_plans_.clear();
+                    auto [plan, fresh] = selector_plans_.try_emplace(key);
+                    if (fresh) {
+                        const auto image = std::span(vertex->image);
+                        plan->second = VertexSelectors(image.first(vertex->code_size), image.subspan(vertex->code_size), inputs);
+                    }
+                    for (const auto word : plan->second) {
+                        const auto& range = draw.uniforms[0][word.slot];
+                        const auto address = range.address + word.offset;
+                        if (word.offset + 4 > range.size || overlaps(storage_dirty, address, 4)) {
+                            return Stop("nvnQueueSubmitCommands", std::format(
+                                "vertex selector UBO {}+{:#x} is {}", word.slot, word.offset,
+                                word.offset + 4 > range.size ? "unbound or truncated" : "pending GPU write"));
+                        }
+                        auto& selector = selection[selected++];
+                        selector.word = word;
+                        if (!snapshot(address, std::as_writable_bytes(std::span(&selector.value, 1)))) {
+                            return MemoryFault(context, address);
+                        }
+                        if (selector.value > 15) {
+                            return Stop("nvnQueueSubmitCommands", std::format(
+                                "vertex selector UBO {}+{:#x} exceeds discrete range 0..15", word.slot, word.offset));
+                        }
+                    }
+                }
+                const auto selectors = std::span(selection).first(selected);
                 const bool dependent = std::ranges::any_of(draw.vertices, [&](const VertexRange& input) {
                         return input.size && overlaps(storage_dirty, input.address, input.size);
                     }) ||
@@ -3754,7 +3792,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
                 for (std::size_t i = 0; i < submitted.shaders.size(); ++i) {
                     if (draw.shaders[i]) {
-                        auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{});
+                        auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
+                                                   selectors.first(i == 0 ? selected : 0));
                         if (!shader) {
                             failure_ = std::move(shader.error()).WithContext("nvnQueueSubmitCommands");
                             return BIWA_NSO_HOST_CALLBACK_FAILED;
@@ -3777,6 +3816,13 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         values.resize(words.size());
                         for (std::size_t j = 0; j < words.size(); ++j) {
                             const auto& word = words[j];
+                            if (i == 0) {
+                                const auto it = std::ranges::find(selectors, word, &MaxwellSelector::word);
+                                if (it != selectors.end()) {
+                                    values[j] = it->value;
+                                    continue;
+                                }
+                            }
                             const auto& range = draw.uniforms[i][word.slot];
                             if (word.offset + sizeof(values[j]) <= range.size) {
                                 const auto address = range.address + word.offset;

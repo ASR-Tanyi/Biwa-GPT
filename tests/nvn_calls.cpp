@@ -1064,7 +1064,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnProgramSetShaders", {program, 2, data}) ||
         !call("nvnBufferBuilderSetDefaults", {buffer_builder}) ||
         !call("nvnBufferBuilderSetDevice", {buffer_builder, kDevice}) ||
-        !call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, 0x3000, sizeof(triangle)}) ||
+        !call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, 0x3000, 0x200}) ||
         !call("nvnBufferInitialize", {kBuffer, buffer_builder}) ||
         !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
         !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
@@ -1103,6 +1103,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool sparse = false;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false;
+    std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
     const auto run = [&](unsigned texture_id, bool clear_gpu) {
         // Exercise both a complete secondary draw and a setup-only secondary.
@@ -1122,6 +1123,9 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)})) ||
             (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
                         !call("nvnCommandBufferBindVertexBuffer", {secondary, 1, vertices + 24, 8}))) ||
+            (permutation && (!Write(&memory, data + 0xd8, &permutation, 4) ||
+                !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 9, vertices + 256, 4}) ||
+                !call("nvnCommandBufferUpdateUniformBuffer", {secondary, vertices + 256, 4, 0, 4, data + 0xd8}))) ||
             (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
                               !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
@@ -1323,6 +1327,28 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // The secondary supplies both the selector binding and its inline update.
+    // Guest memory starts at 2 (disabled location 8). Value 1 keeps W=1,
+    // value 3 sets W=0. Replaying 1 exercises both shader and pipeline caches.
+    constexpr std::array<std::uint64_t, 16> variants{
+        0, 0xefd9ff800807ff00, 0x4c9807b000070004, 0x3665038000170407,
+        0, 0xe24000000400000f, 0x4c9807b000070004, 0x3665038000270407,
+        0, 0xe24000000180000f, 0x010000000007f003, 0xe24000000107000f,
+        0, 0xefd87f801007ff03, 0xeff1ff800707ff00, 0xe30000000007000f};
+    constexpr std::uint32_t stale = 2;
+    if (!write_stage(vertex, vertex_header, variants) ||
+        !Write(&memory, vertices + 256, &stale, 4) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data})) return false;
+    for (auto value : {1u, 3u, 1u}) {
+        permutation = value;
+        if (!run(257, true) || !nvn.pixels() ||
+            (nvn.pixels()->center == biwa::graphics::Rgba8{0, 255, 0, 255}) != (value == 1)) {
+            std::cerr << "Stale draw selector or cached vertex permutation " << value << '\n';
+            return false;
+        }
+    }
+    permutation = 0;
     // Scale an indexed UBO word by four using both halves of XMAD, then
     // subtract 0x40000. Only the correct byte offset gives clip W = 1.
     constexpr std::array<std::uint64_t, 16> global_code{

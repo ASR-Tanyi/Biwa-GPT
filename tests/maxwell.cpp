@@ -112,6 +112,48 @@ bool CheckForwardBranch(std::span<const std::byte> header) {
     return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
 }
 
+bool CheckSelector(std::span<const std::byte> header) {
+    using namespace biwa::graphics;
+    // c12[0] selects a one-based index into two c1 displacements.
+    constexpr std::array<std::uint64_t, 16> code{
+        0, 0x4c9807b000070000, 0x1c0ffffffff70000, 0x3820038000170000,
+        0, 0x3848000000270000, 0xef94001000070000, 0xe25000000007000f,
+        0, 0xefd9ff800807ff00, 0xeff1ff800707ff00, 0xe30000000007000f,
+        0, 0xefd87f801047ff03, 0xeff07f8007c7ff03, 0xe30000000007000f};
+    std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
+    std::memcpy(image.data(), header.data(), kMaxwellHeaderSize);
+    std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+    constexpr std::array<std::uint32_t, 2> offsets{8, 40};
+    const auto constants = std::as_bytes(std::span(offsets));
+    const auto plan = VertexSelectors(image, constants, kPositionInput);
+    if (plan != std::vector<MaxwellUniformWord>{{9, 0}}) return false;
+    auto inputs = kPositionInput;
+    inputs[8] = VertexClass::kFloat;
+    if (!VertexSelectors(image, constants, inputs).empty()) return false;
+    std::array selectors{MaxwellSelector{plan.front(), 1}};
+    auto valid = TranslateMaxwell(image, constants, kPositionInput, selectors);
+    selectors[0].value = 2;
+    auto invalid = TranslateMaxwell(image, constants, kPositionInput, selectors);
+    if (!valid || invalid || invalid.error().message().find("disabled vertex location 8") == std::string::npos) {
+        return false;
+    }
+    // Either selector can skip the disabled load. Never fold a predicate
+    // whose second input or reaching definition is unknown.
+    constexpr std::array<std::uint64_t, 12> guarded{
+        0, 0x4c9807b000170000, 0x3665038000170007, 0x4b6520300007ff0f,
+        0, 0xe24000000281000f, 0xefd9ff800807ff00, 0xeff1ff800707ff00,
+        0, 0xefd87f801047ff03, 0xeff07f8007c7ff03, 0xe30000000007000f};
+    std::memcpy(image.data() + kMaxwellHeaderSize, guarded.data(), sizeof(guarded));
+    const auto pair = VertexSelectors(image, {}, kPositionInput);
+    if (pair != std::vector<MaxwellUniformWord>{{9, 4}, {9, 0}}) return false;
+    std::array values{MaxwellSelector{pair[0], 1}, MaxwellSelector{pair[1], 2}};
+    if (!TranslateMaxwell(image, {}, kPositionInput, values)) return false;
+    values[0].value = 0;
+    if (TranslateMaxwell(image, {}, kPositionInput, values)) return false;
+    values[1].value = 0;
+    return TranslateMaxwell(image, {}, kPositionInput, values).has_value();
+}
+
 bool CheckGuardedTable(std::span<const std::byte> header) {
     constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
     const auto branch = [](std::uint64_t opcode, int from, int to) {
@@ -261,7 +303,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     if (stage == ShaderStage::kVertex) {
         // The BRX table must contain every reachable entry. Its dispatcher uses OpLoopMerge and OpSwitch.
         if (TranslateMaxwell(bytes, constants.first(4)) || !HasOpcode(shader->spirv, 246) ||
-            !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes) || !CheckGuardedTable(bytes)) {
+            !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes) || !CheckGuardedTable(bytes) || !CheckSelector(bytes)) {
             return false;
         }
     } else if (!CheckUnsupportedResources(bytes)) {
