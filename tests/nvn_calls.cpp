@@ -1349,6 +1349,23 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         }
     }
     permutation = 0;
+    // InstanceIndex (including firstInstance) supplies W. Flip the sign
+    // of the clip distance independently to reject the whole triangle.
+    std::array<std::uint64_t, 12> builtin{
+        0, 0xefd9ff800807ff00, 0xefd87f802f87ff04, 0x5cb8000000470a03,
+        0, 0x0103f8000007f005, 0xeff07f802c07ff05, 0xeff1ff800707ff00,
+        0, 0xe30000000007000f, 0, 0};
+    for (bool clipped : {false, true}) {
+        if (clipped) builtin[5] = 0x010bf8000007f005;
+        if (!write_stage(vertex, vertex_header, builtin) ||
+            !Write(&memory, data, stages.data(), sizeof(stages)) ||
+            !call("nvnProgramSetShaders", {program, 2, data}) ||
+            !run(257, true) || !nvn.pixels() ||
+            (nvn.pixels()->center == biwa::graphics::Rgba8{0, 255, 0, 255}) == clipped) {
+            std::cerr << "InstanceIndex or ClipDistance mismatch\n";
+            return false;
+        }
+    }
     // Scale an indexed UBO word by four using both halves of XMAD, then
     // subtract 0x40000. Only the correct byte offset gives clip W = 1.
     constexpr std::array<std::uint64_t, 16> global_code{

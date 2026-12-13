@@ -151,7 +151,26 @@ bool CheckSelector(std::span<const std::byte> header) {
     values[0].value = 0;
     if (TranslateMaxwell(image, {}, kPositionInput, values)) return false;
     values[1].value = 0;
-    return TranslateMaxwell(image, {}, kPositionInput, values).has_value();
+    if (!TranslateMaxwell(image, {}, kPositionInput, values)) return false;
+
+    // After reconvergence P0 is reused alone to skip SSBO 0. No attribute
+    // is missing. Replacing the NOP with a P0 writer must end the proof.
+    std::array<std::uint64_t, 16> reuse{
+        0, 0x4c9807b000170000, 0x3665038000170007, 0x4b6520300007ff0f,
+        0, 0xe24000000081000f, 0x50b0000000070f00, 0xefd9ff800807ff00,
+        0, 0xe24000000208000f, 0x4c1080000447ff04, 0x4c1008000457ff05,
+        0, 0xeed4200000070403, 0xeff1ff800707ff00, 0xe30000000007000f};
+    std::memcpy(image.data() + kMaxwellHeaderSize, reuse.data(), sizeof(reuse));
+    if (!VertexSelectors(image, {}, kPositionInput).empty() ||
+        VertexSelectors(image, {}, kPositionInput, 1) != std::vector<MaxwellUniformWord>{{9, 4}}) return false;
+    auto one = std::span(values).first(1);
+    auto skipped = TranslateMaxwell(image, {}, kPositionInput, one);
+    values[0].value = 1;
+    auto taken = TranslateMaxwell(image, {}, kPositionInput, one);
+    if (!skipped || skipped->graphics_storage.any() || !taken || !taken->graphics_storage[0]) return false;
+    reuse[6] = 0x3665038000070007;
+    std::memcpy(image.data() + kMaxwellHeaderSize, reuse.data(), sizeof(reuse));
+    return VertexSelectors(image, {}, kPositionInput, 1).empty();
 }
 
 bool CheckGuardedTable(std::span<const std::byte> header) {
@@ -195,9 +214,29 @@ bool CheckGuardedTable(std::span<const std::byte> header) {
 }
 
 bool CheckSampled(const char* dump) {
-    const auto source = std::as_bytes(std::span(&biwa::test::kSampledFragment, 1));
-    const auto shader = TranslateMaxwell(source);
-    if (!shader || !HasOpcode(shader->spirv, 88) || shader->sampled_2d.count() != 1 || !shader->sampled_2d[0]) {
+    using namespace biwa::graphics;
+    auto header = biwa::test::kSampledFragment.header;
+    header[6] = 2;  // Declare varying 0 for both LDG analysis and final emission.
+    std::array<std::uint64_t, 24> code{
+        0, 0x0103f4000007f004, 0x0103f4000007f005, 0xc0b80087aff70400, // TEX.LZ
+        0, 0xe003ff880ff7ff06, 0xe083ffbfcff7ff07, 0x4c1080001447ff08, // IPA, FrontFacing, SSBO base
+        0, 0x4c1008001457ff09, 0xeed420000007080a, 0x5d10000000a7060b, // LDG and packed add
+        0, 0x5d2003b02ff70b07, 0xe33000000000000f, 0x5c9000800067000c, // HSETP2, @P0 KIL, RRO.EX2
+        0, 0x5080000000270c02, 0xe30000000007000f, 0};                 // MUFU.EX2
+    std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
+    std::memcpy(image.data(), header.data(), kMaxwellHeaderSize);
+    const auto translate = [&] {
+        std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+        return TranslateMaxwell(image);
+    };
+    const auto shader = translate();
+    if (!shader) {
+        std::cerr << shader.error() << '\n';
+        return false;
+    }
+    code[17] = 0x5c98078000c70002; // MOV must not consume RRO's internal representation.
+    if (translate() || !shader->graphics_storage[0] || !shader->varyings[0] ||
+        !HasOpcode(shader->spirv, 252) || !HasOpcode(shader->spirv, 88) || shader->sampled_2d.count() != 1 || !shader->sampled_2d[0]) {
         return false;
     }
     return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
@@ -245,8 +284,8 @@ bool CheckGraphicsBuffers(const char* path, const char* dump) {
     constexpr std::array<std::uint64_t, 16> code{
         0, 0xefd9ff800807ff00, 0xefd87f800f07ff07, 0x36007f8003070708,  // ALD loc 0, loc 7, XMAD R8,R7,48,RZ
         0, 0x3620041003070707, 0xef94006002070706, 0x4c10800004470604,  // XMAD.PSL, LDC c6[R7+32], IADD.CC
-        0, 0x4c1008000457ff05, 0xeed4200000070403, 0x50b0000000070f00,  // IADD.X, LDG, NOP
-        0, 0xeff1ff800707ff00, 0xe30000000007000f, 0};
+        0, 0x4c1008000457ff05, 0xeed4200000070403, 0xefd87f802f87ff04,  // IADD.X, LDG, InstanceIndex
+        0, 0xeff07f802c07ff04, 0xeff1ff800707ff00, 0xe30000000007000f};
     std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
     std::memcpy(image.data(), read->data(), kMaxwellHeaderSize);
     std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
@@ -259,7 +298,7 @@ bool CheckGraphicsBuffers(const char* path, const char* dump) {
         std::cerr << shader.error() << '\n';
         return false;
     }
-    return shader->inputs == inputs && shader->indexed_uniform_slot == 3 &&
+    return shader->clip_distance && shader->inputs == inputs && shader->indexed_uniform_slot == 3 &&
            shader->graphics_storage.count() == 1 && shader->graphics_storage[0] && shader->buffers[0].read &&
            (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
 }

@@ -499,6 +499,7 @@ struct VulkanFrame::Impl {
     VkPhysicalDeviceLimits limits{};
     VkBool32 dynamic_rendering_supported = VK_FALSE;
     VkBool32 depth_clamp_supported = VK_FALSE;
+    VkBool32 clip_distance_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
     VkBool32 bc_supported = VK_FALSE;
@@ -708,6 +709,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             limits = properties.limits;
             dynamic_rendering_supported = dynamic.dynamicRendering;
             depth_clamp_supported = features.features.depthClamp;
+            clip_distance_supported = features.features.shaderClipDistance;
             bc_supported = features.features.textureCompressionBC;
             astc_ldr_supported = features.features.textureCompressionASTC_LDR;
             anisotropy_supported = features.features.samplerAnisotropy;
@@ -736,6 +738,7 @@ Status VulkanFrame::Impl::CreateDevice() {
     VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
     VkPhysicalDeviceFeatures features{};
     features.shaderStorageImageExtendedFormats = storage_formats_supported;
+    features.shaderClipDistance = clip_distance_supported;
     features.textureCompressionBC = bc_supported;
     features.textureCompressionASTC_LDR = astc_ldr_supported;
     features.samplerAnisotropy = anisotropy_supported;
@@ -2829,6 +2832,9 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                               draw.shaders[1]->stage != ShaderStage::kFragment)) ||
             !draw.vertex_count || !draw.instance_count || vertices.size() % 4) {
             return Fail(Errc::kInvalidArgument, "invalid Vulkan shaders or vertex count");
+        }
+        if (programmable && draw.shaders[0]->clip_distance && !clip_distance_supported) {
+            return Fail(Errc::kUnsupported, "device lacks shaderClipDistance for Maxwell clip output");
         }
         if (!programmable && (draw.layout.bindings[0].end != sizeof(DrawVertex) ||
                               draw.layout.bindings[0].stride != sizeof(DrawVertex) || draw.layout.bindings[0].divisor)) {

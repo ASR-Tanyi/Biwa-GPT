@@ -74,6 +74,7 @@ struct MaxwellShader {
     std::bitset<kMaxwellSampledSlots> sampled_2d{};
     std::bitset<kMaxwellStorageSlots> graphics_storage{};
     VertexClasses inputs{};  // Only locations actually read by the shader.
+    bool clip_distance = false;
 };
 
 struct DriverConstants {
@@ -95,9 +96,9 @@ struct MaxwellSelector {
     std::uint32_t value;
 };
 
-// Only integer selectors that distinguish paths to disabled vertex inputs.
+// Only integer selectors that distinguish paths to disabled vertex inputs or missing SSBOs.
 std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image,
-    std::span<const std::byte> constants, VertexClasses inputs);
+    std::span<const std::byte> constants, VertexClasses inputs, unsigned missing_storage = 0);
 
 // Accepts a Maxwell Shader Program Header followed by scheduled instructions.
 // Reports unsupported stages, instructions, and resource accesses at translation time.

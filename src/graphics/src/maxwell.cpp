@@ -33,17 +33,17 @@ enum class Op : std::uint16_t {
     kIAdd = 128, kFAdd = 129, kISub = 130, kFSub = 131, kIMul = 132, kFMul = 133, kFDiv = 136,
     kUMulExtended = 151, kIsNan = 156,
     kLogicalEqual = 164, kLogicalNotEqual = 165, kLogicalOr = 166, kLogicalAnd = 167,
-    kLogicalNot = 168, kSelect = 169, kIEqual = 170, kINotEqual = 171, kULessThan = 176, kULessThanEqual = 178,
-    kFOrdEqual = 180, kFOrdLessThan = 184, kFOrdGreaterThanEqual = 190, kShiftRightLogical = 194,
+    kLogicalNot = 168, kSelect = 169, kIEqual = 170, kINotEqual = 171, kULessThan = 176, kSLessThan = 177, kULessThanEqual = 178,
+    kFOrdEqual = 180, kFOrdLessThan = 184, kFOrdLessThanEqual = 188, kFOrdGreaterThanEqual = 190, kFUnordGreaterThanEqual = 191, kShiftRightLogical = 194,
     kShiftLeftLogical = 196, kBitwiseOr = 197, kBitwiseXor = 198, kBitwiseAnd = 199,
     kBitFieldSExtract = 202, kBitFieldUExtract = 203,
     kControlBarrier = 224, kPhi = 245, kLoopMerge = 246, kSelectionMerge = 247, kLabel = 248,
     kBranch = 249, kBranchConditional = 250,
-    kSwitch = 251, kReturn = 253,
+    kSwitch = 251, kKill = 252, kReturn = 253,
 };
 
 enum class Glsl : std::uint32_t {
-    kAbs = 4, kInverseSqrt = 32, kExp2 = 29, kLog2 = 30, kSqrt = 31, kUMin = 38, kFma = 50,
+    kAbs = 4, kFloor = 8, kInverseSqrt = 32, kExp2 = 29, kLog2 = 30, kSqrt = 31, kUMin = 38, kFma = 50,
     kPackHalf2 = 58, kUnpackHalf2 = 62, kMinNumber = 79, kMaxNumber = 80,
 };
 
@@ -100,7 +100,7 @@ constexpr auto kSourceB = Field(20, 8);
 constexpr auto kCbufOperand = Field(20, 19);
 constexpr auto kImmediate = kCbufOperand | Field(56, 1);
 constexpr unsigned kFirstApplicationBank = 3;
-// A specialization proof never crosses a block boundary. Only an integer
+// Selector definitions are local to one basic block. Only an integer
 // comparison or a small, statically bounded table may consume a selector.
 struct SelectorEdge {
     Pc pc;
@@ -187,24 +187,68 @@ std::set<Pc> Reachable(const Graph& graph, Pc start) {
     return seen;
 }
 
+// An entry predicate can be reused after reconvergence, e.g. to gate an
+// instance transform SSBO. Carry the comparison only across instructions
+// proven to preserve its predicate. Stop at unknown writers and loop headers.
+std::map<Pc, SelectorEdge> SelectorEdges(const Graph& graph) {
+    std::map<Pc, SelectorEdge> edges;
+    Pc loop = kExit;
+    for (const auto& [pc, node] : graph.instructions) {
+        if (auto edge = SelectorAt(graph, pc, node)) edges.emplace(pc, *edge);
+        if (node.flow == Flow::kJump && node.taken <= pc) loop = std::min(loop, node.taken);
+        if (node.flow == Flow::kIndirect) {
+            for (auto target : graph.indirect_targets.at(pc)) {
+                if (target <= pc) loop = std::min(loop, target);
+            }
+        }
+    }
+    constexpr Pc entry_branch = Next(Next(Next(kEntry)));
+    auto start = edges.find(entry_branch);
+    if (start == edges.end() || !start->second.zero_test) return edges;
+    const unsigned flag = (graph.instructions.at(Previous(entry_branch)).word >> 39) & 7;
+    if ((Predicate(graph.instructions.at(entry_branch).word) & 7) == flag) return edges;
+    for (const auto& [pc, node] : graph.instructions) {
+        if (pc <= entry_branch) continue;
+        if (pc >= loop) break;
+        auto w = node.word;
+        if (node.flow == Flow::kJump && w >> 48 == 0xe240 && (Predicate(w) & 7) == flag) {
+            edges.emplace(pc, SelectorEdge{pc, start->second.word, {}, start->second.literal, false});
+        }
+        if (node.flow != Flow::kInstruction) continue;
+        switch (w >> 48) {
+        case 0x010b: case 0x1c00: case 0x1c0f: case 0x3600: case 0x3620:
+        case 0x3820: case 0x3848: case 0x3859: case 0x489e: case 0x49a0:
+        case 0x4c10: case 0x4c58: case 0x4c68: case 0x4c98: case 0x5080:
+        case 0x50b0: case 0x59a0: case 0x59a2: case 0x5c58: case 0x5c68:
+        case 0x5c98: case 0x7a02: case 0xeed6: case 0xef94: case 0xef95:
+        case 0xefd8: case 0xefd9: case 0xeff0: case 0xf0f0:
+            break;
+        case 0x4bb1: // FSETP
+            if ((w & 7) == flag || ((w >> 3) & 7) == flag) return edges;
+            break;
+        default: return edges;
+        }
+    }
+    return edges;
+}
+
 void Specialize(Graph& graph, std::span<const MaxwellSelector> selectors) {
     const auto read = [&](MaxwellUniformWord word) -> std::optional<unsigned> {
         const auto it = std::ranges::find(selectors, word, &MaxwellSelector::word);
         if (it == selectors.end() || it->value > 15) return {};
         return it->value;
     };
-    for (auto& [pc, node] : graph.instructions) {
-        const auto edge = SelectorAt(graph, pc, node);
-        if (!edge) continue;
-        auto value = read(edge->word);
+    for (const auto& [pc, edge] : SelectorEdges(graph)) {
+        auto& node = graph.instructions.at(pc);
+        auto value = read(edge.word);
         if (!value) continue;
-        if (edge->table) {
+        if (edge.table) {
             const auto& targets = graph.indirect_targets.at(pc);
-            node.taken = targets[std::min<std::size_t>(*value - edge->literal, targets.size() - 1)];
+            node.taken = targets[std::min<std::size_t>(*value - edge.literal, targets.size() - 1)];
         } else {
-            bool match = *value == edge->literal;
-            if (edge->zero_test) {
-                auto second = read(*edge->zero_test);
+            bool match = *value == edge.literal;
+            if (edge.zero_test) {
+                auto second = read(*edge.zero_test);
                 if (!second) continue;
                 match |= *second == 0;
             }
@@ -281,7 +325,10 @@ bool IsGlobalAccess(std::uint64_t word) {
     return op == UINT64_C(0xeed0000000000000) || op == UINT64_C(0xeed8000000000000);
 }
 
-enum class HalfForm { kAddConstant, kAddImmediate, kMulRegister, kMulImmediate, kFmaRegister, kFmaImmediate };
+enum class HalfForm {
+    kAddConstant, kAddImmediate, kAddRegister, kMulRegister, kMulImmediate,
+    kFmaRegister, kFmaImmediate, kFmaConstantAddend
+};
 enum class HalfInput : unsigned { kPacked, kFloat, kLow, kHigh };
 enum class Interpolation : unsigned { kUnused, kFlat, kPerspective, kScreenLinear };
 
@@ -304,7 +351,7 @@ class Translator {
     Status QuerySurface(std::uint64_t word);
     Status SharedAccess(std::uint64_t word, bool write);
     Status GlobalAccess(std::uint64_t word, bool write);
-    Status AnalyzeBufferAddresses(const Graph& graph);
+    Status AnalyzeRegisterFlow(const Graph& graph);
     Status SampleCube(std::uint64_t word, bool scalar);
     Status Sample2D(std::uint64_t word, bool scalar);
     Status Compare(std::uint64_t word, bool floating);
@@ -363,6 +410,9 @@ class Translator {
     std::array<Id, 16> vertex_inputs_{}, vertex_values_{};
     Id uint4_ = 0;
     Id int4_ = 0;
+    Id front_face_ = 0;
+    Id clip_distance_ = 0;
+    Id clip_element_ = 0;
     Id input_ = 0;
     Id input_value_ = 0;
     Id output_ = 0;
@@ -410,6 +460,8 @@ class Translator {
     bool predicated_ = false;
     std::vector<MaxwellUniformWord> uniform_words_;
     std::array<bool, kZeroRegister> range_reduced_{};
+    using Registers = std::bitset<kZeroRegister>;
+    std::map<Pc, Registers> ordinary_reads_;
     Id bool_ = 0;
     std::map<std::uint32_t, Id> constants_;
     std::array<Id, kZeroRegister> registers_{};
@@ -507,6 +559,7 @@ Id Translator::ReadRegister(unsigned reg, bool allow_reduced) {
         return Constant(0);
     }
     if (mutable_registers_) {
+        if (provenance_probe_ && !allow_reduced) ordinary_reads_[current_pc_].set(reg);
         return Load(uint_, RegisterVariable(reg));
     }
     return !allow_reduced && range_reduced_[reg] ? 0 : registers_[reg];
@@ -832,8 +885,12 @@ Status Translator::MultiplyOrAdd(std::uint64_t word, Id rhs, Op op, bool ftz) {
         return Fail(Errc::kCorrupt, "Maxwell FP arithmetic reads an undefined register");
     }
     const bool add = op == Op::kFAdd;
-    const auto a = FloatOperand(lhs, ftz, add && (word & Field(48, 1)), add && (word & Field(46, 1)));
+    auto a = FloatOperand(lhs, ftz, add && (word & Field(48, 1)), add && (word & Field(46, 1)));
     const auto b = FloatOperand(rhs, ftz, word & Field(add ? 45 : 48, 1), add && (word & Field(49, 1)));
+    if (!add && (word & Field(41, 1))) {
+        const auto factor = FloatOperand(Constant((word & Field(43, 1)) ? 0x40800000 : 0x3f000000));
+        a = Binary(Op::kFMul, float_, a, factor);  // M4 / D2
+    }
     auto result = !add && ((word >> 39) & 3) == 3 ? MultiplyFtzTowardZero(a, b) : Binary(op, float_, a, b);
     if (word & Field(50, 1)) {
         result = Saturate(result);
@@ -901,26 +958,35 @@ Id Translator::HalfOperand(Id bits, HalfInput swizzle, unsigned lane) {
 Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
     const auto destination = static_cast<unsigned>(word & 255);
     const auto output = (word >> 49) & 3;
-    if (output == 3) {
-        return Fail(Errc::kUnsupported, "unsupported Maxwell half arithmetic destination merge");
-    }
     const auto a_bits = ReadRegister((word >> 8) & 255);
     const auto a_swizzle = static_cast<HalfInput>((word >> 47) & 3);
-    const auto a_negate = (form == HalfForm::kAddConstant || form == HalfForm::kAddImmediate) &&
-                          (word & Field(43, 1));
+    const bool rc = form == HalfForm::kFmaConstantAddend;
+    const bool register_form = form == HalfForm::kAddRegister || form == HalfForm::kMulRegister ||
+                               form == HalfForm::kFmaRegister;
+    const bool add = form == HalfForm::kAddConstant || form == HalfForm::kAddImmediate ||
+                     form == HalfForm::kAddRegister;
+    const bool negate_a = add && (word & Field(43, 1));
+    const bool negate_b = (register_form && (word & Field(31, 1))) || ((rc || form == HalfForm::kAddConstant) && (word & Field(56, 1)));
+    const bool saturate = (register_form && (word & Field(32, 1))) || (rc && (word & Field(52, 1)));
     Id b_bits = 0, c_bits = 0;
     auto b_swizzle = HalfInput::kPacked;
     auto c_swizzle = HalfInput::kPacked;
-    const bool fma = form == HalfForm::kFmaRegister || form == HalfForm::kFmaImmediate;
-    const bool add = form == HalfForm::kAddConstant || form == HalfForm::kAddImmediate;
-    if (form == HalfForm::kAddConstant) {
+    const bool fma = rc || form == HalfForm::kFmaRegister || form == HalfForm::kFmaImmediate;
+    if (rc) {
+        auto bits = ReadConstantBank(word);
+        if (!bits) return std::unexpected(bits.error());
+        c_bits = *bits;
+        c_swizzle = HalfInput::kFloat;
+        b_bits = ReadRegister((word >> 39) & 255);
+        b_swizzle = static_cast<HalfInput>((word >> 53) & 3);
+    } else if (form == HalfForm::kAddConstant) {
         auto bits = ReadConstantBank(word);
         if (!bits) {
             return std::unexpected(std::move(bits.error()));
         }
         b_bits = *bits;
         b_swizzle = HalfInput::kFloat;
-    } else if (form == HalfForm::kMulRegister || form == HalfForm::kFmaRegister) {
+    } else if (register_form) {
         b_bits = ReadRegister((word >> 20) & 255);
         b_swizzle = static_cast<HalfInput>((word >> 28) & 3);
     } else {
@@ -928,7 +994,7 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
         const auto high = static_cast<std::uint32_t>(((word >> 30) & 0x1ff) | ((word >> 56) & 1) << 9) << 6;
         b_bits = Constant(low | (high << 16));
     }
-    if (fma) {
+    if (fma && !rc) {
         c_bits = ReadRegister((word >> 39) & 255);
         c_swizzle = static_cast<HalfInput>((word >> (form == HalfForm::kFmaRegister ? 35 : 53)) & 3);
     }
@@ -936,32 +1002,33 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
         return Fail(Errc::kCorrupt, "Maxwell half arithmetic reads an undefined register");
     }
     const auto lane_result = [&](unsigned lane) {
-        auto a = HalfOperand(a_bits, a_swizzle, lane);
-        const auto b = HalfOperand(b_bits, b_swizzle, lane);
-        if (a_negate) {
-            const auto negated = NewId();
-            Emit(body_, Op::kFNegate, {float_, negated, a});
-            a = negated;
-        }
-        if (fma) {
-            const auto c = HalfOperand(c_bits, c_swizzle, lane);
-            return Ext(Glsl::kFma, float_, {a, b, c});
-        }
-        return Binary(add ? Op::kFAdd : Op::kFMul, float_, a, b);
+        const auto operand = [&](Id bits, HalfInput input, bool negate) {
+            const auto value = HalfOperand(bits, input, lane);
+            if (!negate) return value;
+            const auto result = NewId();
+            Emit(body_, Op::kFNegate, {float_, result, value});
+            return result;
+        };
+        const auto a = operand(a_bits, a_swizzle, negate_a);
+        const auto b = operand(b_bits, b_swizzle, negate_b);
+        const auto value = fma ? Ext(Glsl::kFma, float_, {a, b, HalfOperand(c_bits, c_swizzle, lane)}) :
+                                Binary(add ? Op::kFAdd : Op::kFMul, float_, a, b);
+        return saturate ? Saturate(value) : value;
     };
-    const auto low = lane_result(0);
     if (output == 1) {
-        WriteRegister(destination, Bitcast(uint_, low));
+        WriteRegister(destination, Bitcast(uint_, lane_result(0)));
         return {};
     }
-    const auto high = output == 2 ? FloatOperand(Constant(0)) : lane_result(1);
+    const auto zero = FloatOperand(Constant(0));
+    const auto low = output == 3 ? zero : lane_result(0);
+    const auto high = output == 2 ? zero : lane_result(1);
     const auto pair = NewId();
     Emit(body_, Op::kCompositeConstruct, {vec2_, pair, low, high});
     auto bits = Ext(Glsl::kPackHalf2, uint_, {pair});
-    if (output == 2) {
-        // The upper half of a previously unwritten register is undefined on the guest.
+    if (output >= 2) {
         if (const auto previous = ReadRegister(destination)) {
-            bits = Binary(Op::kBitwiseOr, uint_, Binary(Op::kBitwiseAnd, uint_, previous, Constant(0xffff0000)), bits);
+            const auto preserve = Constant(output == 2 ? 0xffff0000 : 0xffff);
+            bits = Binary(Op::kBitwiseOr, uint_, Binary(Op::kBitwiseAnd, uint_, previous, preserve), bits);
         }
     }
     WriteRegister(destination, bits);
@@ -1386,7 +1453,7 @@ Status Translator::Compare(std::uint64_t word, bool floating) {
     const bool is_signed = !floating && (word & Field(48, 1));
     const auto modifiers = floating ? Field(43, 2) | Field(6, 2) | Field(47, 1) | Field(48, 4)
                                     : Field(48, 4);
-    auto encoding = floating ? UINT64_C(0x5bb0000000070000) :
+    auto encoding = floating ? (imm ? UINT64_C(0x36b0000000070000) : UINT64_C(0x5bb0000000070000)) :
                     imm ? UINT64_C(0x3660000000070000) : UINT64_C(0x5b60000000070000);
     if (cbuf) {
         encoding ^= Field(60, 1);
@@ -1396,8 +1463,10 @@ Status Translator::Compare(std::uint64_t word, bool floating) {
         return Fail(Errc::kUnsupported, "unsupported Maxwell compare modifiers");
     }
     const auto a = ReadRegister(SourceA(word));
-    const auto rhs = cbuf ? ReadConstantBank(word) : Result<Id>{imm ? Constant(((word >> 20) & 0x7ffffu) |
-                             ((word & Field(56, 1)) ? 0xfff80000u : 0)) : ReadRegister((word >> 20) & 255)};
+    const auto immediate = static_cast<std::uint32_t>(((word >> 20) & 0x7ffffu) |
+                           ((word & Field(56, 1)) ? 0xfff80000u : 0));
+    const auto rhs = cbuf ? ReadConstantBank(word) :
+        Result<Id>{imm ? Constant(floating ? immediate << 12 : immediate) : ReadRegister((word >> 20) & 255)};
     if (!rhs) {
         return std::unexpected(rhs.error());
     }
@@ -1470,17 +1539,23 @@ Status Translator::ShiftFunnelLeft(std::uint64_t word) {
 
 Status Translator::MultiplyHalfWords(std::uint64_t word) {
     // Immediate XMAD packs the unsigned 16-bit multiplier into bits 20..35.
-    // Only the plain and PSL forms are supported for this encoding.
+    // PSL shifts the product and CLO selects the low half of the addend.
     const bool immediate = (word >> 56) == 0x36;
+    const bool constant = (word >> 57) == 0x27;
     constexpr auto common = kDestination | kSourceA | Field(39, 8) | Field(53, 1);
     const auto mode = static_cast<unsigned>((word >> 50) & 7);
-    if (immediate ? !Matches(word, UINT64_C(0x3600000000070000), common | Field(20, 17))
-                  : !Matches(word, UINT64_C(0x5b00000000070000),
-                             common | kSourceB | Field(35, 3) | Field(48, 5)) || (mode > 2 && mode != 4)) {
+    const bool valid = immediate ? Matches(word, UINT64_C(0x3600000000070000), common | Field(20, 17) | Field(50, 1)) :
+        constant ? Matches(word, UINT64_C(0x4e00000000070000), common | kCbufOperand | Field(52, 1) | Field(56, 1)) :
+        Matches(word, UINT64_C(0x5b00000000070000), common | kSourceB | Field(35, 3) | Field(48, 5)) &&
+            (mode <= 2 || mode == 4);
+    if (!valid) {
         return Fail(Errc::kUnsupported, "unsupported Maxwell XMAD modifiers");
     }
     const auto a = ReadRegister(SourceA(word));
-    const auto b = immediate ? Constant((word >> 20) & 0xffff) : ReadRegister((word >> 20) & 255);
+    auto rhs = constant ? ReadConstantBank(word) :
+        Result<Id>{immediate ? Constant((word >> 20) & 0xffff) : ReadRegister((word >> 20) & 255)};
+    if (!rhs) return std::unexpected(rhs.error());
+    const auto b = *rhs;
     auto c = ReadRegister((word >> 39) & 255);
     if (!a || !b || !c) {
         return Fail(Errc::kCorrupt, "Maxwell XMAD reads an undefined register");
@@ -1493,9 +1568,9 @@ Status Translator::MultiplyHalfWords(std::uint64_t word) {
         return is_signed ? Bitcast(uint_, value) : value;
     };
     auto product = Binary(Op::kIMul, uint_, half(a, (word >> 53) & 1, (word >> 48) & 1),
-                          immediate ? b : half(b, (word >> 35) & 1, (word >> 49) & 1));
+                          immediate ? b : half(b, (word >> (constant ? 52 : 35)) & 1, (word >> 49) & 1));
     const auto high_b = Binary(Op::kShiftLeftLogical, uint_, b, Constant(16));
-    if (word & Field(36, 1)) {
+    if (!constant && (word & Field(36, 1))) {
         product = Binary(Op::kShiftLeftLogical, uint_, product, Constant(16));
     }
     if (mode == 1 || mode == 2) {
@@ -1504,7 +1579,7 @@ Status Translator::MultiplyHalfWords(std::uint64_t word) {
         c = Binary(Op::kIAdd, uint_, c, high_b);
     }
     auto result = Binary(Op::kIAdd, uint_, product, c);
-    if (word & Field(37, 1)) {
+    if (word & Field(constant ? 56 : 37, 1)) {
         result = Binary(Op::kBitwiseOr, uint_, half(result, false, false), high_b);
     }
     WriteRegister(Destination(word), result);
@@ -1519,7 +1594,8 @@ Status Translator::IntegerAdd(std::uint64_t word) {
     const bool set_carry = (word & Field(47, 1)) != 0;
     const auto operands = kDestination | kSourceA | (constant ? kCbufOperand : kSourceB) |
                           Field(47, 1) | (scaled ? Field(39, 5) : Field(43, 1));
-    if (!Matches(word, encoding | (kAlways << 16), operands)) {
+    const bool negate_a = Matches(word, UINT64_C(0x4c12000000070000), kDestination | kSourceA | kCbufOperand);
+    if (!negate_a && !Matches(word, encoding | (kAlways << 16), operands)) {
         return Fail(Errc::kUnsupported, "unsupported Maxwell integer-add modifiers");
     }
     auto lhs = ReadRegister(SourceA(word));
@@ -1533,6 +1609,7 @@ Status Translator::IntegerAdd(std::uint64_t word) {
     if (scaled) {
         lhs = Binary(Op::kShiftLeftLogical, uint_, lhs, Constant((word >> 39) & 31));
     }
+    if (negate_a) lhs = Binary(Op::kISub, uint_, Constant(0), lhs);
     auto result = Binary(Op::kIAdd, uint_, lhs, *rhs);
     if ((use_carry || set_carry) && !carry_) {
         carry_ = FunctionWord(Constant(0));
@@ -1674,31 +1751,38 @@ Status Translator::GlobalAccess(std::uint64_t word, bool write) {
     return {};
 }
 
-Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
+Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
     // Collect exactly the registers lowered by each instruction, including pair
     // and vector destinations. Transfer c[0] provenance only through address
     // arithmetic and copies. A disagreement at a CFG join loses provenance.
     Translator probe(stage_, bank_one_, compute_, image_formats_, vertex_classes_);
     probe.provenance_probe_ = true;
+    probe.fragment_input_map_ = fragment_input_map_;
     BIWA_RETURN_IF_ERROR(probe.LowerFlow(graph));
     using Origins = std::array<std::uint8_t, 256>;
     struct GuardedOrigin {
         unsigned predicate = kAlways;
         std::uint8_t value = 0;
     };
+    // RRO.EX2 can pass its source directly to Exp2 only if no path
+    // exposes the GPU-specific intermediate encoding to another consumer.
+    std::map<Pc, Registers> reduced_at;
     std::map<Pc, Origins> incoming{{kEntry, {}}};
     std::vector<Pc> pending{kEntry};
     while (!pending.empty()) {
         const auto entry = pending.back();
         pending.pop_back();
         auto origins = incoming.at(entry);
+        auto reduced = reduced_at[entry];
         std::array<GuardedOrigin, 256> guarded{};
         const auto forward = [&](Pc next) {
             if (next == kExit) {
                 return;
             }
             const auto [it, inserted] = incoming.try_emplace(next, origins);
-            bool changed = inserted;
+            auto& possible = reduced_at[next];
+            bool changed = inserted || (reduced & ~possible).any();
+            possible |= reduced;
             if (!inserted) {
                 for (unsigned reg = 0; reg < kZeroRegister; ++reg) {
                     if (it->second[reg] && it->second[reg] != origins[reg]) {
@@ -1715,6 +1799,9 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
             const auto& node = graph.instructions.at(pc);
             const auto pred = Predicate(node.word);
             if (node.flow == Flow::kJump || node.flow == Flow::kExit || node.flow == Flow::kIndirect) {
+                if (node.flow == Flow::kExit && stage_ == ShaderStage::kFragment && (reduced & Registers{15}).any()) {
+                    return Fail(Errc::kUnsupported, "Maxwell fragment exports an RRO intermediate");
+                }
                 if (node.flow == Flow::kIndirect) {
                     for (auto successor : graph.indirect_targets.at(pc)) {
                         forward(successor);
@@ -1741,6 +1828,9 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
                     buffer_addresses_.erase(pc);
                 }
             }
+            if (reduced.any() && (probe.ordinary_reads_[pc] & reduced).any()) {
+                return Failf(Errc::kUnsupported, "Maxwell non-EX2 consumer of RRO at +0x{:x}", pc);
+            }
             if (const auto written = probe.register_writes_.find(pc); written != probe.register_writes_.end()) {
                 std::uint8_t origin = 0;
                 if (op == UINT64_C(0x4c98000000000000) || op == UINT64_C(0x4c10000000000000) ||
@@ -1756,6 +1846,8 @@ Status Translator::AnalyzeBufferAddresses(const Graph& graph) {
                     origin = a && b ? 0 : (a | b);
                 }
                 for (auto reg : written->second) {
+                    if (pred == kAlways) reduced.reset(reg);
+                    if (Matches(word, 0x5c90008000070000ull, kDestination | kSourceB)) reduced.set(reg);
                     const std::uint8_t value = reg == Destination(word) ? origin : 0;
                     origins[reg] = pred == kAlways || origins[reg] == value ? value : 0;
                     guarded[reg] = {pred, value};
@@ -1838,7 +1930,8 @@ std::optional<Status> Translator::LowerComputeInstruction(std::uint64_t word) {
 
 Status Translator::LowerInstruction(std::uint64_t word) {
     const auto family = word & UINT64_C(0xffc0000000000000);
-    if (family == UINT64_C(0x5b00000000000000) || family == UINT64_C(0x3600000000000000)) {
+    if (family == UINT64_C(0x5b00000000000000) || family == UINT64_C(0x3600000000000000) ||
+        (word >> 57) == 0x27) {
         return MultiplyHalfWords(word);
     }
     if (compute_) {
@@ -1878,6 +1971,9 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     const bool ftz = (word & ftz_mode) != 0;
     const bool mul_immediate = Matches(word, UINT64_C(0x3868000000070000), arithmetic_registers | kImmediate | mul_modes);
     const bool add_immediate = Matches(word, UINT64_C(0x3858000000070000), arithmetic_registers | kImmediate | add_modes);
+    if (Matches(word, UINT64_C(0x0880000000070000), arithmetic_registers | Field(20, 32))) {
+        return MultiplyOrAdd(word & ~Field(20, 32), Constant(static_cast<std::uint32_t>(word >> 20)), Op::kFAdd, true);
+    }
     if (mul_immediate || add_immediate) {
         const auto bits = static_cast<std::uint32_t>(((word >> 20) & 0x7ffff) << 12 | ((word >> 56) & 1) << 31);
         return MultiplyOrAdd(word, Constant(bits), mul_immediate ? Op::kFMul : Op::kFAdd, ftz);
@@ -1886,7 +1982,9 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     const bool multiply_rz = Matches(word, UINT64_C(0x5c68118000070000),
                                     arithmetic_registers | kSourceB | Field(48, 1) | Field(50, 1));
     const bool add = Matches(word, UINT64_C(0x5c58000000070000), arithmetic_registers | kSourceB | add_modes);
-    if (multiply || multiply_rz || add) {
+    const bool scaled_multiply = Matches(word, UINT64_C(0x5c68120000070000),
+                                         arithmetic_registers | kSourceB | Field(43, 1));
+    if (multiply || multiply_rz || scaled_multiply || add) {
         return MultiplyOrAdd(word, ReadRegister((word >> 20) & 255), add ? Op::kFAdd : Op::kFMul, ftz);
     }
     const auto constant_arithmetic = arithmetic_registers | kCbufOperand;
@@ -1949,6 +2047,17 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         WritePredicate((word >> 48) & 7, Binary(Op::kINotEqual, BoolType(), value, Constant(0)));
         return {};
     }
+    if (Matches(word, UINT64_C(0x5c20038000070000), arithmetic_registers | kSourceB | Field(42, 1) | Field(48, 1))) {
+        const auto a = ReadRegister(src);
+        const auto b = ReadRegister((word >> 20) & 255);
+        if (!a || !b) return Fail(Errc::kCorrupt, "Maxwell IMNMX reads an undefined register");
+        const auto less = word & Field(48, 1) ?
+            Binary(Op::kSLessThan, BoolType(), Bitcast(int_, a), Bitcast(int_, b)) :
+            Binary(Op::kULessThan, BoolType(), a, b);
+        const bool maximum = (word & Field(42, 1)) != 0;
+        WriteRegister(reg, Select(uint_, less, maximum ? b : a, maximum ? a : b));
+        return {};
+    }
     const bool isetp_reg = Matches(word, UINT64_C(0x5b64038000070007), kSourceA | kSourceB | Field(3, 3) | Field(48, 1));
     const bool isetp_imm =
         Matches(word, UINT64_C(0x3664038000070007), kSourceA | immediate_integer | Field(3, 3) | Field(48, 1));
@@ -1964,10 +2073,11 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     if ((word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x4b60000000000000)) {
         return Compare(word, false);
     }
-    if ((word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x4bb0000000000000)) {
+    if ((word & UINT64_C(0xfef0000000000000)) == UINT64_C(0x36b0000000000000) ||
+        (word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x4bb0000000000000)) {
         return Compare(word, true);
     }
-    if (!compute_ && Matches(word, UINT64_C(0x3660038000070007), kSourceA | Field(20, 19) | Field(3, 3) | Field(49, 3))) {
+    if (!compute_ && Matches(word, UINT64_C(0x3660038000070007), kSourceA | Field(20, 19) | Field(3, 3) | Field(48, 4))) {
         return Compare(word, false);
     }
     if (Matches(word, UINT64_C(0x5bd7000000070000), arithmetic_registers | kSourceB | Field(39, 5))) {
@@ -2016,12 +2126,13 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         WriteRegister(reg, result);
         return {};
     }
-    if (Matches(word, UINT64_C(0x5cb0018000071a00), dst | kSourceB | ftz_mode)) {  // F2I.S32.F32.TRUNC
+    if (Matches(word, UINT64_C(0x5cb0008000071a00), dst | kSourceB | ftz_mode | Field(40, 1))) {
         const auto bits = ReadRegister((word >> 20) & 255);
         if (!bits) {
             return Fail(Errc::kCorrupt, "Maxwell F2I reads an undefined register");
         }
-        const auto input = FloatOperand(bits, ftz);
+        auto input = FloatOperand(bits, ftz);
+        if (!(word & Field(40, 1))) input = Ext(Glsl::kFloor, float_, {input});
         const auto low = Binary(Op::kFOrdLessThan, BoolType(), input, FloatOperand(Constant(0xcf000000)));
         const auto high = Binary(Op::kFOrdGreaterThanEqual, BoolType(), input, FloatOperand(Constant(0x4f000000)));
         const auto nan = NewId();
@@ -2050,12 +2161,30 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         }
         return {};
     }
+    // DEPBAR.LE waits on a hardware scoreboard. The producer already
+    // dominates its use in the SPIR-V value stream.
+    if (Matches(word, UINT64_C(0xf0f0000034070000), Field(20, 6))) return {};
+    // FSET.BF.{GE,GEU}.AND.FTZ with constant-bank RHS and PT input.
+    if (Matches(word, UINT64_C(0x4896038000070000),
+                arithmetic_registers | kCbufOperand | Field(43, 1) | Field(51, 1))) {
+        const auto lhs = ReadRegister(src);
+        if (!lhs) return Fail(Errc::kCorrupt, "Maxwell FSET reads an undefined register");
+        const auto rhs = ReadConstantBank(word);
+        if (!rhs) return std::unexpected(rhs.error());
+        const auto op = (word & Field(51, 1)) ? Op::kFUnordGreaterThanEqual : Op::kFOrdGreaterThanEqual;
+        const auto result = Binary(op, BoolType(), FloatOperand(lhs, true, (word >> 43) & 1), FloatOperand(*rhs, true));
+        WriteRegister(reg, Select(uint_, result, Constant(0x3f800000), Constant(0)));
+        return {};
+    }
     const auto minmax_modes = Field(39, 4) | Field(44, 3) | Field(48, 2);
     const bool minmax_register = Matches(word, UINT64_C(0x5c60000000070000), arithmetic_registers | kSourceB | minmax_modes);
     const bool minmax_constant = Matches(word, UINT64_C(0x4c60000000070000), constant_arithmetic | minmax_modes);
-    if (minmax_register || minmax_constant) {
+    const bool minmax_immediate = Matches(word, UINT64_C(0x3860000000070000),
+                                          arithmetic_registers | kImmediate | minmax_modes);
+    if (minmax_register || minmax_constant || minmax_immediate) {
         const auto lhs = ReadRegister(src);
-        const auto rhs = minmax_register ? Result<Id>{ReadRegister((word >> 20) & 255)} : ReadConstantBank(word);
+        const auto rhs = minmax_constant ? ReadConstantBank(word) :
+            Result<Id>{minmax_register ? ReadRegister((word >> 20) & 255) : Constant(imm << 12)};
         if (!rhs) {
             return std::unexpected(rhs.error());
         }
@@ -2075,7 +2204,7 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     if (Matches(word, UINT64_C(0x5080000000070000), arithmetic_registers | Field(20, 4) | Field(46, 1))) {
         return SpecialFunction(word);
     }
-    if (!mutable_registers_ && Matches(word, UINT64_C(0x5c90008000070000), kDestination | kSourceB)) {  // RRO.EX2
+    if (Matches(word, UINT64_C(0x5c90008000070000), kDestination | kSourceB)) {  // RRO.EX2
         // Preserve the exponent for host Exp2. Other consumers of the GPU's intermediate range encoding are unsupported.
         const auto input = ReadRegister((word >> 20) & 255);
         if (!input) {
@@ -2087,24 +2216,94 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         }
         return {};
     }
+    if (Matches(word, 0x38a0000000070000ull, kDestination | kSourceA | kImmediate | Field(39, 4))) {
+        const auto a = ReadRegister(src);
+        if (!a) return Fail(Errc::kCorrupt, "Maxwell SEL reads an undefined register");
+        const auto b = Constant(((word >> 20) & 0x7ffffu) | ((word >> 56) & 1 ? 0xfff80000u : 0u));
+        WriteRegister(reg, Select(uint_, PredicateValue((word >> 39) & 15), a, b));
+        return {};
+    }
+    // ISET.BF.GT.S32.AND Rd, Ra, RZ, PT
+    if (Matches(word, 0x5b5913800ff70000ull, kDestination | kSourceA)) {
+        const auto a = ReadRegister(src);
+        if (!a) return Fail(Errc::kCorrupt, "Maxwell ISET reads an undefined register");
+        const auto positive = Binary(Op::kSLessThan, BoolType(), Bitcast(int_, Constant(0)), Bitcast(int_, a));
+        WriteRegister(reg, Select(uint_, positive, Constant(0x3f800000), Constant(0)));
+        return {};
+    }
+    // HSETP2.EQ/GE.AND without H_AND. The two predicates receive
+    // independent lane results, even when the operands are broadcast.
+    constexpr auto half_predicate = Field(0, 6) | kSourceA | kSourceB | Field(28, 2) |
+                                    Field(31, 1) | Field(47, 2);
+    const bool half_eq = Matches(word, 0x5d20039000070000ull, half_predicate);
+    if (half_eq || Matches(word, 0x5d2003b000070000ull, half_predicate)) {
+        const auto a = ReadRegister(src), b = ReadRegister((word >> 20) & 255);
+        if (!a || !b) return Fail(Errc::kCorrupt, "Maxwell HSETP2 reads an undefined register");
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            const auto pred = (word >> (lane ? 0 : 3)) & 7;
+            if (pred == 7) continue;
+            const auto x = HalfOperand(a, static_cast<HalfInput>((word >> 47) & 3), lane);
+            auto y = HalfOperand(b, static_cast<HalfInput>((word >> 28) & 3), lane);
+            if (word & Field(31, 1)) {
+                auto neg = NewId();
+                Emit(body_, Op::kFNegate, {float_, neg, y});
+                y = neg;
+            }
+            WritePredicate(pred, Binary(half_eq ? Op::kFOrdEqual : Op::kFOrdGreaterThanEqual, BoolType(), x, y));
+        }
+        return {};
+    }
+    // HSETP2 with a replicated F32 source and only the low predicate
+    // destination enabled. The immediate uses the high ten bits of half.
+    constexpr auto half_compare = kSourceA | Field(3, 3) | Field(39, 3);
+    const bool le_one = Matches(word, UINT64_C(0x7e06803c0f070007), half_compare);
+    const bool ge_minus_one = Matches(word, UINT64_C(0x7f0c803c2f070007), half_compare);
+    if (le_one || ge_minus_one) {
+        const auto a = ReadRegister(src);
+        if (!a) return Fail(Errc::kCorrupt, "Maxwell HSETP2 reads an undefined register");
+        const auto cmp = Binary(le_one ? Op::kFOrdLessThanEqual : Op::kFOrdGreaterThanEqual, BoolType(),
+                                FloatOperand(a), FloatOperand(Constant(le_one ? 0x3f800000 : 0xbf800000)));
+        const auto guard = PredicateValue((word >> 39) & 7);
+        WritePredicate((word >> 3) & 7, Binary(Op::kLogicalAnd, BoolType(), cmp, guard));
+        return {};
+    }
     constexpr auto half_operands = arithmetic_registers | Field(47, 4);
-    if (Matches(word, UINT64_C(0x7a80000000070000), half_operands | kCbufOperand | Field(43, 1))) {
+    if (Matches(word, UINT64_C(0x7a80000000070000), half_operands | kCbufOperand | Field(43, 1) | Field(56, 1))) {
         return HalfArithmetic(word, HalfForm::kAddConstant);
     }
     if (Matches(word, UINT64_C(0x7a00000000070000), half_operands | kImmediate | Field(43, 1))) {
         return HalfArithmetic(word, HalfForm::kAddImmediate);
     }
-    if (Matches(word, UINT64_C(0x5d08000000070000), half_operands | kSourceB | Field(28, 2))) {
+    const auto half_register = half_operands | kSourceB | Field(28, 2) | Field(31, 1);
+    if (Matches(word, UINT64_C(0x5d10000000070000), half_register | Field(43, 1))) {
+        return HalfArithmetic(word, HalfForm::kAddRegister);
+    }
+    if (Matches(word, UINT64_C(0x6080000000070000),
+                half_operands | kCbufOperand | Field(39, 8) | Field(52, 3) | Field(56, 1))) {
+        return HalfArithmetic(word, HalfForm::kFmaConstantAddend);
+    }
+    if (Matches(word, UINT64_C(0x5d08000000070000), half_register)) {
         return HalfArithmetic(word, HalfForm::kMulRegister);
     }
     if (Matches(word, UINT64_C(0x7800000000070000), half_operands | kImmediate)) {
         return HalfArithmetic(word, HalfForm::kMulImmediate);
     }
-    if (Matches(word, UINT64_C(0x5d00000000070000), half_operands | kSourceB | Field(28, 2) | Field(35, 2) | Field(39, 8))) {
+    if (Matches(word, UINT64_C(0x5d00000000070000), half_register | Field(32, 1) | Field(35, 2) | Field(39, 8))) {
         return HalfArithmetic(word, HalfForm::kFmaRegister);
     }
     if (Matches(word, UINT64_C(0x7000000000070000), half_operands | kImmediate | Field(39, 8) | Field(53, 2))) {
         return HalfArithmetic(word, HalfForm::kFmaImmediate);
+    }
+    if (stage_ == ShaderStage::kFragment && Matches(word, UINT64_C(0xe083ffbfcff7ff00), dst)) {
+        if (!front_face_) {
+            const auto pointer = NewId();
+            front_face_ = NewId();
+            Emit(declarations_, Op::kTypePointer, {pointer, kInput, BoolType()});
+            Emit(declarations_, Op::kVariable, {pointer, front_face_, kInput});
+            Emit(annotations_, Op::kDecorate, {front_face_, kBuiltIn, 17});  // FrontFacing
+        }
+        WriteRegister(reg, Select(uint_, Load(BoolType(), front_face_), Constant(UINT32_MAX), Constant(0)));
+        return {};
     }
     if (stage_ == ShaderStage::kFragment &&
         Matches(word, UINT64_C(0xe003ff800ff7ff00), kDestination | Field(28, 10))) {
@@ -2172,6 +2371,37 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         // ALD/AST with constant attribute offset, no per-vertex index or relative address.
         const auto address = (word >> 20) & 0x3ff;
         const auto count = 1 + ((word >> 47) & 3);
+        if (load && address == 0x2f8 && count == 1) {
+            // InstanceIndex includes firstInstance, just like the NVN draw.
+            if (!input_) {
+                const auto pointer = NewId();
+                input_ = NewId();
+                Emit(declarations_, Op::kTypePointer, {pointer, kInput, int_});
+                Emit(declarations_, Op::kVariable, {pointer, input_, kInput});
+                Emit(annotations_, Op::kDecorate, {input_, kBuiltIn, 43});  // InstanceIndex
+            }
+            WriteRegister(reg, Bitcast(uint_, Load(int_, input_)));
+            return {};
+        }
+        if (store && address == 0x2c0 && count == 1) {
+            const auto value = ReadRegister(reg);
+            if (!value) return Fail(Errc::kCorrupt, "Maxwell clip distance reads an undefined register");
+            if (!clip_distance_) {
+                const auto array = NewId();
+                const auto pointer = NewId();
+                clip_distance_ = NewId();
+                clip_element_ = NewId();
+                Emit(declarations_, Op::kTypeArray, {array, float_, Constant(1)});
+                Emit(declarations_, Op::kTypePointer, {pointer, kOutput, array});
+                Emit(declarations_, Op::kTypePointer, {clip_element_, kOutput, float_});
+                Emit(declarations_, Op::kVariable, {pointer, clip_distance_, kOutput});
+                Emit(annotations_, Op::kDecorate, {clip_distance_, kBuiltIn, 3});  // ClipDistance
+            }
+            const auto ptr = NewId();
+            Emit(body_, Op::kAccessChain, {clip_element_, ptr, clip_distance_, Constant(0)});
+            Emit(body_, Op::kStore, {ptr, Bitcast(float_, value)});
+            return {};
+        }
         const auto start = load ? 0x80u : 0x70u;
         const auto end = load ? 0x180u : 0x80u + 4 * kMaxwellVaryingComponents;
         if (address < start || address % 4 || address + count * 4 > end || reg + count - 1 > kZeroRegister) {
@@ -2271,6 +2501,11 @@ Status Translator::LowerAt(Pc pc, std::uint64_t word) {
     current_pc_ = pc;
     predicated_ = pred != kAlways;
     const auto merge = pred != kAlways ? BeginIf(PredicateValue(pred)) : 0;
+    if (merge && stage_ == ShaderStage::kFragment && (word & ~kPredicate) == UINT64_C(0xe33000000000000f)) {
+        Emit(body_, Op::kKill, {});
+        Emit(body_, Op::kLabel, {merge});
+        return {};
+    }
     if (const auto status = LowerInstruction((word & ~kPredicate) | (kAlways << 16)); !status) {
         return Failf(status.error().code(), "Maxwell {} +0x{:x} (0x{:016x}): {}",
                      StageName(stage_), pc, word, status.error().message());
@@ -2445,9 +2680,10 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
         Specialize(*graph, selectors);
     }
     if (std::ranges::any_of(graph->instructions, [](const auto& item) {
-            return IsGlobalAccess(item.second.word);
+            const auto w = item.second.word;
+            return IsGlobalAccess(w) || Matches(w, 0x5c90008000000000ull, kPredicate | kDestination | kSourceB);
         })) {
-        BIWA_RETURN_IF_ERROR(AnalyzeBufferAddresses(*graph));
+        BIWA_RETURN_IF_ERROR(AnalyzeRegisterFlow(*graph));
     }
     BIWA_RETURN_IF_ERROR(LowerFlow(*graph));
     if (!compute_) {
@@ -2460,6 +2696,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     const auto entry_label = NewId();
     Words spirv{0x07230203, compute_ || buffer_block_ptr_ ? 0x00010300u : 0x00010000u, 0, next_id_, 0};
     Emit(spirv, Op::kCapability, {1});  // Shader
+    if (clip_distance_) Emit(spirv, Op::kCapability, {32});  // ClipDistance
     if (uint2_) {
         Emit(spirv, Op::kCapability, {50});  // ImageQuery
     }
@@ -2487,6 +2724,8 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     if (input_) {
         interfaces.push_back(input_);
     }
+    if (clip_distance_) interfaces.push_back(clip_distance_);
+    if (front_face_) interfaces.push_back(front_face_);
     for (auto varying : varying_ids_) {
         if (varying) {
             interfaces.push_back(varying);
@@ -2508,7 +2747,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     spirv.insert(spirv.end(), entry_.begin(), entry_.end());
     spirv.insert(spirv.end(), body_.begin(), body_.end());
     return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
-                         std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, graphics_storage_, used_inputs_};
+                         std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, graphics_storage_, used_inputs_, clip_distance_ != 0};
 }
 
 }  // namespace
@@ -2530,7 +2769,7 @@ Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image) {
 }
 
 std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image,
-    std::span<const std::byte> constants, VertexClasses inputs) {
+    std::span<const std::byte> constants, VertexClasses inputs, unsigned missing_storage) {
     if (ReadMaxwellStage(image) != ShaderStage::kVertex || image.size() > UINT32_MAX - 32) return {};
     auto graph = BuildGraph(image.subspan(kMaxwellHeaderSize), constants.first(std::min<std::size_t>(
         constants.size(), kMaxwellUniformBytes)));
@@ -2538,6 +2777,10 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
     std::set<Pc> ambiguous;
     for (const auto& [pc, node] : graph->instructions) {
         auto w = node.word;
+        if (Matches(w, 0x4c10800000070000ull, kSourceA | kCbufOperand | kDestination)) {
+            auto base = BufferDriverWord(w, ShaderStage::kVertex);
+            if (base && *base % 4 == 0 && (missing_storage & (1u << (*base / 4)))) ambiguous.insert(pc);
+        }
         if (Predicate(w) == kNever || !Matches(w, 0xefd87f800000ff00ull,
             kPredicate | kDestination | Field(20, 10) | Field(47, 2))) continue;
         const auto address = unsigned(w >> 20 & 1023);
@@ -2549,11 +2792,10 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
     if (ambiguous.empty()) return {};
     std::vector<MaxwellUniformWord> result;
     unsigned budget = 32;
-    for (const auto& [pc, node] : graph->instructions) {
-        const auto edge = SelectorAt(*graph, pc, node);
-        if (!edge) continue;
+    for (const auto& [pc, edge] : SelectorEdges(*graph)) {
+        const auto& node = graph->instructions.at(pc);
         // Ignore branches whose successors all reach the same disabled loads.
-        auto successors = edge->table ? graph->indirect_targets.at(pc) : std::vector<Pc>{node.next, node.taken};
+        auto successors = edge.table ? graph->indirect_targets.at(pc) : std::vector<Pc>{node.next, node.taken};
         if (successors.size() > budget) break;
         budget -= unsigned(successors.size());
         const auto first = Reachable(*graph, successors.front());
@@ -2564,8 +2806,8 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
         const auto add = [&](MaxwellUniformWord word) {
             if (std::ranges::find(result, word) == result.end()) result.push_back(word);
         };
-        add(edge->word);
-        if (edge->zero_test) add(*edge->zero_test);
+        add(edge.word);
+        if (edge.zero_test) add(*edge.zero_test);
         if (result.size() > kMaxwellSelectorLimit) return {};
     }
     return result;

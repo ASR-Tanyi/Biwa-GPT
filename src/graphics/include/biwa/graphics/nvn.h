@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -615,7 +616,7 @@ class NvnFrame {
         std::shared_ptr<const MaxwellShader> shader;
         std::uint64_t last_use;
     };
-    std::map<std::pair<Sha256Digest, VertexClasses>, std::vector<MaxwellUniformWord>> selector_plans_;
+    std::map<std::tuple<Sha256Digest, VertexClasses, unsigned>, std::vector<MaxwellUniformWord>> selector_plans_;
     std::map<Sha256Digest, CachedStage> shader_cache_;
     std::uint64_t shader_use_ = 0;
     std::size_t shader_cache_bytes_ = 0;

@@ -3684,12 +3684,16 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 std::size_t selected = 0;
                 if (const auto& vertex = draw.shaders[0]) {
                     const auto inputs = draw.draw.layout.Classes();
-                    const auto key = std::pair{vertex->digest, inputs};
+                    unsigned missing = 0;
+                    for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
+                        if (!draw.storage[0][slot].size) missing |= 1u << slot;
+                    }
+                    const auto key = std::tuple{vertex->digest, inputs, missing};
                     if (selector_plans_.size() >= 256 && !selector_plans_.contains(key)) selector_plans_.clear();
                     auto [plan, fresh] = selector_plans_.try_emplace(key);
                     if (fresh) {
                         const auto image = std::span(vertex->image);
-                        plan->second = VertexSelectors(image.first(vertex->code_size), image.subspan(vertex->code_size), inputs);
+                        plan->second = VertexSelectors(image.first(vertex->code_size), image.subspan(vertex->code_size), inputs, missing);
                     }
                     for (const auto word : plan->second) {
                         const auto& range = draw.uniforms[0][word.slot];
