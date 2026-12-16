@@ -36,15 +36,15 @@ enum class Op : std::uint16_t {
     kLogicalNot = 168, kSelect = 169, kIEqual = 170, kINotEqual = 171, kULessThan = 176, kSLessThan = 177, kULessThanEqual = 178,
     kFOrdEqual = 180, kFOrdLessThan = 184, kFOrdLessThanEqual = 188, kFOrdGreaterThanEqual = 190, kFUnordGreaterThanEqual = 191, kShiftRightLogical = 194,
     kShiftLeftLogical = 196, kBitwiseOr = 197, kBitwiseXor = 198, kBitwiseAnd = 199,
-    kBitFieldSExtract = 202, kBitFieldUExtract = 203,
+    kBitFieldSExtract = 202, kBitFieldUExtract = 203, kBitReverse = 204,
     kControlBarrier = 224, kAtomicSMin = 236, kAtomicSMax = 238, kAtomicOr = 241, kPhi = 245, kLoopMerge = 246, kSelectionMerge = 247, kLabel = 248,
     kBranch = 249, kBranchConditional = 250,
-    kSwitch = 251, kKill = 252, kReturn = 253,
+    kSwitch = 251, kKill = 252, kReturn = 253, kBallot = 339, kShuffle = 345,
 };
 
 enum class Glsl : std::uint32_t {
     kAbs = 4, kFloor = 8, kSin = 13, kCos = 14, kInverseSqrt = 32, kExp2 = 29, kLog2 = 30, kSqrt = 31, kUMin = 38, kFma = 50,
-    kPackHalf2 = 58, kUnpackHalf2 = 62, kMinNumber = 79, kMaxNumber = 80,
+    kPackHalf2 = 58, kUnpackHalf2 = 62, kFindUMsb = 75, kMinNumber = 79, kMaxNumber = 80,
 };
 
 using Id = std::uint32_t;
@@ -429,11 +429,13 @@ class Translator {
     Status SampleShadow(std::uint64_t word);
     Status Sample2D(std::uint64_t word, bool scalar);
     Status Compare(std::uint64_t word, bool floating);
+    Id Sampler2D(unsigned slot);
     Id CubeSampler(unsigned slot);
     Status IntegerAdd(std::uint64_t word);
     Status ShiftFunnelLeft(std::uint64_t word);
     Status MultiplyHalfWords(std::uint64_t word);
     Id BufferVariable(unsigned slot);
+    Id LaneId();
     Id ComputeBuiltin(unsigned index, unsigned component);
     Result<Id> StorageImage(unsigned slot);
     Id ImageSize(Id image);
@@ -482,6 +484,8 @@ class Translator {
     VertexClasses vertex_classes_{};
     VertexClasses used_inputs_{};
     std::array<Id, 16> vertex_inputs_{}, vertex_values_{};
+    bool subgroup_ = false;
+    Id lane_input_ = 0;
     Id uint4_ = 0;
     Id int4_ = 0;
     Id front_face_ = 0;
@@ -530,6 +534,9 @@ class Translator {
     Id cube_pointer_ = 0;
     std::array<Id, kMaxwellSampledSlots> cube_vars_{};
     std::bitset<kMaxwellSampledSlots> cubes_;
+    Id sampled_2d_image_type_ = 0;
+    std::bitset<kMaxwellSampledSlots> cube_hints_;
+    bool image_query_ = false;
     Id sampled_2d_type_ = 0, sampled_2d_pointer_ = 0;
     std::array<Id, kMaxwellSampledSlots> sampled_2d_vars_{};
     std::bitset<kMaxwellSampledSlots> sampled_2d_;
@@ -1147,6 +1154,18 @@ Status Translator::SpecialFunction(std::uint64_t word) {
 }
 
 
+Id Translator::LaneId() {
+    if (!lane_input_) {
+        const auto ptr = NewId();
+        lane_input_ = NewId();
+        Emit(declarations_, Op::kTypePointer, {ptr, kInput, uint_});
+        Emit(declarations_, Op::kVariable, {ptr, lane_input_, kInput});
+        Emit(annotations_, Op::kDecorate, {lane_input_, kBuiltIn, 41});  // SubgroupLocalInvocationId
+        Emit(annotations_, Op::kDecorate, {lane_input_, kFlat});
+    }
+    return Load(uint_, lane_input_);
+}
+
 Id Translator::ComputeBuiltin(unsigned index, unsigned component) {
     constexpr std::array builtins{27u, 26u, 24u};  // LocalInvocationId, WorkgroupId, NumWorkgroups
     if (!uint3_) {
@@ -1222,8 +1241,9 @@ Id Translator::CubeSampler(unsigned slot) {
     if (!variable) {
         variable = NewId();
         Emit(declarations_, Op::kVariable, {cube_pointer_, variable, kUniformConstant});
-        Emit(annotations_, Op::kDecorate, {variable, kDescriptorSet, 0});
-        Emit(annotations_, Op::kDecorate, {variable, kBinding, kMaxwellSampledImageBinding + slot});
+        Emit(annotations_, Op::kDecorate, {variable, kDescriptorSet, compute_ ? 0u : 1u});
+        const unsigned base = compute_ ? kMaxwellSampledImageBinding : static_cast<unsigned>(stage_) * kMaxwellSampledSlots;
+        Emit(annotations_, Op::kDecorate, {variable, kBinding, base + slot});
     }
     cubes_.set(slot);
     return Load(cube_sampled_type_, variable);
@@ -1274,6 +1294,27 @@ Status Translator::SampleShadow(std::uint64_t word) {
     return {};
 }
 
+Id Translator::Sampler2D(unsigned slot) {
+    if (!sampled_2d_pointer_) {
+        const auto image = sampled_2d_image_type_ = NewId();
+        sampled_2d_type_ = NewId();
+        sampled_2d_pointer_ = NewId();
+        Emit(declarations_, Op::kTypeImage, {image, float_, 1, 0, 0, 0, 1, 0});
+        Emit(declarations_, Op::kTypeSampledImage, {sampled_2d_type_, image});
+        Emit(declarations_, Op::kTypePointer, {sampled_2d_pointer_, kUniformConstant, sampled_2d_type_});
+    }
+    auto& variable = sampled_2d_vars_[slot];
+    if (!variable) {
+        variable = NewId();
+        Emit(declarations_, Op::kVariable, {sampled_2d_pointer_, variable, kUniformConstant});
+        Emit(annotations_, Op::kDecorate, {variable, kDescriptorSet, compute_ ? 0u : 1u});
+        const unsigned base = compute_ ? kMaxwellSampledImageBinding : static_cast<unsigned>(stage_) * kMaxwellSampledSlots;
+        Emit(annotations_, Op::kDecorate, {variable, kBinding, base + slot});
+    }
+    sampled_2d_.set(slot);
+    return Load(sampled_2d_type_, variable);
+}
+
 Status Translator::Sample2D(std::uint64_t word, bool scalar) {
     const auto handle = static_cast<unsigned>((word >> 36) & 0x1fff) * 4;
     const auto mode = static_cast<unsigned>((word >> (scalar ? 53 : 55)) & (scalar ? 15 : 7));
@@ -1306,24 +1347,7 @@ Status Translator::Sample2D(std::uint64_t word, bool scalar) {
     if (!x || !y || !lod) {
         return Fail(Errc::kCorrupt, "Maxwell TEX reads an undefined coordinate or level");
     }
-    if (!sampled_2d_pointer_) {
-        const auto image = NewId();
-        sampled_2d_type_ = NewId();
-        sampled_2d_pointer_ = NewId();
-        Emit(declarations_, Op::kTypeImage, {image, float_, 1, 0, 0, 0, 1, 0});
-        Emit(declarations_, Op::kTypeSampledImage, {sampled_2d_type_, image});
-        Emit(declarations_, Op::kTypePointer, {sampled_2d_pointer_, kUniformConstant, sampled_2d_type_});
-    }
-    auto& variable = sampled_2d_vars_[slot];
-    if (!variable) {
-        variable = NewId();
-        Emit(declarations_, Op::kVariable, {sampled_2d_pointer_, variable, kUniformConstant});
-        Emit(annotations_, Op::kDecorate, {variable, kDescriptorSet, compute_ ? 0u : 1u});
-        const unsigned base = compute_ ? kMaxwellSampledImageBinding : static_cast<unsigned>(stage_) * kMaxwellSampledSlots;
-        Emit(annotations_, Op::kDecorate, {variable, kBinding, base + slot});
-    }
-    sampled_2d_.set(slot);
-    const auto sampled = Load(sampled_2d_type_, variable);
+    const auto sampled = Sampler2D(slot);
     const auto coord = NewId();
     Emit(body_, Op::kCompositeConstruct, {vec2_, coord, FloatOperand(x), FloatOperand(y)});
     const auto result = NewId();
@@ -1353,8 +1377,9 @@ Status Translator::SampleCube(std::uint64_t word, bool scalar) {
     const auto form = static_cast<unsigned>((word >> 53) & 15);
     const auto regular_mode = static_cast<unsigned>((word >> 55) & 7);
     const auto mask = static_cast<unsigned>((word >> 31) & 15);
+    const auto channels = (word >> 50) & 7;
     const bool valid_scalar = (form == 12 || form == 13) && (word & Field(59, 1)) &&
-                              ((word >> 50) & 7) == 4 && first < 254 && second < 254;
+                              (channels == 0 || channels == 4) && first < 254 && second < (channels ? 254u : 255u);
     const bool valid_regular = ((word >> 28) & 7) == 6 && (regular_mode == 0 || regular_mode == 1 || regular_mode == 2) &&
         !((word >> 50) & 1) && !((word >> 54) & 1) && !((word >> 58) & 1) && mask &&
         first + std::popcount(mask) <= 256;
@@ -1382,7 +1407,7 @@ Status Translator::SampleCube(std::uint64_t word, bool scalar) {
     Emit(body_, Op::kImageSampleExplicitLod, {vec4_, result, sampled, coord, 2, FloatOperand(level)});
     unsigned next = first;
     for (unsigned i = 0; i < 4; ++i) {
-        if (scalar || (mask & (1u << i))) {
+        if (scalar ? (channels || i < 3) : (mask & (1u << i))) {
             const auto channel = NewId();
             Emit(body_, Op::kCompositeExtract, {float_, channel, result, i});
             WriteRegister(scalar && i >= 2 ? second + i - 2 : next++, Bitcast(uint_, channel));
@@ -1396,13 +1421,13 @@ Status Translator::QuerySurface(std::uint64_t word) {
     const auto handle_word = static_cast<unsigned>((word >> 36) & 0x1fff);
     const auto mask = static_cast<unsigned>((word >> 31) & 15);
     const auto first = static_cast<unsigned>(word & 255);
-    const bool surface = handle_word >= first_handle_word && handle_word < first_handle_word + 2 * kMaxwellImageSlots;
+    const bool surface = compute_ && handle_word >= first_handle_word && handle_word < first_handle_word + 2 * kMaxwellImageSlots;
     const bool sample = handle_word >= kSampledHandleBase / 4 &&
                         handle_word < kSampledHandleBase / 4 + 2 * kMaxwellSampledSlots;
     if (!Matches(word, UINT64_C(0xdf48000000470000), kDestination | kSourceA | Field(31, 4) | Field(36, 13)) ||
-        (!surface && !sample) || handle_word % 2 || mask == 0 || mask > 3 ||
+        (!surface && !sample) || handle_word % 2 || mask == 0 || (mask > 3 && (surface || mask != 8)) ||
         first + std::popcount(mask) > 256) {
-        return Fail(Errc::kUnsupported, "unsupported Maxwell TXQ dimensions query");
+        return Fail(Errc::kUnsupported, "Maxwell texture instruction TXQ has unsupported dimensions query");
     }
     const auto lod = ReadRegister(SourceA(word));
     if (!lod) {
@@ -1419,11 +1444,18 @@ Status Translator::QuerySurface(std::uint64_t word) {
         valid = Binary(Op::kIEqual, BoolType(), lod, Constant(0));
         size = ImageSize(*image);
     } else {
-        const auto sampler = CubeSampler((handle_word - kSampledHandleBase / 4) / 2);
+        const auto slot = (handle_word - kSampledHandleBase / 4) / 2;
+        const bool cube = compute_ || cube_hints_[slot];
+        const auto sampler = cube ? CubeSampler(slot) : Sampler2D(slot);
         const auto image = NewId();
-        Emit(body_, Op::kImage, {cube_type_, image, sampler});
+        image_query_ = true;
+        Emit(body_, Op::kImage, {cube ? cube_type_ : sampled_2d_image_type_, image, sampler});
         const auto levels = NewId();
         Emit(body_, Op::kImageQueryLevels, {uint_, levels, image});
+        if (mask == 8) {
+            WriteRegister(first, levels);
+            return {};
+        }
         valid = Binary(Op::kULessThan, BoolType(), lod, levels);
         if (!uint2_) {
             uint2_ = NewId();
@@ -1904,6 +1936,7 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
     Translator probe(stage_, bank_one_, compute_, image_formats_, vertex_classes_);
     probe.provenance_probe_ = true;
     probe.fragment_input_map_ = fragment_input_map_;
+    probe.cube_hints_ = cube_hints_;
     BIWA_RETURN_IF_ERROR(probe.LowerFlow(graph));
     using Origins = std::array<std::uint8_t, 256>;
     struct GuardedOrigin {
@@ -2168,6 +2201,81 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         WriteRegister(reg, Bitcast(uint_, Ext(Glsl::kFloor, float_, {FloatOperand(value, true)})));
         return {};
     }
+    if (stage_ == ShaderStage::kFragment) {
+        if (Matches(word, 0x50d9e38000070000ull, kDestination)) {  // VOTE.ANY Rd, PT, PT
+            subgroup_ = true;
+            if (!uint4_) {
+                uint4_ = NewId();
+                Emit(declarations_, Op::kTypeVector, {uint4_, uint_, 4});
+            }
+            const auto ballot = NewId(), mask = NewId();
+            Emit(body_, Op::kBallot, {uint4_, ballot, Constant(3), PredicateValue(kAlways)});
+            Emit(body_, Op::kCompositeExtract, {uint_, mask, ballot, 0});
+            WriteRegister(reg, mask);
+            return {};
+        }
+        const bool lane_id = Matches(word, 0xf0c8000000070000ull, kDestination);
+        if (lane_id || Matches(word, 0xf0c8000003970000ull, kDestination)) {
+            subgroup_ = true;
+            const auto lane = LaneId();
+            WriteRegister(reg, lane_id ? lane : Binary(Op::kISub, uint_,
+                Binary(Op::kShiftLeftLogical, uint_, Constant(1), lane), Constant(1)));
+            return {};
+        }
+        const bool butterfly = Matches(word, 0xef17007cf0070000ull, kDestination | kSourceA | Field(20, 5));
+        const bool indexed = Matches(word, 0xef17007820070000ull, kDestination | kSourceA | kSourceB | Field(34, 1));
+        if (butterfly || indexed) {
+            subgroup_ = true;
+            const auto value = ReadRegister(src);
+            const auto index = indexed ? ReadRegister((word >> 20) & 255) : Constant((word >> 20) & 31);
+            if (!value || !index) return Fail(Errc::kCorrupt, "undefined Maxwell SHFL input");
+            const auto lane = LaneId();
+            auto target = indexed ? Binary(Op::kBitwiseAnd, uint_, index, Constant(31))
+                                  : Binary(Op::kBitwiseXor, uint_, lane, index);
+            if (indexed && !(word & Field(34, 1))) {  // Clamp 30 keeps the caller for index 31.
+                target = Select(uint_, Binary(Op::kULessThan, BoolType(), target, Constant(31)), target, lane);
+            }
+            const auto result = NewId();
+            Emit(body_, Op::kShuffle, {uint_, result, Constant(3), value, target});
+            WriteRegister(reg, result);
+            return {};
+        }
+    }
+    if (Matches(word, 0x3c80000000070000ull, kDestination | kSourceA | kImmediate | Field(39, 8))) {
+        // LOP3.LUT 0x80 has a single true entry, when all three input bits are one.
+        const auto a = ReadRegister(src);
+        const auto c = ReadRegister((word >> 39) & 255);
+        if (!a || !c) return Fail(Errc::kCorrupt, "undefined Maxwell LOP3 input");
+        WriteRegister(reg, Binary(Op::kBitwiseAnd, uint_, Binary(Op::kBitwiseAnd, uint_, a, Constant(imm)), c));
+        return {};
+    }
+    if (Matches(word, 0x5c47000000070000ull, kDestination | kSourceA | kSourceB | Field(40, 2))) {
+        const auto a = ReadRegister(src);
+        auto b = ReadRegister((word >> 20) & 255);
+        if (!a || !b) return Fail(Errc::kCorrupt, "undefined Maxwell LOP input");
+        if (word & Field(40, 1)) b = Binary(Op::kBitwiseXor, uint_, b, Constant(~0u));
+        WriteRegister(reg, Binary(word & Field(41, 1) ? Op::kBitwiseOr : Op::kBitwiseAnd, uint_, a, b));
+        return {};
+    }
+    if (Matches(word, 0x3800010200070000ull, kDestination | kSourceA)) {  // BFE.U32.BREV 0x2000
+        const auto a = ReadRegister(src);
+        if (!a) return Fail(Errc::kCorrupt, "undefined Maxwell BFE.BREV input");
+        const auto reversed = NewId();
+        Emit(body_, Op::kBitReverse, {uint_, reversed, a});
+        WriteRegister(reg, reversed);
+        return {};
+    }
+    if (Matches(word, 0x5c30000000070000ull, kDestination | kSourceB | Field(41, 1))) {
+        const auto b = ReadRegister((word >> 20) & 255);
+        if (!b) return Fail(Errc::kCorrupt, "undefined Maxwell FLO input");
+        auto msb = Ext(Glsl::kFindUMsb, uint_, {b});
+        if (word & Field(41, 1)) {  // FLO.U32.SH counts shifts, preserving the zero-input sentinel.
+            msb = Select(uint_, Binary(Op::kIEqual, BoolType(), b, Constant(0)), msb,
+                         Binary(Op::kISub, uint_, Constant(31), msb));
+        }
+        WriteRegister(reg, msb);
+        return {};
+    }
     // SHF.L.W with a zero low word is a 32-bit wrapping left shift.
     if (Matches(word, 0x5bfc00000007ff00ull, kDestination | kSourceB | Field(39, 8))) {
         const auto value = ReadRegister((word >> 39) & 255);
@@ -2210,9 +2318,10 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         }
         return MultiplyOrAdd(word, *operand, mul_constant ? Op::kFMul : Op::kFAdd, ftz);
     }
-    if (Matches(word, UINT64_C(0x1e00000000070000), arithmetic_registers | Field(20, 32) | Field(53, 1))) {
+    if (Matches(word, UINT64_C(0x1e00000000070000), arithmetic_registers | Field(20, 32) | Field(53, 1) | Field(55, 1))) {
         const auto immediate = Constant(static_cast<std::uint32_t>(word >> 20));
-        return MultiplyOrAdd(word & ~Field(20, 32), immediate, Op::kFMul, (word >> 53) & 1);
+        const auto modifiers = (word & ~Field(20, 32)) | ((word & Field(55, 1)) >> 5);  // FMUL32I.SAT
+        return MultiplyOrAdd(modifiers, immediate, Op::kFMul, (word >> 53) & 1);
     }
     constexpr auto fma_operands = arithmetic_registers | Field(39, 8) | Field(48, 3) | Field(53, 1);
     const bool fma_reg = Matches(word, UINT64_C(0x5980000000070000), fma_operands | kSourceB);
@@ -2284,15 +2393,16 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         return SampleShadow(word);
     }
     const bool isetp_reg = Matches(word, UINT64_C(0x5b64038000070007), kSourceA | kSourceB | Field(3, 3) | Field(48, 1));
+    const bool isetp_ne = Matches(word, UINT64_C(0x5b6a038000070007), kSourceA | kSourceB | Field(3, 3) | Field(48, 1));
     const bool isetp_imm =
         Matches(word, UINT64_C(0x3664038000070007), kSourceA | immediate_integer | Field(3, 3) | Field(48, 1));
-    if (isetp_reg || isetp_imm) {  // ISETP.EQ.AND, second destination and input predicate PT
+    if (isetp_reg || isetp_ne || isetp_imm) {  // ISETP.EQ/NE.AND, second destination and input predicate PT
         const auto lhs = ReadRegister(src);
-        const auto rhs = isetp_reg ? ReadRegister((word >> 20) & 255) : Constant(imm);
+        const auto rhs = !isetp_imm ? ReadRegister((word >> 20) & 255) : Constant(imm);
         if (!lhs || !rhs) {
             return Fail(Errc::kCorrupt, "Maxwell ISETP reads an undefined register");
         }
-        WritePredicate((word >> 3) & 7, Binary(Op::kIEqual, BoolType(), lhs, rhs));
+        WritePredicate((word >> 3) & 7, Binary(isetp_ne ? Op::kINotEqual : Op::kIEqual, BoolType(), lhs, rhs));
         return {};
     }
     if ((word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x4b60000000000000)) {
@@ -2556,7 +2666,7 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     if (Matches(word, UINT64_C(0x5d00000000070000), half_register | Field(32, 1) | Field(35, 2) | Field(39, 8))) {
         return HalfArithmetic(word, HalfForm::kFmaRegister);
     }
-    if (Matches(word, UINT64_C(0x7000000000070000), half_operands | kImmediate | Field(39, 8) | Field(53, 2))) {
+    if (Matches(word, UINT64_C(0x7000000000070000), half_operands | kImmediate | Field(39, 8) | Field(51, 1) | Field(53, 2))) {
         return HalfArithmetic(word, HalfForm::kFmaImmediate);
     }
     if (stage_ == ShaderStage::kFragment && Matches(word, UINT64_C(0xe083ffbfcff7ff00), dst)) {
@@ -2720,6 +2830,10 @@ Status Translator::LowerInstruction(std::uint64_t word) {
             }
         }
         return {};
+    }
+    if (!compute_ && (word >> 51) == (0xdf48000000000000ull >> 51)) return QuerySurface(word);
+    if (stage_ == ShaderStage::kFragment && (word & 0xf7e0000000000000ull) == 0xd1a0000000000000ull) {
+        return SampleCube(word, true);
     }
     if (!compute_ && (word & UINT64_C(0xf600000000000000)) == UINT64_C(0xd000000000000000)) {
         return Sample2D(word, true);
@@ -2948,6 +3062,17 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
         }
         Specialize(*graph, selectors);
     }
+    // TXQ does not encode dimensionality and may precede the first cube sample.
+    if (stage_ == ShaderStage::kFragment) {
+        for (const auto& [pc, node] : graph->instructions) {
+            const auto word = node.word;
+            if (Predicate(word) == kNever || (word & 0xf7e0000000000000ull) != 0xd1a0000000000000ull) continue;
+            const auto handle = static_cast<unsigned>((word >> 36) & 0x1fff) * 4;
+            if (handle >= kSampledHandleBase && handle < kSampledHandleBase + 8 * kMaxwellSampledSlots && !(handle % 8)) {
+                cube_hints_.set((handle - kSampledHandleBase) / 8);
+            }
+        }
+    }
     if (std::ranges::any_of(graph->instructions, [](const auto& item) {
             const auto w = item.second.word;
             return IsGlobalAccess(w) || IsReduction(w) || IsMufu(w, 0) || IsMufu(w, 1);
@@ -2974,10 +3099,15 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
 
     DeclareUniforms();
     const auto entry_label = NewId();
-    Words spirv{0x07230203, compute_ || buffer_block_ptr_ ? 0x00010300u : 0x00010000u, 0, next_id_, 0};
+    Words spirv{0x07230203, compute_ || buffer_block_ptr_ || subgroup_ ? 0x00010300u : 0x00010000u, 0, next_id_, 0};
     Emit(spirv, Op::kCapability, {1});  // Shader
+    if (subgroup_) {
+        Emit(spirv, Op::kCapability, {61});  // GroupNonUniform
+        Emit(spirv, Op::kCapability, {64});  // GroupNonUniformBallot
+        Emit(spirv, Op::kCapability, {65});  // GroupNonUniformShuffle
+    }
     if (clip_distance_) Emit(spirv, Op::kCapability, {32});  // ClipDistance
-    if (uint2_) {
+    if (uint2_ || image_query_) {
         Emit(spirv, Op::kCapability, {50});  // ImageQuery
     }
     if (extended_image_formats_) {
@@ -2993,6 +3123,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     if (output_) {
         interfaces.push_back(output_);
     }
+    if (lane_input_) interfaces.push_back(lane_input_);
     for (const auto input : compute_inputs_) {
         if (input) {
             interfaces.push_back(input);
@@ -3028,7 +3159,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     spirv.insert(spirv.end(), body_.begin(), body_.end());
     return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
                          std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, graphics_storage_, used_inputs_,
-                         clip_distance_ != 0, depth_slots_};
+                         clip_distance_ != 0, depth_slots_, subgroup_};
 }
 
 }  // namespace

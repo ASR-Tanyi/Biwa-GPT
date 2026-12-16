@@ -501,6 +501,7 @@ struct VulkanFrame::Impl {
     VkBool32 depth_clamp_supported = VK_FALSE;
     VkBool32 clip_distance_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
+    bool fragment_subgroup_supported = false;
     VkBool32 fragment_atomics_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
     VkBool32 bc_supported = VK_FALSE;
@@ -654,8 +655,11 @@ Status VulkanFrame::Impl::ChooseDevice() {
         return std::unexpected(devices.error());
     }
     for (const auto candidate : *devices) {
-        VkPhysicalDeviceProperties properties{};
-        vk.GetPhysicalDeviceProperties(candidate, &properties);
+        VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 details{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        details.pNext = &subgroup;
+        vk.GetPhysicalDeviceProperties2(candidate, &details);
+        const auto& properties = details.properties;
         if (properties.apiVersion < VK_API_VERSION_1_3) {
             continue;
         }
@@ -707,6 +711,11 @@ Status VulkanFrame::Impl::ChooseDevice() {
             }
 #endif
             choice = {candidate, i, discrete};
+            constexpr VkSubgroupFeatureFlags operations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+                VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+            fragment_subgroup_supported = subgroup.subgroupSize > 0 && subgroup.subgroupSize <= 32 &&
+                (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+                (subgroup.supportedOperations & operations) == operations;
             limits = properties.limits;
             dynamic_rendering_supported = dynamic.dynamicRendering;
             depth_clamp_supported = features.features.depthClamp;
@@ -2183,6 +2192,9 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         return false;
     });
     for (const auto& draw : draws) {
+        if (draw.shaders[1] && draw.shaders[1]->fragment_subgroup && !fragment_subgroup_supported) {
+            return Fail(Errc::kUnsupported, "fragment shader needs ballot and shuffle with at most 32 lanes");
+        }
         const auto resources = DrawLayout(draw);
         if (!resources) {
             return std::unexpected(resources.error());

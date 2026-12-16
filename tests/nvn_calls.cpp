@@ -1444,6 +1444,9 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     // ((0xffffffff + 1) >> 16) + 2 = 0x10002. LEA.HI adds 8 >> 1, SHR yields 0x4001.
     constexpr auto integer_code = std::to_array<std::uint64_t>({
         0, 0x010000000087f004, 0x010ffffffff7f005, 0x010000000017f006,
+        // Preserve bit 3 through a LUT, reverse it, count leading zeros, then reconstruct 8.
+        0, 0x3d8002ffffe70404, 0x3800010200070404, 0x5c30020000470004,
+        0, 0x5bfc03000047ff04, 0x5c4702000ff70404, 0x5c4701000ff70404,
         0, 0x010000000027f003, 0x5cc001a000670503, 0x5bdf7f81f0370404,
         0, 0x3828000000270404, 0x365b138400170400, 0x3655138400170401,
         0, 0x3655138000170402, 0x0103f8000007f003, 0xe30000000007000f,
@@ -1454,15 +1457,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shifted integer sum mismatch\n";
         return false;
     }
-    // Compare references 0.75 and 0.25 against 0.5 with LESS. Only the green channel passes.
-    constexpr auto shadow_code = std::to_array<std::uint64_t>({
-        0, 0x5c9807800ff70004, 0x0103f0000007f005, 0x0103f0000007f006,
-        0, 0x0103f4000007f007, 0xc03e0080b0770400, 0x0103e8000007f007,
-        0, 0xc03e0080b0770401, 0x5c9807800ff70002, 0x0103f8000007f003,
-        0, 0xe30000000007000f, 0, 0,
-    });
     constexpr auto shadow = kMemory + 0xe900, compare_sampler = kMemory + 0xea00;
-    if (!write_stage(fragment, biwa::test::kSampledFragment.header, shadow_code) ||
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kShadowCode) ||
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
         !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
         !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||

@@ -49,7 +49,7 @@ struct VulkanLibrary {
     F(DestroyInstance)                    \
     F(EnumeratePhysicalDevices)            \
     F(GetPhysicalDeviceFeatures2)          \
-    F(GetPhysicalDeviceProperties)         \
+    F(GetPhysicalDeviceProperties2)        \
     F(GetPhysicalDeviceFormatProperties)   \
     F(GetPhysicalDeviceMemoryProperties)   \
     F(GetPhysicalDeviceQueueFamilyProperties) \

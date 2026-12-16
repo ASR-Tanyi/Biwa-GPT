@@ -3866,6 +3866,18 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 for (const auto type : submitted.layout.Classes()) {
                                     detail += "-fiu"[static_cast<unsigned>(type)];
                                 }
+                                for (unsigned loc = 0; loc < submitted.layout.attributes.size(); ++loc) {
+                                    const auto& attr = submitted.layout.attributes[loc];
+                                    if (!attr.format) continue;
+                                    detail += std::format(", A{} fmt {:#x} stream {}+{} stride {}", loc, attr.format,
+                                                          attr.stream, attr.offset, submitted.layout.bindings[attr.stream].stride);
+                                }
+                                if (const auto& fragment = draw.shaders[1]) {
+                                    const auto code = std::span(fragment->image).first(fragment->code_size);
+                                    const auto digest = Sha256Of(code);
+                                    detail += std::format(", paired fragment {:#x} bytes SHA-256 ", code.size());
+                                    for (auto byte : std::span(digest).first<8>()) detail += std::format("{:02x}", byte);
+                                }
                                 for (const auto& selector : selectors) {
                                     detail += std::format(", UBO {}+{:#x}={}", selector.word.slot,
                                                           selector.word.offset, selector.value);

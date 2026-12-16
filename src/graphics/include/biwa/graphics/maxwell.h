@@ -77,6 +77,8 @@ struct MaxwellShader {
     bool clip_distance = false;
     std::bitset<kMaxwellSampledSlots> depth_compare_2d_array{};
 
+    bool fragment_subgroup = false;
+
     auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
 };
 

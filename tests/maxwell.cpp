@@ -58,6 +58,27 @@ bool CheckCompute(const char* dump) {
     return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
 }
 
+bool CheckShadow(const char* dump) {
+    using namespace biwa::graphics;
+    auto code = biwa::test::kShadowCode;
+    std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
+    std::memcpy(image.data(), biwa::test::kSampledFragment.header.data(), kMaxwellHeaderSize);
+    const auto translate = [&] {
+        std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+        return TranslateMaxwell(image);
+    };
+    const auto shader = translate();
+    if (!shader || !shader->fragment_subgroup || !shader->depth_compare_2d_array[0] ||
+        shader->GraphicsTextures().count() != 1 || !HasOpcode(shader->spirv, 89) ||
+        !HasOpcode(shader->spirv, 339) || !HasOpcode(shader->spirv, 345)) return false;
+    code[9] = biwa::test::kSampledFragment.code[3];  // Cannot mix 2D color and array shadow on one slot.
+    if (translate()) return false;
+    code[9] = 0xebf9000000c70402;  // RED.MIN.U128 is not a 32-bit atomic OR.
+    const auto unsupported = translate();
+    if (unsupported || unsupported.error().message().find("unsupported Maxwell opcode") == std::string::npos) return false;
+    return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
+}
+
 bool CheckReduction(const char* dump) {
     using namespace biwa::graphics;
     auto code = biwa::test::kReductionCode;
@@ -294,6 +315,22 @@ bool CheckSampled(const char* dump) {
         std::cerr << shader.error() << '\n';
         return false;
     }
+    const auto saved = code;
+    code[3] = 0xdf4800840047ff08;  // TXQ levels before the first sample
+    code[5] = 0x0103f8000007f006;
+    code[6] = 0x5c9807800ff70007;
+    code[7] = 0xd9a2008020670400;  // TEXS.LL RGB, cube slot zero
+    code[9] = 0x712b03c030070502;  // HFMA2 immediate with negated addend
+    code[10] = 0x0103f8000007f003;
+    code[11] = 0xe30000000007000f;
+    const auto cube = translate();
+    if (!cube) std::cerr << cube.error() << std::endl;
+    if (!cube || !cube->cubes[0] || cube->sampled_2d.any() || !HasOpcode(cube->spirv, 106)) return false;
+    code[7] = saved[3];
+    const auto flat = translate();
+    if (!flat) std::cerr << flat.error() << std::endl;
+    if (!flat || !flat->sampled_2d[0] || flat->cubes.any()) return false;
+    code = saved;
     const auto original = code[13];
     code[13] = 0x50900380e0077007; // PSETP.AND.AND P0, PT, PT, PT, PT
     const auto always = translate();
@@ -443,12 +480,13 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11 && argc != 12) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
+        !CheckShadow(argc >= 12 ? argv[11] : nullptr) ||
         !CheckReduction(argc >= 11 ? argv[10] : nullptr) ||
         !CheckTrig(argc >= 10 ? argv[9] : nullptr) ||
         !CheckComputeResources(argc >= 7 ? argv[6] : nullptr) ||
