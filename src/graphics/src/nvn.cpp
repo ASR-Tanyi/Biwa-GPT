@@ -2155,7 +2155,8 @@ void NvnFrame::ResolveCompute(DispatchRange& dispatch, const Resource* pool, con
                 (!view.format || view.format == texture->format) && !view.depth_stencil_mode &&
                 view.swizzle == TextureView::kIdentitySwizzle && !view.first_layer && view.layers == 1 &&
                 !view.first_level && view.levels == 1 && texture->levels == 1 && !state.compare_mode &&
-                !state.reduction && !state.min_filter && !state.mag_filter && state.max_anisotropy <= 1.f) {
+                !state.reduction && state.min_filter <= 4 && state.min_filter % 2 == 0 &&
+                !state.mag_filter && state.max_anisotropy <= 1.f) {
                 dispatch.depth_samples[slot] = FrameDepthSample{texture->id, texture->extent, {state.wrap_s, state.wrap_t}};
                 continue;
             }
@@ -2561,11 +2562,15 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
     const auto& sampler = binding.sampler;
     const auto bc1 = [](auto f) { return f == kBc1RgbaUnorm || f == kBc1RgbaSrgb; };
     const auto bc7 = [](auto f) { return f == kBc7Unorm || f == kBc7Srgb; };
-    if (target != kTexture2D || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
-        view.layers != 1 || !view.levels || view.depth_stencil_mode ||
-        (!CompatibleColorView(texture.format, format) && !(format == texture.format && CompressedBytes(format)) &&
-         !(bc1(texture.format) && bc1(format)) && !(bc7(texture.format) && bc7(format))) ||
-        sampler.compare_mode || sampler.reduction) {
+    const bool shadow = texture.format == kDepth24Stencil8Format && format == texture.format &&
+        (target == kTexture2DArray || target == kTexture2D) && view.swizzle == TextureView::kIdentitySwizzle &&
+        sampler.compare_mode == 1 && sampler.compare_func >= 1 && sampler.compare_func <= 8;
+    const bool cube = target == kTextureCube && view.layers == 6 && texture.extent.width == texture.extent.height;
+    const bool color = (cube || (target == kTexture2D && view.layers == 1)) && !sampler.compare_mode &&
+        (CompatibleColorView(texture.format, format) || (format == texture.format && CompressedBytes(format)) ||
+         (bc1(texture.format) && bc1(format)) || (bc7(texture.format) && bc7(format)));
+    if ((!shadow && !color) || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
+        !view.layers || !view.levels || view.depth_stencil_mode || sampler.reduction) {
         return Failf(Errc::kUnsupported, "sampled slot {} has unsupported format {:#x}, view {:#x}, target {:#x}, "
                      "{} layers or sampler compare/reduction", binding.slot, texture.format, format, target, view.layers);
     }
@@ -2575,7 +2580,7 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
         sampler.lod_min, sampler.lod_max, sampler.lod_bias, sampler.max_anisotropy, sampler.border,
         [this, keep = binding.texture, &context](auto level, auto layer) {
             return SampledTexels(*keep, context, level, layer);
-        }};
+        }, view.layers, static_cast<std::uint8_t>(shadow ? sampler.compare_func : 0)};
 }
 
 Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, BiwaNsoContext& context,
@@ -3621,8 +3626,24 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 for (unsigned slot = 0; slot < job.cubes.size(); ++slot) {
                     if ((*shader)->sampled_2d[slot]) {
                         if (!dispatch->depth_samples[slot]) {
-                            return Stop("nvnQueueSubmitCommands", std::format(
-                                "compute slot {} needs a nearest 2D depth sampler", slot));
+                            const auto handle = dispatch->texture_handles[slot];
+                            auto detail = std::format("compute slot {} needs a nearest 2D depth sampler (handle {:#x}",
+                                                      slot, handle.value_or(0));
+                            if (texture_pool && sampler_pool && handle) {
+                                SampledBinding info{slot, *handle};
+                                ResolveSampled(info, texture_pool, sampler_pool);
+                                if (info.texture) {
+                                    const auto& t = *info.texture;
+                                    const auto& v = info.view;
+                                    const auto& s = info.sampler;
+                                    detail += std::format(", format {:#x} target {} levels {} view {:#x}/{} mip {}/{} "
+                                        "layer {}/{} swizzle {:#x} mode {} filters {}/{} compare {} reduction {} aniso {}",
+                                        t.format, t.target, t.levels, v.format, v.target, v.first_level, v.levels,
+                                        v.first_layer, v.layers, v.swizzle, v.depth_stencil_mode, s.min_filter, s.mag_filter,
+                                        s.compare_mode, s.reduction, s.max_anisotropy);
+                                }
+                            }
+                            return Stop("nvnQueueSubmitCommands", detail + ")");
                         }
                         job.depth_samples[slot] = dispatch->depth_samples[slot];
                     }
@@ -3862,6 +3883,12 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             }
                             auto& buffer = submitted.storage[i][slot];
                             buffer.address = pool->builder.storage + range.offset;
+                            if ((*shader)->buffers[slot].write) {
+                                if (!Probe(context, buffer.address, range.size, true)) {
+                                    return MemoryFault(context, buffer.address);
+                                }
+                                storage_dirty.push_back({buffer.address, range.size});
+                            }
                             buffer.bytes.resize(range.size);
                             if (!snapshot(buffer.address, buffer.bytes)) return MemoryFault(context, buffer.address);
                             storage_bound.push_back({buffer.address, range.size});
@@ -3895,7 +3922,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             }
                         }
                         for (unsigned slot = 0; slot < kMaxwellSampledSlots; ++slot) {
-                            if (!(*shader)->sampled_2d[slot]) {
+                            if (!(*shader)->GraphicsTextures()[slot]) {
                                 continue;
                             }
                             const auto& stage = draw.sampled[i];
@@ -3919,6 +3946,13 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             if (!sampled) {
                                 failure_ = std::move(sampled.error()).WithContext("nvnQueueSubmitCommands");
                                 return BIWA_NSO_HOST_CALLBACK_FAILED;
+                            }
+                            const auto target = binding.view.target == TextureView::kInheritTarget
+                                ? binding.texture->target : binding.view.target;
+                            if ((*shader)->depth_compare_2d_array[slot] != bool(sampled->compare_func) ||
+                                (*shader)->cubes[slot] != (target == kTextureCube)) {
+                                return Stop("nvnQueueSubmitCommands", std::format(
+                                    "graphics stage {} slot {} sampler type disagrees with shader", i, slot));
                             }
                             submitted.sampled[i].push_back(std::move(*sampled));
                         }

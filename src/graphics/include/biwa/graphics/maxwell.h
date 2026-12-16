@@ -75,6 +75,9 @@ struct MaxwellShader {
     std::bitset<kMaxwellStorageSlots> graphics_storage{};
     VertexClasses inputs{};  // Only locations actually read by the shader.
     bool clip_distance = false;
+    std::bitset<kMaxwellSampledSlots> depth_compare_2d_array{};
+
+    auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
 };
 
 struct DriverConstants {

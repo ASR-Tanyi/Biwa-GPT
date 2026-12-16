@@ -207,7 +207,7 @@ std::optional<BrxTable> FindBrxTable(Pc pc, std::uint64_t branch, const Read& re
 
 inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const std::byte> constants) {
     Graph graph;
-    using Stack = std::vector<Pc>;
+    using Stack = std::vector<std::pair<Pc, bool>>; // Target and whether it belongs to PBK.
     std::map<Pc, Stack> stacks{{kEntry, {}}};
     std::vector<Pc> pending{kEntry};
     std::map<Pc, bool> table_interiors;
@@ -251,16 +251,18 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
             return unconditional ? Status{} : enqueue(following, stack, true);
         };
         constexpr auto displacement = UINT64_C(0x00000ffffff00000);
-        if (opcode == UINT64_C(0xe290000000000000)) {  // SSY
+        const bool push_break = opcode == UINT64_C(0xe2a0000000000000);
+        if (push_break || opcode == UINT64_C(0xe290000000000000)) {  // PBK or SSY
             if ((word & ~displacement) != opcode || stack.size() == 16) {
-                return Failf(Errc::kUnsupported, "unsupported Maxwell SSY at +0x{:x}", pc);
+                return Failf(Errc::kUnsupported, "unsupported Maxwell {} at +0x{:x}", push_break ? "PBK" : "SSY", pc);
             }
             const auto target = SkipSchedule(BranchBase(pc, word));
             if (target >= code.size() || target % 8 != 0) {
-                return Failf(Errc::kCorrupt, "Maxwell SSY at +0x{:x} has invalid target +0x{:x}", pc, target);
+                return Failf(Errc::kCorrupt, "Maxwell {} at +0x{:x} has invalid target +0x{:x}",
+                             push_break ? "PBK" : "SSY", pc, target);
             }
             auto pushed = stack;
-            pushed.push_back(target);
+            pushed.emplace_back(target, push_break);
             node.flow = Flow::kSsy;
             graph.dispatch = true;
             BIWA_RETURN_IF_ERROR(enqueue(following, pushed, false));
@@ -275,13 +277,23 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
         } else if ((word & ~(displacement | kPredicate)) == UINT64_C(0xe24000000000000f)) {  // BRA
             BIWA_RETURN_IF_ERROR(branch(SkipSchedule(BranchBase(pc, word)), stack));
         } else if ((word & ~kPredicate) == UINT64_C(0xf0f800000000000f)) {  // SYNC
-            if (stack.empty()) {
+            if (stack.empty() || stack.back().second) {
                 return Failf(Errc::kCorrupt, "Maxwell SYNC at +0x{:x} has no SSY", pc);
             }
             auto popped = stack;
             popped.pop_back();
             graph.dispatch = true;
-            BIWA_RETURN_IF_ERROR(branch(stack.back(), popped));
+            BIWA_RETURN_IF_ERROR(branch(stack.back().first, popped));
+        } else if ((word & ~kPredicate) == UINT64_C(0xe34000000000000f)) {  // BRK
+            auto popped = stack;
+            while (!popped.empty() && !popped.back().second) popped.pop_back();
+            if (popped.empty()) {
+                return Failf(Errc::kCorrupt, "Maxwell BRK at +0x{:x} has no PBK", pc);
+            }
+            const auto target = popped.back().first;
+            popped.pop_back();
+            graph.dispatch = true;
+            BIWA_RETURN_IF_ERROR(branch(target, popped));
         } else if ((word & ~(displacement | kPredicate | UINT64_C(0xff00))) ==
                    UINT64_C(0xe25000000000000f)) {  // BRX
             const auto table = FindBrxTable(pc, word, read);

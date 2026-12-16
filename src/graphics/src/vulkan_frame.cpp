@@ -501,6 +501,7 @@ struct VulkanFrame::Impl {
     VkBool32 depth_clamp_supported = VK_FALSE;
     VkBool32 clip_distance_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
+    VkBool32 fragment_atomics_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
     VkBool32 bc_supported = VK_FALSE;
     VkBool32 astc_ldr_supported = VK_FALSE;
@@ -714,6 +715,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             astc_ldr_supported = features.features.textureCompressionASTC_LDR;
             anisotropy_supported = features.features.samplerAnisotropy;
             bias_clamp_supported = features.features.depthBiasClamp;
+            fragment_atomics_supported = features.features.fragmentStoresAndAtomics;
             storage_formats_supported = features.features.shaderStorageImageExtendedFormats;
             break;
         }
@@ -737,6 +739,7 @@ Status VulkanFrame::Impl::CreateDevice() {
     info.pQueueCreateInfos = &family;
     VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
     VkPhysicalDeviceFeatures features{};
+    features.fragmentStoresAndAtomics = fragment_atomics_supported;
     features.shaderStorageImageExtendedFormats = storage_formats_supported;
     features.shaderClipDistance = clip_distance_supported;
     features.textureCompressionBC = bc_supported;
@@ -1223,7 +1226,12 @@ struct VulkanFrame::Impl::ComputeBatch {
                 const auto& shader = draw.shaders[stage];
                 if (!shader) continue;
                 for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
-                    if (shader->graphics_storage[slot]) BIWA_RETURN_IF_ERROR(add(draw.storage[stage][slot], false));
+                    if (!shader->graphics_storage[slot]) continue;
+                    const bool write = shader->buffers[slot].write;
+                    if (write && (stage != 1 || !owner.fragment_atomics_supported)) {
+                        return Fail(Errc::kUnsupported, "Vulkan fragment stores and atomics required");
+                    }
+                    BIWA_RETURN_IF_ERROR(add(draw.storage[stage][slot], write));
                 }
             }
         }
@@ -1264,7 +1272,7 @@ struct VulkanFrame::Impl::ComputeBatch {
                  VkPipelineStageFlags stages) const {
         const VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, source, destination,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, storage.buffer, Offset(address), size};
-        owner.vk.CmdPipelineBarrier(owner.commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        owner.vk.CmdPipelineBarrier(owner.commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             stages, 0, 0, nullptr, 1, &barrier, 0, nullptr);
     }
 
@@ -1891,7 +1899,7 @@ Result<const DrawTextureLayout*> VulkanFrame::Impl::DrawLayout(const FrameDraw& 
                                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, kShaderStages[stage], nullptr});
             }
         }
-        const auto mask = draw.shaders[stage]->sampled_2d;
+        const auto mask = draw.shaders[stage]->GraphicsTextures();
         if (mask.count() > std::min(limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages)) {
             return Fail(Errc::kUnsupported, "graphics texture bindings exceed per-stage Vulkan limits");
         }
@@ -2032,7 +2040,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, kGraphicsStorageBinding + index,
                               0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[index], nullptr});
         }
-        const auto mask = draw.shaders[stage]->sampled_2d;
+        const auto mask = draw.shaders[stage]->GraphicsTextures();
         for (unsigned slot = 0; slot < mask.size(); ++slot) {
             if (!mask[slot]) {
                 continue;
@@ -2043,8 +2051,13 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 return Failf(Errc::kInvalidArgument, "graphics stage {} texture slot {} is unbound", stage, slot);
             }
             const auto& bound = *it;
-            auto format = ColorFormat(bound.view_format);
-            auto base = ColorFormat(bound.format);
+            const bool shadow = draw.shaders[stage]->depth_compare_2d_array[slot];
+            const bool cube = draw.shaders[stage]->cubes[slot];
+            if (shadow != bool(bound.compare_func) || bound.compare_func > 8 || bound.layer_count != (cube ? 6u : 1u)) {
+                return Fail(Errc::kUnsupported, "unsupported texture layer count or comparison mode");
+            }
+            auto format = shadow ? kDepthFormat : ColorFormat(bound.view_format);
+            auto base = shadow ? kDepthFormat : ColorFormat(bound.format);
             if (!CompatibleSampledView(base, format)) {
                 return Fail(Errc::kUnsupported, "incompatible sampled image view format");
             }
@@ -2060,7 +2073,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             if (&image == target) {
                 return Fail(Errc::kUnsupported, "graphics draw samples its active color attachment");
             }
-            if (bound.layer >= image.layers || bound.first_level >= image.levels || !bound.level_count ||
+            if (bound.layer >= image.layers || bound.layer_count > image.layers - bound.layer ||
+                bound.first_level >= image.levels || !bound.level_count ||
                 bound.level_count > image.levels - bound.first_level ||
                 bound.min_filter > 5 || bound.mag_filter > 1 ||
                 std::ranges::any_of(bound.wrap, [&](auto v) { return v >= wrap.size() || wrap[v] == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM; }) ||
@@ -2071,20 +2085,36 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             VkFormatProperties features{};
             vk.GetPhysicalDeviceFormatProperties(choice.device, format, &features);
             const auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                (bound.mag_filter || bound.min_filter % 2 || bound.min_filter >= 4 || bound.anisotropy > 1.f
+                (!shadow && (bound.mag_filter || bound.min_filter % 2 || bound.min_filter >= 4 || bound.anisotropy > 1.f)
                      ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
             if ((features.optimalTilingFeatures & required) != static_cast<VkFormatFeatureFlags>(required)) {
                 return Failf(Errc::kUnsupported, "graphics texture slot {} has unsupported format/filter combination", slot);
             }
-            const auto prior = compute.written_slices.find(&image);
-            BIWA_RETURN_IF_ERROR(UploadSampled(image, bound, written.contains(&image),
-                prior != compute.written_slices.end() ? &prior->second : nullptr));
-            const auto view = View(image, {format, VK_IMAGE_ASPECT_COLOR_BIT, bound.first_level, bound.level_count,
-                                          bound.layer, 1, VK_IMAGE_VIEW_TYPE_2D, bound.swizzle, true});
+            if (shadow) {
+                if (bound.layer || bound.first_level || bound.level_count != 1 ||
+                    (!image.initialized && !written.contains(&image))) {
+                    return Fail(Errc::kUnsupported, "shadow sample requires initialized depth at level and layer zero");
+                }
+            } else {
+                const auto prior = compute.written_slices.find(&image);
+                auto source = bound;
+                for (unsigned layer = 0; layer < bound.layer_count; ++layer) {
+                    source.layer = bound.layer + layer;
+                    BIWA_RETURN_IF_ERROR(UploadSampled(image, source, written.contains(&image),
+                        prior != compute.written_slices.end() ? &prior->second : nullptr));
+                }
+            }
+            const auto type = cube ? VK_IMAGE_VIEW_TYPE_CUBE : shadow ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            const auto view = View(image, {format, shadow ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                bound.first_level, bound.level_count, bound.layer, bound.layer_count, type, bound.swizzle, true});
             if (!view) {
                 return std::unexpected(view.error());
             }
             VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            if (shadow) {
+                sampler.compareEnable = VK_TRUE;
+                sampler.compareOp = static_cast<VkCompareOp>(bound.compare_func - 1);
+            }
             sampler.magFilter = bound.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
             sampler.minFilter = bound.min_filter % 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
             sampler.mipmapMode = bound.min_filter >= 4 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -3271,6 +3301,9 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         if (!draw_pipelines) {
             return std::unexpected(draw_pipelines.error());
         }
+        if (depth && sample_uses.contains(depth->image)) {
+            return Fail(Errc::kUnsupported, "graphics draw samples its active depth attachment");
+        }
         const bool preserve_contents = target.image && (target.image->initialized || written.contains(target.image));
         if (target.image) {
             written.insert(target.image);
@@ -3341,14 +3374,15 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
             RecordDraws(pass.target, depth ? &*depth : nullptr, desc.clear, draws.subspan(desc.first_draw, desc.draw_count),
                         pass.pipelines, desc.first_draw, !pass.preserve_contents);
-            // Compute dispatches already publish their writes to all shader stages.
-            // Order the inverse WAR hazard before a later dispatch overwrites shared storage.
+            // Make fragment atomics visible to subsequent passes and dispatches.
             const auto pass_draws = draws.subspan(desc.first_draw, desc.draw_count);
             if (!compute.dirty_ranges.empty() && std::ranges::any_of(pass_draws, [](const FrameDraw& draw) {
                     return std::ranges::any_of(draw.shaders, [](const auto& s) { return s && s->graphics_storage.any(); });
                 })) {
+                const VkMemoryBarrier storage{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
                 vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+                                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &storage, 0, nullptr, 0, nullptr);
             }
         } else {
             auto& image = *pass.target.image;

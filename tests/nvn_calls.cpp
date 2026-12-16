@@ -1132,7 +1132,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     }
     bool sparse = false;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
-    bool storage_read = false;
+    bool storage_read = false, fragment_mask = false;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
     const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false) {
@@ -1156,6 +1156,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (permutation && (!Write(&memory, data + 0xd8, &permutation, 4) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 9, vertices + 256, 4}) ||
                 !call("nvnCommandBufferUpdateUniformBuffer", {secondary, vertices + 256, 4, 0, 4, data + 0xd8}))) ||
+            (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {secondary, 1, 0, storage_address, 32})) ||
             (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
                               !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
@@ -1416,6 +1417,82 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, storage_address, storage.data(), sizeof(storage)) ||
         !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
         std::cerr << "Vertex LDG lost the indexed UBO offset or the inherited graphics SSBO\n";
+        return false;
+    }
+    // The fragment stage aliases the vertex SSBO. Set bit (35 & 31) in
+    // word two and verify that the original bits survive the atomic update.
+    constexpr auto mask_code = std::to_array<std::uint64_t>({
+        0, 0x4c98078014470008, 0x4c98078014570009, 0x010000000237f005,
+        0, 0x010000000017f003, 0x5bfc01800057ff02, 0xebf9000083070802,
+        0, 0x5c9807800ff70000, 0x0103f8000007f001, 0x5c9807800ff70002,
+        0, 0x0103f8000007f003, 0xe30000000007000f, 0,
+    });
+    fragment_mask = true;
+    std::array<std::uint32_t, 8> mask{0, 0x3f800000, 0x4000, 17, 18, 19, 20, 21};
+    auto expected = mask;
+    expected[2] |= 8;
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, mask_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !Write(&memory, storage_address, mask.data(), sizeof(mask)) || !run(257, true) ||
+        !Read(&memory, storage_address, mask.data(), sizeof(mask)) || mask != expected ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "Fragment SSBO mask or aliasing mismatch\n";
+        return false;
+    }
+    fragment_mask = false;
+    // ((0xffffffff + 1) >> 16) + 2 = 0x10002. LEA.HI adds 8 >> 1, SHR yields 0x4001.
+    constexpr auto integer_code = std::to_array<std::uint64_t>({
+        0, 0x010000000087f004, 0x010ffffffff7f005, 0x010000000017f006,
+        0, 0x010000000027f003, 0x5cc001a000670503, 0x5bdf7f81f0370404,
+        0, 0x3828000000270404, 0x365b138400170400, 0x3655138400170401,
+        0, 0x3655138000170402, 0x0103f8000007f003, 0xe30000000007000f,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, integer_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "Fragment shifted integer sum mismatch\n";
+        return false;
+    }
+    // Compare references 0.75 and 0.25 against 0.5 with LESS. Only the green channel passes.
+    constexpr auto shadow_code = std::to_array<std::uint64_t>({
+        0, 0x5c9807800ff70004, 0x0103f0000007f005, 0x0103f0000007f006,
+        0, 0x0103f4000007f007, 0xc03e0080b0770400, 0x0103e8000007f007,
+        0, 0xc03e0080b0770401, 0x5c9807800ff70002, 0x0103f8000007f003,
+        0, 0xe30000000007000f, 0, 0,
+    });
+    constexpr auto shadow = kMemory + 0xe900, compare_sampler = kMemory + 0xea00;
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, shadow_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
+        !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 8, 8}) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x35}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x2000}) ||
+        !call("nvnTextureInitialize", {shadow, texture_builder}) || !cpu.x[0] ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, shadow, 0}) ||
+        !call("nvnSamplerBuilderSetMinMagFilter", {sampler_builder, 0, 0}) ||
+        !call("nvnSamplerBuilderSetCompare", {sampler_builder, 1, 2}) ||
+        !call("nvnSamplerInitialize", {compare_sampler, sampler_builder}) || !cpu.x[0] ||
+        !call("nvnSamplerPoolRegisterSampler", {samplers, 256, compare_sampler}) ||
+        !call("nvnCommandBufferBeginRecording", {kCommand}) ||
+        !call("nvnCommandBufferSetRenderTargets", {kCommand, 0, 0, 0, shadow})) {
+        return false;
+    }
+    const auto clear = Find(memory, context, lookup, "nvnCommandBufferClearDepthStencil");
+    cpu = {};
+    cpu.x[0] = kCommand;
+    cpu.x[1] = 1;
+    constexpr float depth_value = 0.5f;
+    std::memcpy(cpu.v[0], &depth_value, sizeof(depth_value));
+    if (!clear || clear(&cpu, &context) != BIWA_NSO_OK || !call("nvnCommandBufferEndRecording", {kCommand})) {
+        return false;
+    }
+    const auto recorded = cpu.x[0];
+    if (!Write(&memory, data + 0xc0, &recorded, sizeof(recorded)) ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data + 0xc0}) || !run(256, true) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "Fragment shadow comparison mismatch\n";
         return false;
     }
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&

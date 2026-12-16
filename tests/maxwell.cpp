@@ -294,6 +294,20 @@ bool CheckSampled(const char* dump) {
         std::cerr << shader.error() << '\n';
         return false;
     }
+    const auto original = code[13];
+    code[13] = 0x50900380e0077007; // PSETP.AND.AND P0, PT, PT, PT, PT
+    const auto always = translate();
+    code[13] |= 1ull << 15; // !PT as first operand.
+    if (!always || !HasOpcode(always->spirv, 167) || !translate()) return false;
+    code[13] = original;
+    code[18] = 0xe34000000007000f; // BRK needs a matching PBK.
+    if (translate()) return false;
+    code[17] = 0xe2a0000001800000; // PBK target at +0xa8.
+    code[21] = 0xe30000000007000f;
+    if (!translate()) return false;
+    code[18] = 0xf0f800000007000f; // SYNC cannot pop PBK.
+    if (translate()) return false;
+    code[18] = 0xe30000000007000f;
     code[17] = 0x5c98078000c70002; // MOV must not consume RRO's internal representation.
     if (translate() || !shader->graphics_storage[0] || !shader->varyings[0] ||
         !HasOpcode(shader->spirv, 252) || !HasOpcode(shader->spirv, 88) || shader->sampled_2d.count() != 1 || !shader->sampled_2d[0]) {
