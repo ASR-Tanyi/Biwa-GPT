@@ -410,7 +410,7 @@ class Translator {
     Translator(ShaderStage stage, std::span<const std::byte> constants,
                std::optional<MaxwellComputeLayout> compute = {},
                std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {},
-               VertexClasses inputs = {});
+               VertexClasses inputs = {}, std::uint16_t enabled_attrib_mask = 0);
     Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {},
                               std::span<const MaxwellSelector> selectors = {});
 
@@ -483,6 +483,8 @@ class Translator {
     Id main_, void_, uint_, int_, float_, vec2_, vec4_, fn_;
     VertexClasses vertex_classes_{};
     VertexClasses used_inputs_{};
+    std::uint16_t enabled_attrib_mask_ = 0;
+    std::uint16_t defaulted_attrib_mask_ = 0;
     std::array<Id, 16> vertex_inputs_{}, vertex_values_{};
     bool subgroup_ = false;
     Id lane_input_ = 0;
@@ -560,7 +562,8 @@ class Translator {
 
 Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
                        std::optional<MaxwellComputeLayout> compute,
-                       std::array<MaxwellImageFormat, kMaxwellImageSlots> formats, VertexClasses inputs)
+                       std::array<MaxwellImageFormat, kMaxwellImageSlots> formats, VertexClasses inputs,
+                       std::uint16_t enabled_attrib_mask)
     : stage_(stage), bank_one_(constants.first(std::min<std::size_t>(constants.size(), kMaxwellUniformBytes))),
       compute_(compute), image_formats_(formats),
       main_(NewId()), void_(NewId()), uint_(NewId()), int_(NewId()),
@@ -583,6 +586,7 @@ Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
     Emit(declarations_, Op::kVariable, {output_ptr, output_, kOutput});
     if (stage_ == ShaderStage::kVertex) {
         vertex_classes_ = inputs;
+        enabled_attrib_mask_ = enabled_attrib_mask;
         Emit(annotations_, Op::kDecorate, {output_, kBuiltIn, 0});  // Position
     } else {
         Emit(annotations_, Op::kDecorate, {output_, kLocation, 0});
@@ -1933,7 +1937,7 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
     // Collect exactly the registers lowered by each instruction, including pair
     // and vector destinations. Transfer c[0] provenance only through address
     // arithmetic and copies. A disagreement at a CFG join loses provenance.
-    Translator probe(stage_, bank_one_, compute_, image_formats_, vertex_classes_);
+    Translator probe(stage_, bank_one_, compute_, image_formats_, vertex_classes_, enabled_attrib_mask_);
     probe.provenance_probe_ = true;
     probe.fragment_input_map_ = fragment_input_map_;
     probe.cube_hints_ = cube_hints_;
@@ -2787,8 +2791,18 @@ Status Translator::LowerInstruction(std::uint64_t word) {
             if (load) {
                 const auto location = component / 4;
                 const auto type = vertex_classes_[location];
+                const auto bit = static_cast<std::uint16_t>(1u << location);
+                if (!(enabled_attrib_mask_ & bit)) {
+                    // ALD moves raw bits. A missing NVN format has no integer type, so use
+                    // float one for W unless an explicit integer input class was retained.
+                    const bool integer = type == VertexClass::kSInt || type == VertexClass::kUInt;
+                    const auto one = integer ? 1u : 0x3f800000u;
+                    WriteRegister(reg + i, Constant(component % 4 == 3 ? one : 0u));
+                    defaulted_attrib_mask_ |= bit;
+                    continue;
+                }
                 if (type == VertexClass::kDisabled) {
-                    return Failf(Errc::kUnsupported, "Maxwell ALD reads disabled vertex location {}", location);
+                    return Failf(Errc::kInvalidArgument, "enabled vertex location {} has no format", location);
                 }
                 const auto scalar = type == VertexClass::kFloat ? float_ : type == VertexClass::kUInt ? uint_ : int_;
                 auto& vector = type == VertexClass::kFloat ? vec4_ : type == VertexClass::kUInt ? uint4_ : int4_;
@@ -3159,7 +3173,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     spirv.insert(spirv.end(), body_.begin(), body_.end());
     return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
                          std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, graphics_storage_, used_inputs_,
-                         clip_distance_ != 0, depth_slots_, subgroup_};
+                         clip_distance_ != 0, depth_slots_, subgroup_, defaulted_attrib_mask_};
 }
 
 }  // namespace
@@ -3226,7 +3240,8 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
 }
 
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants,
-                                       VertexClasses inputs, std::span<const MaxwellSelector> selectors) {
+                                       VertexClasses inputs, std::span<const MaxwellSelector> selectors,
+                                       std::optional<std::uint16_t> enabled_attrib_mask) {
     auto stage = ReadMaxwellStage(image);
     if (!stage) {
         return std::unexpected(std::move(stage.error()));
@@ -3235,7 +3250,9 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
         (Read<std::uint32_t>(image, 0x48) != 0xf || Read<std::uint32_t>(image, 0x4c) != 0)) {
         return Fail(Errc::kUnsupported, "expected a single RGBA Maxwell fragment output");
     }
-    return Translator(*stage, constants, {}, {}, inputs).Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors);
+    const auto enabled = enabled_attrib_mask.value_or(EnabledAttribMask(inputs));
+    return Translator(*stage, constants, {}, {}, inputs, enabled)
+        .Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors);
 }
 
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

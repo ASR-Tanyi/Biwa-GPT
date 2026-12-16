@@ -86,6 +86,13 @@ struct VertexLayout {
     std::array<VertexAttribute, 16> attributes{};
     std::array<VertexBinding, 16> bindings{};
     bool operator==(const VertexLayout&) const = default;
+    std::uint16_t EnabledAttribMask() const {
+        std::uint16_t mask = 0;
+        for (unsigned i = 0; i < attributes.size(); ++i) {
+            if (attributes[i].format) mask |= static_cast<std::uint16_t>(1u << i);
+        }
+        return mask;
+    }
     VertexClasses Classes() const {
         VertexClasses result{};
         for (unsigned i = 0; i < result.size(); ++i) result[i] = attributes[i].Class();

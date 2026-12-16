@@ -59,6 +59,14 @@ enum class VertexClass : std::uint8_t { kDisabled, kFloat, kSInt, kUInt };
 using VertexClasses = std::array<VertexClass, 16>;
 inline constexpr VertexClasses kPositionInput{VertexClass::kFloat};
 
+constexpr std::uint16_t EnabledAttribMask(const VertexClasses& inputs) {
+    std::uint16_t mask = 0;
+    for (unsigned i = 0; i < inputs.size(); ++i) {
+        if (inputs[i] != VertexClass::kDisabled) mask |= static_cast<std::uint16_t>(1u << i);
+    }
+    return mask;
+}
+
 struct MaxwellShader {
     ShaderStage stage;
     std::vector<std::uint32_t> spirv;
@@ -78,6 +86,7 @@ struct MaxwellShader {
     std::bitset<kMaxwellSampledSlots> depth_compare_2d_array{};
 
     bool fragment_subgroup = false;
+    std::uint16_t defaulted_attrib_mask = 0;  // Reachable generic ALD slots replaced by constants.
 
     auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
 };
@@ -110,7 +119,8 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        std::span<const std::byte> constants = {},
                                        VertexClasses inputs = kPositionInput,
-                                       std::span<const MaxwellSelector> selectors = {});
+                                       std::span<const MaxwellSelector> selectors = {},
+                                       std::optional<std::uint16_t> enabled_attrib_mask = {});
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

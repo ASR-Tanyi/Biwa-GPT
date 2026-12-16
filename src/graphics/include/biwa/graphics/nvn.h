@@ -35,6 +35,8 @@ class NvnFrame {
     static std::span<const BiwaGuestThunk> Thunks();
     static BiwaNsoResult Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context);
 
+    [[nodiscard]] std::size_t defaulted_attributes() const { return defaulted_attributes_; }
+    [[nodiscard]] std::size_t defaulted_draws() const { return defaulted_draws_; }
     [[nodiscard]] std::size_t frames() const { return frames_; }
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
     [[nodiscard]] const std::optional<Error>& failure() const { return failure_; }
@@ -310,7 +312,12 @@ class NvnFrame {
         std::uint64_t size = 0;
     };
     using VertexRanges = std::array<VertexRange, 16>;
+    struct AttribBind {
+        std::uint64_t serial = 0;
+        unsigned count = 0;
+    };
     struct DrawRange {
+        AttribBind attrib_bind;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
         FrameColorFormat format;
@@ -379,7 +386,7 @@ class NvnFrame {
         std::array<StageUniforms, kNvnShaderStages> uniforms{};
         std::array<StageStorage, kNvnShaderStages> storage{};
         std::array<std::array<bool, kMaxwellStorageSlots>, kNvnShaderStages> storage_writes{};
-        bool has_attribs = false;
+        AttribBind attrib_bind{};
         bool has_streams = false;
         std::array<bool, kComputeStage + 1> shader_writes{};
         std::array<std::array<bool, kMaxwellUniformSlots>, kNvnShaderStages> uniform_writes{};
@@ -545,7 +552,7 @@ class NvnFrame {
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {},
-        std::span<const MaxwellSelector> selectors = {});
+        std::span<const MaxwellSelector> selectors = {}, std::uint16_t enabled_attrib_mask = 0);
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
@@ -630,9 +637,12 @@ class NvnFrame {
     std::map<std::uint64_t, Resource> objects_;
     std::uint64_t next_texture_id_ = 1;
     std::map<std::uint64_t, std::weak_ptr<Texture>> retired_textures_;
+    std::uint64_t next_attrib_bind_ = 1;
     std::uint64_t next_handle_ = 1;
     std::map<std::uint64_t, Recording> recordings_;
     std::size_t frames_ = 0;
+    std::size_t defaulted_attributes_ = 0;
+    std::size_t defaulted_draws_ = 0;
     std::uint64_t next_window_id_ = 1;
     std::uint64_t last_window_ = 0;
     bool last_window_retired_ = false;

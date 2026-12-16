@@ -186,6 +186,53 @@ bool CheckForwardBranch(std::span<const std::byte> header) {
     return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
 }
 
+bool CheckDefaultedInputs(const char* path, const char* dump) {
+    using namespace biwa::graphics;
+    const auto header = biwa::ReadFileBytes(path);
+    if (!header || header->size() < kMaxwellHeaderSize) return false;
+    std::array<std::uint64_t, 8> code{
+        0, 0xefd9ff801207ff00, 0xeff1ff800707ff00, 0xe30000000007000f, 0, 0, 0, 0};
+    std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
+    std::memcpy(image.data(), header->data(), kMaxwellHeaderSize);
+    const auto translate = [&](VertexClass type, std::uint16_t mask) {
+        VertexClasses classes{};
+        classes[10] = type;
+        std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+        return TranslateMaxwell(image, {}, classes, {}, mask);
+    };
+    // An all-disabled shader has no OpVariable with Input storage class.
+    constexpr unsigned slot = 1u << 10;
+    for (const auto type : {VertexClass::kDisabled, VertexClass::kFloat, VertexClass::kSInt, VertexClass::kUInt}) {
+        const auto shader = translate(type, 0);
+        if (!shader || shader->inputs != VertexClasses{} || shader->defaulted_attrib_mask != slot) return false;
+        const auto& words = shader->spirv;
+        const bool integer = type == VertexClass::kSInt || type == VertexClass::kUInt;
+        bool one = false;
+        for (std::size_t i = 5; i < words.size();) {
+            const auto size = words[i] >> 16;
+            const auto op = words[i] & 0xffff;
+            if (!size || size > words.size() - i) return false;
+            if (op == 59 && size >= 4 && words[i + 3] == 1) return false;
+            if (op == 43 && size == 4 && words[i + 3] == (integer ? 1u : 0x3f800000u)) one = true;
+            i += size;
+        }
+        if (!one) return false;
+        if (dump && type == VertexClass::kDisabled &&
+            !biwa::WriteFileAtomic(dump, std::as_bytes(std::span(words)))) return false;
+    }
+    const auto enabled = translate(VertexClass::kFloat, slot);
+    if (!enabled || enabled->inputs[10] != VertexClass::kFloat || enabled->defaulted_attrib_mask ||
+        translate(VertexClass::kDisabled, slot)) return false;
+    for (auto word : {0xefd87f801807ff00ull,  // Generic location 16.
+                      0xefd9ff8017c7ff00ull,  // Crosses the end of location 15.
+                      0xefd87f802fc7ff00ull,  // Unsupported system input.
+                      0xefd87f8012070100ull}) {  // Relative ALD.
+        code[1] = word;
+        if (translate(VertexClass::kDisabled, 0)) return false;
+    }
+    return true;
+}
+
 bool CheckSelector(std::span<const std::byte> header) {
     using namespace biwa::graphics;
     // c12[0] selects a one-based index into two c1 displacements.
@@ -207,8 +254,8 @@ bool CheckSelector(std::span<const std::byte> header) {
     std::array selectors{MaxwellSelector{plan.front(), 1}};
     auto valid = TranslateMaxwell(image, constants, kPositionInput, selectors);
     selectors[0].value = 2;
-    auto invalid = TranslateMaxwell(image, constants, kPositionInput, selectors);
-    if (!valid || invalid || invalid.error().message().find("disabled vertex location 8") == std::string::npos) {
+    auto defaulted = TranslateMaxwell(image, constants, kPositionInput, selectors);
+    if (!valid || valid->defaulted_attrib_mask || !defaulted || defaulted->defaulted_attrib_mask != (1u << 8)) {
         return false;
     }
     // Either selector can skip the disabled load. Never fold a predicate
@@ -223,7 +270,8 @@ bool CheckSelector(std::span<const std::byte> header) {
     std::array values{MaxwellSelector{pair[0], 1}, MaxwellSelector{pair[1], 2}};
     if (!TranslateMaxwell(image, {}, kPositionInput, values)) return false;
     values[0].value = 0;
-    if (TranslateMaxwell(image, {}, kPositionInput, values)) return false;
+    const auto reached = TranslateMaxwell(image, {}, kPositionInput, values);
+    if (!reached || reached->defaulted_attrib_mask != (1u << 8)) return false;
     values[1].value = 0;
     if (!TranslateMaxwell(image, {}, kPositionInput, values)) return false;
 
@@ -401,7 +449,7 @@ bool CheckGraphicsBuffers(const char* path, const char* dump) {
     std::memcpy(image.data(), read->data(), kMaxwellHeaderSize);
     std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
     const auto disabled = TranslateMaxwell(image);
-    if (disabled || disabled.error().message().find("disabled vertex location 7") == std::string::npos) return false;
+    if (!disabled || disabled->defaulted_attrib_mask != (1u << 7) || disabled->inputs != kPositionInput) return false;
     auto inputs = kPositionInput;
     inputs[7] = VertexClass::kUInt;
     const auto shader = TranslateMaxwell(image, {}, inputs);
@@ -480,12 +528,13 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11 && argc != 12) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11 && argc != 12 && argc != 13) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
+        !CheckDefaultedInputs(argv[1], argc >= 13 ? argv[12] : nullptr) ||
         !CheckShadow(argc >= 12 ? argv[11] : nullptr) ||
         !CheckReduction(argc >= 11 ? argv[10] : nullptr) ||
         !CheckTrig(argc >= 10 ? argv[9] : nullptr) ||

@@ -1131,6 +1131,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     bool sparse = false;
+    unsigned attrib_count = 8;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
     std::uint32_t permutation = 0;
@@ -1148,7 +1149,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, 0, 0}) ||
             !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
-            !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? 8u : 1u, sparse ? inputs : attrib}) ||
+            !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
             !call("nvnCommandBufferBindVertexStreamState", {secondary, sparse ? 2u : 1u, sparse ? bindings : stream}) ||
             (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)})) ||
             (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
@@ -1361,6 +1362,37 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // Forward all four ALD components through a varying. The secondary sets the
+    // layout and the caller draws after CallCommands. Reuse identical shader bytes.
+    constexpr std::array<std::uint64_t, 8> pass_attributes{
+        0, 0xefd9ff800807ff00, 0xefd9ff801207ff04, 0xeff1ff800707ff00,
+        0, 0xeff1ff800807ff04, 0xe30000000007000f, 0};
+    constexpr std::array<std::uint64_t, 8> output_color{
+        0, 0xe003ff880ff7ff00, 0xe003ff884ff7ff01, 0xe003ff888ff7ff02,
+        0, 0xe003ff88cff7ff03, 0xe30000000007000f, 0};
+    auto color_header = biwa::test::kSampledFragment.header;
+    color_header[6] = 0xaa;
+    if (!write_stage(vertex, vertex_header, pass_attributes) ||
+        !write_stage(fragment, color_header, output_color) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data})) return false;
+    const auto before = nvn.defaulted_attributes();
+    const auto draws_before = nvn.defaulted_draws();
+    std::array<std::uint32_t, 11> layout{0x16};
+    for (const auto [count, enabled] : {std::pair{10u, false}, {11u, true}, {11u, false}, {10u, false}}) {
+        attrib_count = count;
+        layout[10] = enabled ? 0x10a : 0;  // R32F on stream 1 supplies red = 1.
+        const auto expected = enabled ? biwa::graphics::Rgba8{255, 0, 0, 255} : biwa::graphics::Rgba8{0, 0, 0, 255};
+        if (!Write(&memory, inputs, layout.data(), sizeof(layout)) || !run(257, true) ||
+            !nvn.pixels() || nvn.pixels()->center != expected) {
+            std::cerr << "Disabled vertex default or cache mismatch at count " << count << '\n';
+            return false;
+        }
+    }
+    if (nvn.defaulted_attributes() != before + 3 || nvn.defaulted_draws() != draws_before + 3) return false;
+    attrib_count = 8;
+    if (!Write(&memory, inputs, attrs.data(), sizeof(attrs)) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code)) return false;
     // The secondary supplies both the selector binding and its inline update.
     // Guest memory starts at 2 (disabled location 8). Value 1 keeps W=1,
     // value 3 sets W=0. Replaying 1 exercises both shader and pipeline caches.
@@ -1491,6 +1523,22 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shadow comparison mismatch\n";
         return false;
     }
+    // An enabled attribute still requires a buffer, even when the shader does not read it.
+    layout = {};
+    layout[10] = 0x20a;  // Stream 2 has no bound buffer.
+    if (!Write(&memory, inputs, layout.data(), sizeof(layout)) ||
+        !call("nvnCommandBufferBeginRecording", {kCommand}) ||
+        !call("nvnCommandBufferSetRenderTargets", {kCommand, 1, data + 0xa0, 0, 0, 0}) ||
+        !call("nvnCommandBufferBindProgram", {kCommand, program, 3}) ||
+        !call("nvnCommandBufferBindVertexAttribState", {kCommand, 11, inputs})) return false;
+    const auto draw = Find(memory, context, lookup, "nvnCommandBufferDrawArrays");
+    cpu = {};
+    cpu.x[0] = kCommand;
+    cpu.x[1] = 4;
+    cpu.x[3] = 3;
+    if (!draw || draw(&cpu, &context) != BIWA_NSO_HOST_CALLBACK_FAILED || !nvn.failure() ||
+        nvn.failure()->message().find("vertex stream 2 needs") == std::string::npos ||
+        !call("nvnCommandBufferEndRecording", {kCommand})) return false;
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});
 }

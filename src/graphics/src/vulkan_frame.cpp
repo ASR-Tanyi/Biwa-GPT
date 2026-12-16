@@ -325,6 +325,7 @@ struct PreparedDraw {
 struct DrawPipeline {
     VkPipeline handle;
     VertexLayout layout;
+    std::uint16_t enabled_attrib_mask;
     FrameColorState color;
     VkFormat format;
     VkFormat depth_format;
@@ -2210,7 +2211,8 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         }
         const bool programmable = draw.shaders[0] != nullptr;
         const auto it = std::ranges::find_if(pipelines, [&](const DrawPipeline& pipeline) {
-            return pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.format == format &&
+            return pipeline.enabled_attrib_mask == draw.layout.EnabledAttribMask() &&
+                   pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.format == format &&
                    pipeline.depth_format == depth_format && pipeline.programmable == programmable && pipeline.depth_clamp == draw.raster.depth_clamp &&
                    pipeline.sample_enabled == draw.raster.sample_enabled &&
                    (!programmable ||
@@ -2229,7 +2231,8 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
             pipelines.pop_back();
             return std::unexpected(pipeline.error());
         }
-        pipelines.back() = {*pipeline, draw.layout, draw.color, format, depth_format, programmable, draw.zero_to_one_depth,
+        pipelines.back() = {*pipeline, draw.layout, draw.layout.EnabledAttribMask(), draw.color, format,
+                            depth_format, programmable, draw.zero_to_one_depth,
                             draw.raster.depth_clamp, draw.raster.sample_enabled,
                             {draw.shaders[0], draw.shaders[1]}};
         result.pipeline = *pipeline;

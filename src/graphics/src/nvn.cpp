@@ -1787,7 +1787,14 @@ BiwaNsoResult NvnFrame::BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto& recording = *state->recording;
     recording.*field = values;
     if constexpr (std::is_same_v<State, VertexAttribState>) {
-        recording.has_attribs = true;
+        recording.attrib_bind = {next_attrib_bind_++, count};
+        if (context.trace_nvn && context.trace_nvn_calls) {
+            std::string formats;
+            for (unsigned i = 0; i < count; ++i) formats += std::format("{:02x}", values[i].format);
+            const auto message = std::format("Biwa vertex bind {} cmd={:#x} count={} formats={}",
+                recording.attrib_bind.serial, cpu.x[0], count, formats);
+            context.trace_nvn(&cpu, &context, message.c_str(), nullptr, false);
+        }
     } else {
         recording.has_streams = true;
     }
@@ -1823,19 +1830,17 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
     const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs,
-    std::span<const MaxwellSelector> selectors) {
-    auto digest = source.digest;
-    if (source.compute || inputs != VertexClasses{} || !selectors.empty()) {
-        Sha256 key;
-        key.Update(std::as_bytes(std::span(digest)));
-        key.Update(std::as_bytes(std::span(formats)));
-        key.Update(std::as_bytes(std::span(inputs)));
-        for (const auto& selector : selectors) {
-            const std::array item{selector.word.slot, selector.word.offset, selector.value};
-            key.Update(std::as_bytes(std::span(item)));
-        }
-        digest = key.Finish();
+    std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask) {
+    Sha256 key;
+    key.Update(std::as_bytes(std::span(source.digest)));
+    key.Update(std::as_bytes(std::span(formats)));
+    key.Update(std::as_bytes(std::span(inputs)));
+    key.Update(std::as_bytes(std::span(&enabled_attrib_mask, 1)));
+    for (const auto& selector : selectors) {
+        const std::array item{selector.word.slot, selector.word.offset, selector.value};
+        key.Update(std::as_bytes(std::span(item)));
     }
+    const auto digest = key.Finish();
     if (const auto it = shader_cache_.find(digest); it != shader_cache_.end()) {
         it->second.last_use = ++shader_use_;
         return it->second.shader;
@@ -1844,7 +1849,7 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     const auto code = image.first(source.code_size);
     const auto constants = image.subspan(source.code_size);
     auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
-                                     : TranslateMaxwell(code, constants, inputs, selectors);
+                                     : TranslateMaxwell(code, constants, inputs, selectors, enabled_attrib_mask);
     if (!translated) {
         return std::unexpected(std::move(translated).error());
     }
@@ -3242,6 +3247,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         }
     }
     recording.commands.emplace_back(DrawRange{
+        recording.attrib_bind,
         state->texture, state->depth_texture, state->target_format, vertices, indices, std::move(draw), recording.shaders,
         {recording.uniforms[0], recording.uniforms[1]}, std::move(sampled),
         {recording.storage[0], recording.storage[1]},
@@ -3329,9 +3335,9 @@ void NvnFrame::Recording::ApplyBindings(const Recording& source) {
             vertex_writes[i] = true;
         }
     }
-    if (source.has_attribs) {
+    if (source.attrib_bind.serial) {
         attribs = source.attribs;
-        has_attribs = true;
+        attrib_bind = source.attrib_bind;
     }
     if (source.has_streams) {
         streams = source.streams;
@@ -3373,6 +3379,11 @@ BiwaNsoResult NvnFrame::CallCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     for (const auto* call : calls) {
         captured.insert(captured.end(), call->commands.begin(), call->commands.end());
         state->recording->ApplyBindings(*call);
+        if (context.trace_nvn && context.trace_nvn_calls && call->attrib_bind.serial) {
+            const auto message = std::format("Biwa vertex call cmd={:#x} inherited bind {}",
+                                             cpu.x[0], call->attrib_bind.serial);
+            context.trace_nvn(&cpu, &context, message.c_str(), nullptr, false);
+        }
     }
     auto& commands = state->recording->commands;
     commands.insert(commands.end(), std::make_move_iterator(captured.begin()), std::make_move_iterator(captured.end()));
@@ -3853,7 +3864,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 for (std::size_t i = 0; i < submitted.shaders.size(); ++i) {
                     if (draw.shaders[i]) {
                         auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
-                                                   selectors.first(i == 0 ? selected : 0));
+                                                   selectors.first(i == 0 ? selected : 0),
+                                                   i == 0 ? submitted.layout.EnabledAttribMask() : 0);
                         if (!shader) {
                             // Fingerprint the code without control data or pool-dependent padding.
                             const auto& source = *draw.shaders[i];
@@ -3862,7 +3874,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                                       i == 0 ? "vertex" : "fragment", source.code_size);
                             for (auto byte : std::span(hash).first<8>()) detail += std::format("{:02x}", byte);
                             if (i == 0) {
-                                detail += ", inputs ";
+                                detail += std::format(", bind {} count={} enabled={:#06x}, inputs ",
+                                    draw.attrib_bind.serial, draw.attrib_bind.count, submitted.layout.EnabledAttribMask());
                                 for (const auto type : submitted.layout.Classes()) {
                                     detail += "-fiu"[static_cast<unsigned>(type)];
                                 }
@@ -3967,6 +3980,15 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     "graphics stage {} slot {} sampler type disagrees with shader", i, slot));
                             }
                             submitted.sampled[i].push_back(std::move(*sampled));
+                        }
+                        if (const auto mask = (*shader)->defaulted_attrib_mask) {
+                            ++defaulted_draws_;
+                            defaulted_attributes_ += std::popcount(mask);
+                            if (context.trace_nvn && context.trace_nvn_calls) {
+                                const auto message = std::format("Biwa vertex draw bind {} count={} enabled={:#06x} defaults={:#06x}",
+                                    draw.attrib_bind.serial, draw.attrib_bind.count, submitted.layout.EnabledAttribMask(), mask);
+                                context.trace_nvn(&cpu, &context, message.c_str(), nullptr, false);
+                            }
                         }
                         submitted.shaders[i] = std::move(*shader);
                     }
