@@ -1105,7 +1105,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool storage_read = false;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
-    const auto run = [&](unsigned texture_id, bool clear_gpu) {
+    const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false) {
         // Exercise both a complete secondary draw and a setup-only secondary.
         // In the latter case the fragment stage and render target belong to the caller.
         const auto draw_command = clear_gpu ? kCommand : secondary;
@@ -1132,8 +1132,11 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
         const auto texture_handle = cpu.x[0];
-        if (!Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
-            !call("nvnCommandBufferBindTextures", {draw_command, 1, 0, 1, data + 0xc0}) ||
+        // Exercise inheritance in both directions and replace a stale parent binding.
+        const auto bind_command = inherit ? (clear_gpu ? secondary : kCommand) : draw_command;
+        if ((inherit && clear_gpu && !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, 0x100000ff})) ||
+            !Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
+            !call("nvnCommandBufferBindTextures", {bind_command, 1, 0, 1, data + 0xc0}) ||
             (!clear_gpu && !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3})) ||
             !call("nvnCommandBufferEndRecording", {secondary})) {
             return false;
@@ -1158,7 +1161,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
              std::tuple{256u, false, biwa::graphics::Rgba8{0, 0, 255, 255}},
              std::tuple{257u, true, biwa::graphics::Rgba8{0, 255, 0, 255}},
              std::tuple{257u, false, biwa::graphics::Rgba8{0, 255, 0, 255}}}) {
-        if (!run(id, clear) || !nvn.pixels() || nvn.pixels()->center != expected) {
+        if (!run(id, clear, true) || !nvn.pixels() || nvn.pixels()->center != expected) {
             std::cerr << "Unexpected fragment after sampling descriptor " << id << " (clear=" << clear << ")";
             if (nvn.pixels()) {
                 for (auto byte : nvn.pixels()->center) {

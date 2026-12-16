@@ -287,6 +287,12 @@ class NvnFrame {
         SamplerState sampler{};
     };
 
+    struct TextureBind {
+        unsigned stage;
+        unsigned first;
+        std::vector<std::uint32_t> handles;
+    };
+
     struct DescriptorPoolBind {
         Object kind;
         std::uint64_t address;
@@ -357,7 +363,7 @@ class NvnFrame {
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
-                                 CopyTextures, FrameBarrier, DispatchRange, DescriptorPoolBind>;
+                                 CopyTextures, FrameBarrier, DispatchRange, DescriptorPoolBind, TextureBind>;
 
     struct Recording {
         std::uint64_t device;

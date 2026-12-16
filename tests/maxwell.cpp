@@ -58,6 +58,39 @@ bool CheckCompute(const char* dump) {
     return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
 }
 
+bool CheckTrig(const char* dump) {
+    using namespace biwa::graphics;
+    constexpr auto program = std::to_array<std::uint64_t>({
+        0, 0x4c9807800c870000, 0x4c9807800c970001, 0x010c02000007f004, // SSBO 1, angle
+        0, 0x5c90000000470005, 0x5080000000070502, 0x5080000000170503, // RRO.SINCOS, COS, SIN
+        0, 0xeedd200000070002, 0xe30000000007000f, 0,                   // STG.E.64, EXIT
+    });
+    auto code = program;
+    const auto translate = [&] {
+        return TranslateMaxwellCompute(std::as_bytes(std::span(code)), biwa::test::kResourcesLayout, {});
+    };
+    const auto shader = translate();
+    if (!shader) {
+        std::cerr << shader.error() << '\n';
+        return false;
+    }
+    code[5] |= 1ull << 39; // RRO.EX2 cannot feed COS.
+    if (translate()) return false;
+    code = program;
+    code[5] &= ~(15ull << 16); // Skipping the reduction leaves an unproven angle.
+    if (translate()) return false;
+    code = program;
+    code[9] = 0xeedc200000070005; // STG cannot expose intermediate bits.
+    if (translate()) return false;
+    code = program;
+    code[6] = 0x7a0400000007ff05; // Overwrite only the low half of R5.
+    code[7] = 0x704202800007ff05; // HFMA2.F32 with R5.H0_H0.
+    code[9] = 0xeedc200000070005;
+    if (!translate()) return false;
+    code[7] |= 1ull << 53; // The high half still contains a reduced angle.
+    return !translate() && (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
+}
+
 bool CheckComputeResources(const char* dump) {
     using namespace biwa::graphics;
     auto code = biwa::test::kResourcesCode;
@@ -168,6 +201,13 @@ bool CheckSelector(std::span<const std::byte> header) {
     values[0].value = 1;
     auto taken = TranslateMaxwell(image, {}, kPositionInput, one);
     if (!skipped || skipped->graphics_storage.any() || !taken || !taken->graphics_storage[0]) return false;
+    // A constant-bank comparison can overwrite P1 while P0 remains live.
+    reuse[6] = 0x4b65039401c7ff0f;
+    std::memcpy(image.data() + kMaxwellHeaderSize, reuse.data(), sizeof(reuse));
+    if (VertexSelectors(image, {}, kPositionInput, 1) != std::vector<MaxwellUniformWord>{{9, 4}}) return false;
+    reuse[6] = 0x4b65039401c7ff07;
+    std::memcpy(image.data() + kMaxwellHeaderSize, reuse.data(), sizeof(reuse));
+    if (!VertexSelectors(image, {}, kPositionInput, 1).empty()) return false;
     reuse[6] = 0x3665038000070007;
     std::memcpy(image.data() + kMaxwellHeaderSize, reuse.data(), sizeof(reuse));
     return VertexSelectors(image, {}, kPositionInput, 1).empty();
@@ -369,12 +409,13 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
+        !CheckTrig(argc >= 10 ? argv[9] : nullptr) ||
         !CheckComputeResources(argc >= 7 ? argv[6] : nullptr) ||
         !CheckSampled(argc >= 8 ? argv[7] : nullptr) ||
         !CheckGraphicsBuffers(argv[1], argc >= 9 ? argv[8] : nullptr)) {

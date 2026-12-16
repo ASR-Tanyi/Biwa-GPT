@@ -87,7 +87,7 @@ The launcher prints the guest module and offset, available symbol, and guest fra
 
 ### Echoes of Wisdom bring-up
 
-The kit includes a bring-up port for the five ExeFS modules at EOWAnalysis revision `77a53f5`. The profile pins their contents and starts the title's own `rtld`. It lifts the loader and a few selected entries, with checked interpretation for the rest of startup. [EOWAnalysis ExeFS](https://github.com/ASR-Tanyi/EOWAnalysis/tree/77a53f5357421108be7fad7112355db1a5f936f5/ExeFS)
+The kit includes a bring-up port for the five ExeFS modules at EOWAnalysis revision `77a53f5`. The profile pins their contents and starts the title's own `rtld`. It lifts the loader and selected startup paths in the main program and SDK. The remaining guest code uses checked interpretation. [EOWAnalysis ExeFS](https://github.com/ASR-Tanyi/EOWAnalysis/tree/77a53f5357421108be7fad7112355db1a5f936f5/ExeFS)
 
 Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-play/echoes-of-wisdom.exe`.
 
@@ -100,6 +100,15 @@ Run from the kit directory on Linux. PowerShell uses `./biwa.exe` and `./eow-pla
 With these inputs the retail program reaches `nnMain` and requests its RomFS at `fsp-srv` command `200`. The port enables SDK virtual memory and sets the pinned `nninitStartup` heap request to 768 MiB. `GetInfo` reports a 2.5 GiB heap region. `SetHeapSize` and committed SDK alias pages share that backing budget, which includes room for the 257 MiB `/region_common/effect/Common.ptcl` allocation.
 
 With a startup capture covering the RomFS metadata and vibration data reads, the game opens the preselected local user, initializes Npad, and opens its managed display layer through `vi:m`. The port redirects `nvnBootstrapLoader` to Biwa after the SDK records its guest graphics workspace. With the shader directory captured, the replay initializes the display textures, clears and blits a 1280×720 R11G11B10 float target, and submits an indexed draw using the title's translated vertex and fragment shaders. It presents three black startup images, uploads a 32×32×32 RGBA8 texture, initializes its fonts, and starts its REV15 headless audio renderer. With the shader-directory capture alone, boot stops at the first read of `/region_common/audio/edward.bfsar`. The archive is about 766 MiB. Use a live RomFS capture to record the ranges the game actually reads.
+
+For a complete local RomFS, run from the kit directory with a disposable save and a writable temporary directory.
+
+```bash
+./eow-play/echoes-of-wisdom --fastmem --offscreen --strict-ipc --ephemeral-save \
+  --romfs /path/to/romfs.bin --trace eow-boot.jsonl
+```
+
+For a graphics translation error, the SHA-256 prefix identifies the shader from its header and code bytes. The vertex input string lists locations 0 through 15 in order. A dash means disabled, `f` means floating point, `i` means signed integer and `u` means unsigned integer. Any selector values shown reflect the uniforms in effect at submission.
 
 ### Override the shared fonts
 

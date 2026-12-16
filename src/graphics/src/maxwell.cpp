@@ -43,7 +43,7 @@ enum class Op : std::uint16_t {
 };
 
 enum class Glsl : std::uint32_t {
-    kAbs = 4, kFloor = 8, kInverseSqrt = 32, kExp2 = 29, kLog2 = 30, kSqrt = 31, kUMin = 38, kFma = 50,
+    kAbs = 4, kFloor = 8, kSin = 13, kCos = 14, kInverseSqrt = 32, kExp2 = 29, kLog2 = 30, kSqrt = 31, kUMin = 38, kFma = 50,
     kPackHalf2 = 58, kUnpackHalf2 = 62, kMinNumber = 79, kMaxNumber = 80,
 };
 
@@ -223,6 +223,7 @@ std::map<Pc, SelectorEdge> SelectorEdges(const Graph& graph) {
         case 0x5c98: case 0x7a02: case 0xeed6: case 0xef94: case 0xef95:
         case 0xefd8: case 0xefd9: case 0xeff0: case 0xf0f0:
             break;
+        case 0x4b65: // ISETP.EQ with a constant bank operand
         case 0x4bb1: // FSETP
             if ((w & 7) == flag || ((w >> 3) & 7) == flag) return edges;
             break;
@@ -325,9 +326,18 @@ bool IsGlobalAccess(std::uint64_t word) {
     return op == UINT64_C(0xeed0000000000000) || op == UINT64_C(0xeed8000000000000);
 }
 
+bool IsReduction(std::uint64_t word) {
+    return Matches(word, 0x5c90000000000000ull, kPredicate | kDestination | kSourceB | Field(39, 1));
+}
+
+bool IsMufu(std::uint64_t word, unsigned op) {
+    return Matches(word, 0x5080000000000000ull | (std::uint64_t(op) << 20),
+                   kPredicate | kDestination | kSourceA | Field(46, 1));
+}
+
 enum class HalfForm {
     kAddConstant, kAddImmediate, kAddRegister, kMulRegister, kMulImmediate,
-    kFmaRegister, kFmaImmediate, kFmaConstantAddend
+    kFmaRegister, kFmaImmediate, kFmaConstantAddend, kFmaConstantFactor, kMulConstant
 };
 enum class HalfInput : unsigned { kPacked, kFloat, kLow, kHigh };
 enum class Interpolation : unsigned { kUnused, kFlat, kPerspective, kScreenLinear };
@@ -462,6 +472,8 @@ class Translator {
     std::array<bool, kZeroRegister> range_reduced_{};
     using Registers = std::bitset<kZeroRegister>;
     std::map<Pc, Registers> ordinary_reads_;
+    std::array<std::map<Pc, Registers>, 2> half_reads_;
+    std::map<Pc, unsigned> half_writes_;
     Id bool_ = 0;
     std::map<std::uint32_t, Id> constants_;
     std::array<Id, kZeroRegister> registers_{};
@@ -961,17 +973,18 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
     const auto a_bits = ReadRegister((word >> 8) & 255);
     const auto a_swizzle = static_cast<HalfInput>((word >> 47) & 3);
     const bool rc = form == HalfForm::kFmaConstantAddend;
+    const bool cr = form == HalfForm::kFmaConstantFactor;
     const bool register_form = form == HalfForm::kAddRegister || form == HalfForm::kMulRegister ||
                                form == HalfForm::kFmaRegister;
     const bool add = form == HalfForm::kAddConstant || form == HalfForm::kAddImmediate ||
                      form == HalfForm::kAddRegister;
-    const bool negate_a = add && (word & Field(43, 1));
-    const bool negate_b = (register_form && (word & Field(31, 1))) || ((rc || form == HalfForm::kAddConstant) && (word & Field(56, 1)));
-    const bool saturate = (register_form && (word & Field(32, 1))) || (rc && (word & Field(52, 1)));
+    const bool negate_a = (add || form == HalfForm::kMulConstant) && (word & Field(43, 1));
+    const bool negate_b = (register_form && (word & Field(31, 1))) || ((rc || cr || form == HalfForm::kAddConstant) && (word & Field(56, 1)));
+    const bool saturate = (register_form && (word & Field(32, 1))) || ((rc || cr) && (word & Field(52, 1)));
     Id b_bits = 0, c_bits = 0;
     auto b_swizzle = HalfInput::kPacked;
     auto c_swizzle = HalfInput::kPacked;
-    const bool fma = rc || form == HalfForm::kFmaRegister || form == HalfForm::kFmaImmediate;
+    const bool fma = rc || cr || form == HalfForm::kFmaRegister || form == HalfForm::kFmaImmediate;
     if (rc) {
         auto bits = ReadConstantBank(word);
         if (!bits) return std::unexpected(bits.error());
@@ -979,7 +992,7 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
         c_swizzle = HalfInput::kFloat;
         b_bits = ReadRegister((word >> 39) & 255);
         b_swizzle = static_cast<HalfInput>((word >> 53) & 3);
-    } else if (form == HalfForm::kAddConstant) {
+    } else if (cr || form == HalfForm::kAddConstant || form == HalfForm::kMulConstant) {
         auto bits = ReadConstantBank(word);
         if (!bits) {
             return std::unexpected(std::move(bits.error()));
@@ -995,8 +1008,13 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
         b_bits = Constant(low | (high << 16));
     }
     if (fma && !rc) {
-        c_bits = ReadRegister((word >> 39) & 255);
         c_swizzle = static_cast<HalfInput>((word >> (form == HalfForm::kFmaRegister ? 35 : 53)) & 3);
+        const unsigned reg = (word >> 39) & 255;
+        const bool single = c_swizzle == HalfInput::kLow || c_swizzle == HalfInput::kHigh;
+        if (provenance_probe_ && single && reg != kZeroRegister) {
+            half_reads_[c_swizzle == HalfInput::kHigh][current_pc_].set(reg);
+        }
+        c_bits = ReadRegister(reg, single);
     }
     if (!a_bits || !b_bits || (fma && !c_bits)) {
         return Fail(Errc::kCorrupt, "Maxwell half arithmetic reads an undefined register");
@@ -1011,7 +1029,7 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
         };
         const auto a = operand(a_bits, a_swizzle, negate_a);
         const auto b = operand(b_bits, b_swizzle, negate_b);
-        const auto value = fma ? Ext(Glsl::kFma, float_, {a, b, HalfOperand(c_bits, c_swizzle, lane)}) :
+        const auto value = fma ? Ext(Glsl::kFma, float_, {a, b, operand(c_bits, c_swizzle, (cr || form == HalfForm::kFmaImmediate) && (word & Field(51, 1)))}) :
                                 Binary(add ? Op::kFAdd : Op::kFMul, float_, a, b);
         return saturate ? Saturate(value) : value;
     };
@@ -1026,7 +1044,8 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
     Emit(body_, Op::kCompositeConstruct, {vec2_, pair, low, high});
     auto bits = Ext(Glsl::kPackHalf2, uint_, {pair});
     if (output >= 2) {
-        if (const auto previous = ReadRegister(destination)) {
+        if (provenance_probe_) half_writes_[current_pc_] = output - 2;
+        if (const auto previous = ReadRegister(destination, true)) {
             const auto preserve = Constant(output == 2 ? 0xffff0000 : 0xffff);
             bits = Binary(Op::kBitwiseOr, uint_, Binary(Op::kBitwiseAnd, uint_, previous, preserve), bits);
         }
@@ -1037,7 +1056,7 @@ Status Translator::HalfArithmetic(std::uint64_t word, HalfForm form) {
 
 Status Translator::SpecialFunction(std::uint64_t word) {
     const auto op = (word >> 20) & 15;
-    const auto bits = ReadRegister((word >> 8) & 255, op == 2);
+    const auto bits = ReadRegister((word >> 8) & 255, op <= 2);
     if (!bits) {
         return Fail(Errc::kCorrupt, "Maxwell MUFU reads an undefined register");
     }
@@ -1047,6 +1066,8 @@ Status Translator::SpecialFunction(std::uint64_t word) {
     }
     Id value;
     switch (op) {
+        case 0: value = Ext(Glsl::kCos, float_, {input}); break;
+        case 1: value = Ext(Glsl::kSin, float_, {input}); break;
         case 2: value = Ext(Glsl::kExp2, float_, {input}); break;
         case 3: value = Ext(Glsl::kLog2, float_, {input}); break;
         case 4: value = Binary(Op::kFDiv, float_, FloatOperand(Constant(0x3f800000)), input); break;
@@ -1764,9 +1785,14 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
         unsigned predicate = kAlways;
         std::uint8_t value = 0;
     };
-    // RRO.EX2 can pass its source directly to Exp2 only if no path
-    // exposes the GPU-specific intermediate encoding to another consumer.
-    std::map<Pc, Registers> reduced_at;
+    // Keep original arguments for the corresponding host operations. Track
+    // every possible reaching definition, including partially overwritten halves.
+    struct Ranges {
+        Registers angle, exponent, ordinary, low, high;
+        Registers Reduced() const { return angle | exponent | low | high; }
+    };
+    std::map<Pc, Ranges> reduced_at;
+    reduced_at[kEntry].ordinary.set();
     std::map<Pc, Origins> incoming{{kEntry, {}}};
     std::vector<Pc> pending{kEntry};
     while (!pending.empty()) {
@@ -1781,8 +1807,12 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
             }
             const auto [it, inserted] = incoming.try_emplace(next, origins);
             auto& possible = reduced_at[next];
-            bool changed = inserted || (reduced & ~possible).any();
-            possible |= reduced;
+            bool changed = inserted;
+            for (auto member : {&Ranges::angle, &Ranges::exponent, &Ranges::ordinary, &Ranges::low, &Ranges::high}) {
+                auto& prior = possible.*member;
+                changed |= ((reduced.*member) & ~prior).any();
+                prior |= reduced.*member;
+            }
             if (!inserted) {
                 for (unsigned reg = 0; reg < kZeroRegister; ++reg) {
                     if (it->second[reg] && it->second[reg] != origins[reg]) {
@@ -1799,10 +1829,13 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
             const auto& node = graph.instructions.at(pc);
             const auto pred = Predicate(node.word);
             if (node.flow == Flow::kJump || node.flow == Flow::kExit || node.flow == Flow::kIndirect) {
-                if (node.flow == Flow::kExit && stage_ == ShaderStage::kFragment && (reduced & Registers{15}).any()) {
+                if (node.flow == Flow::kExit && stage_ == ShaderStage::kFragment && (reduced.Reduced() & Registers{15}).any()) {
                     return Fail(Errc::kUnsupported, "Maxwell fragment exports an RRO intermediate");
                 }
                 if (node.flow == Flow::kIndirect) {
+                    if (SourceA(node.word) < kZeroRegister && reduced.Reduced()[SourceA(node.word)]) {
+                        return Fail(Errc::kUnsupported, "Maxwell BRX reads an RRO intermediate");
+                    }
                     for (auto successor : graph.indirect_targets.at(pc)) {
                         forward(successor);
                     }
@@ -1828,8 +1861,17 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
                     buffer_addresses_.erase(pc);
                 }
             }
-            if (reduced.any() && (probe.ordinary_reads_[pc] & reduced).any()) {
-                return Failf(Errc::kUnsupported, "Maxwell non-EX2 consumer of RRO at +0x{:x}", pc);
+            if (pred != kNever) {
+                const auto src = SourceA(word);
+                const bool trig = IsMufu(word, 0) || IsMufu(word, 1);
+                const auto whole = reduced.angle | reduced.exponent;
+                if ((probe.ordinary_reads_[pc] & reduced.Reduced()).any() ||
+                    (probe.half_reads_[0][pc] & (whole | reduced.low)).any() ||
+                    (probe.half_reads_[1][pc] & (whole | reduced.high)).any() ||
+                    (trig && (src == kZeroRegister || !reduced.angle[src] || reduced.ordinary[src] || reduced.exponent[src])) ||
+                    (IsMufu(word, 2) && src != kZeroRegister && (reduced.angle[src] || reduced.low[src] || reduced.high[src]))) {
+                    return Failf(Errc::kUnsupported, "Maxwell unmatched range reduction at +0x{:x}", pc);
+                }
             }
             if (const auto written = probe.register_writes_.find(pc); written != probe.register_writes_.end()) {
                 std::uint8_t origin = 0;
@@ -1846,8 +1888,23 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
                     origin = a && b ? 0 : (a | b);
                 }
                 for (auto reg : written->second) {
-                    if (pred == kAlways) reduced.reset(reg);
-                    if (Matches(word, 0x5c90008000070000ull, kDestination | kSourceB)) reduced.set(reg);
+                    const auto half = probe.half_writes_.find(pc);
+                    const bool keep_low = half != probe.half_writes_.end() && half->second == 1;
+                    const bool keep_high = half != probe.half_writes_.end() && half->second == 0;
+                    if (reduced.angle[reg] || reduced.exponent[reg]) {
+                        if (keep_low) reduced.low.set(reg);
+                        if (keep_high) reduced.high.set(reg);
+                    }
+                    if (pred == kAlways) {
+                        if (!keep_low) reduced.low.reset(reg);
+                        if (!keep_high) reduced.high.reset(reg);
+                        reduced.ordinary.reset(reg);
+                        reduced.angle.reset(reg);
+                        reduced.exponent.reset(reg);
+                    }
+                    if (!IsReduction(word)) reduced.ordinary.set(reg);
+                    else if (word & Field(39, 1)) reduced.exponent.set(reg);
+                    else reduced.angle.set(reg);
                     const std::uint8_t value = reg == Destination(word) ? origin : 0;
                     origins[reg] = pred == kAlways || origins[reg] == value ? value : 0;
                     guarded[reg] = {pred, value};
@@ -2204,8 +2261,7 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     if (Matches(word, UINT64_C(0x5080000000070000), arithmetic_registers | Field(20, 4) | Field(46, 1))) {
         return SpecialFunction(word);
     }
-    if (Matches(word, UINT64_C(0x5c90008000070000), kDestination | kSourceB)) {  // RRO.EX2
-        // Preserve the exponent for host Exp2. Other consumers of the GPU's intermediate range encoding are unsupported.
+    if (IsReduction(word)) {
         const auto input = ReadRegister((word >> 20) & 255);
         if (!input) {
             return Fail(Errc::kCorrupt, "Maxwell RRO reads an undefined register");
@@ -2268,6 +2324,12 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         return {};
     }
     constexpr auto half_operands = arithmetic_registers | Field(47, 4);
+    if (Matches(word, 0x7880000000070000ull, half_operands | kCbufOperand | Field(43, 1))) {
+        return HalfArithmetic(word, HalfForm::kMulConstant);
+    }
+    if (Matches(word, 0x7080000000070000ull, half_operands | kCbufOperand | Field(39, 8) | Field(51, 4) | Field(56, 1))) {
+        return HalfArithmetic(word, HalfForm::kFmaConstantFactor);
+    }
     if (Matches(word, UINT64_C(0x7a80000000070000), half_operands | kCbufOperand | Field(43, 1) | Field(56, 1))) {
         return HalfArithmetic(word, HalfForm::kAddConstant);
     }
@@ -2550,7 +2612,7 @@ Status Translator::LowerBlock(const Graph& graph, Pc pc, Id dispatch_pc) {
 
 Status Translator::LowerFlow(const Graph& graph) {
     straight_line_ = !graph.dispatch && graph.leaders.size() == 1;
-    mutable_registers_ = graph.dispatch || graph.leaders.size() > 1 ||
+    mutable_registers_ = provenance_probe_ || graph.dispatch || graph.leaders.size() > 1 ||
         std::ranges::any_of(graph.instructions, [](const auto& entry) {
             const auto pred = Predicate(entry.second.word);
             return pred != kAlways && pred != kNever;
@@ -2681,7 +2743,7 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     }
     if (std::ranges::any_of(graph->instructions, [](const auto& item) {
             const auto w = item.second.word;
-            return IsGlobalAccess(w) || Matches(w, 0x5c90008000000000ull, kPredicate | kDestination | kSourceB);
+            return IsGlobalAccess(w) || IsReduction(w) || IsMufu(w, 0) || IsMufu(w, 1);
         })) {
         BIWA_RETURN_IF_ERROR(AnalyzeRegisterFlow(*graph));
     }

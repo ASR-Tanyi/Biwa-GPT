@@ -2036,10 +2036,16 @@ BiwaNsoResult NvnFrame::BindTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (std::ranges::any_of(std::span(handles).first(count), [](auto handle) { return handle > UINT32_MAX; })) {
         return Stop(name, "texture handle exceeds the 20-bit texture and 12-bit sampler fields");
     }
+    if (!count) return BIWA_NSO_OK;
+    // Retain locally resolved descriptors and replay writes in command order.
+    TextureBind bind{stage, first, {}};
+    bind.handles.reserve(count);
     auto& bindings = state->sampled_textures[stage];
     for (unsigned i = 0; i < count; ++i) {
-        bindings[first + i] = static_cast<std::uint32_t>(handles[i]);
+        bind.handles.push_back(static_cast<std::uint32_t>(handles[i]));
+        bindings[first + i] = bind.handles.back();
     }
+    state->recording->commands.emplace_back(std::move(bind));
     return BIWA_NSO_OK;
 }
 
@@ -3449,6 +3455,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     };
     const Resource* texture_pool = nullptr;
     const Resource* sampler_pool = nullptr;
+    std::array<CommandBuffer::TextureHandles, kNvnShaderStages> texture_handles{};
     for (const auto* list : batch) {
         for (const auto& command : list->commands) {
             // A called recording inherits the pools installed by preceding GPU
@@ -3456,6 +3463,10 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
             if (const auto* binding = std::get_if<DescriptorPoolBind>(&command)) {
                 auto& pool = binding->kind == Object::kTexturePool ? texture_pool : sampler_pool;
                 pool = FindObject(binding->kind, binding->address);
+                continue;
+            }
+            if (const auto* bind = std::get_if<TextureBind>(&command)) {
+                std::ranges::copy(bind->handles, texture_handles[bind->stage].begin() + bind->first);
                 continue;
             }
             if (const auto* update = std::get_if<UniformUpdate>(&command)) {
@@ -3498,6 +3509,13 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 // Preserve descriptors captured locally, resolving missing inherited
                 // bindings against the pools active at this invocation only.
                 auto resolved = *recorded;
+                for (unsigned slot = 0; slot < kMaxwellSampledSlots; ++slot) {
+                    const auto handle = texture_handles[kNvnComputeStage][slot];
+                    if (handle != resolved.texture_handles[slot]) {
+                        resolved.texture_handles[slot] = handle;
+                        resolved.cubes[slot].reset();
+                    }
+                }
                 ResolveCompute(resolved, texture_pool, sampler_pool);
                 const auto* dispatch = &resolved;
                 std::array<MaxwellImageFormat, kMaxwellImageSlots> formats;
@@ -3799,7 +3817,23 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
                                                    selectors.first(i == 0 ? selected : 0));
                         if (!shader) {
-                            failure_ = std::move(shader.error()).WithContext("nvnQueueSubmitCommands");
+                            // Fingerprint the code without control data or pool-dependent padding.
+                            const auto& source = *draw.shaders[i];
+                            const auto hash = Sha256Of(std::span(source.image).first(source.code_size));
+                            auto detail = std::format("nvnQueueSubmitCommands ({} code {:#x} bytes, SHA-256 ",
+                                                      i == 0 ? "vertex" : "fragment", source.code_size);
+                            for (auto byte : std::span(hash).first<8>()) detail += std::format("{:02x}", byte);
+                            if (i == 0) {
+                                detail += ", inputs ";
+                                for (const auto type : submitted.layout.Classes()) {
+                                    detail += "-fiu"[static_cast<unsigned>(type)];
+                                }
+                                for (const auto& selector : selectors) {
+                                    detail += std::format(", UBO {}+{:#x}={}", selector.word.slot,
+                                                          selector.word.offset, selector.value);
+                                }
+                            }
+                            failure_ = std::move(shader.error()).WithContext(detail + ")");
                             return BIWA_NSO_HOST_CALLBACK_FAILED;
                         }
                         for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
@@ -3849,11 +3883,13 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             }
                             const auto& stage = draw.sampled[i];
                             const auto found = std::ranges::find(stage, slot, &SampledBinding::slot);
-                            if (found == stage.end()) {
+                            const auto handle = texture_handles[i][slot];
+                            if (!handle) {
                                 return Stop("nvnQueueSubmitCommands",
                                             std::format("graphics stage {} texture slot {} has no live descriptor pair", i, slot));
                             }
-                            auto binding = *found;
+                            auto binding = found != stage.end() && found->handle == *handle
+                                ? *found : SampledBinding{slot, *handle};
                             if (!binding.texture) {
                                 ResolveSampled(binding, texture_pool, sampler_pool);
                             }
