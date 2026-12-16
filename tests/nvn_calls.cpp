@@ -923,6 +923,36 @@ bool TestFrameDump(const std::filesystem::path& directory) {
     return true;
 }
 
+bool TestComputeDepth() {
+    using namespace biwa::graphics;
+    auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {8, 8});
+    if (!frame) return frame.error().code() == biwa::Errc::kNotFound;
+    constexpr auto code = std::to_array<std::uint64_t>({
+        0, 0x4c9807800c870000, 0x4c9807800c970001, 0x0103f0000007f002,
+        0, 0xd820008ff0270202, 0xeedc200000070002, 0xe30000000007000f,
+    });
+    auto shader = TranslateMaxwellCompute(std::as_bytes(std::span(code)), biwa::test::kResourcesLayout, {});
+    if (!shader || !shader->sampled_2d[0] || shader->cubes.any() || !shader->buffers[17].write) return false;
+    FrameDispatch job{{1, 1, 1}, std::make_shared<MaxwellShader>(std::move(*shader))};
+    job.constants.resize(kMaxwellComputeDriverWords);
+    constexpr auto member = kMaxwellBufferBase + 4 * 17;
+    job.constants[member] = 0x2000;
+    job.constants[member + 2] = 4;
+    job.buffers[17] = FrameBufferData{0x2000, std::vector<std::byte>(4)};
+    job.depth_samples[0] = FrameDepthSample{5, {8, 8}, {0, 0}};
+    const std::array<FrameCommand, 2> commands{FrameDepthClear{{5, {8, 8}}, 0.375f, 0, {}}, job};
+    std::vector<FrameBufferData> writes;
+    const auto submit = frame->SubmitCommands(commands, {}, {}, &writes);
+    if (!submit) {
+        std::cerr << submit.error() << '\n';
+        return false;
+    }
+    if (writes.size() != 1 || writes[0].address != 0x2000 || writes[0].bytes.size() != 4) return false;
+    float value;
+    std::memcpy(&value, writes[0].bytes.data(), sizeof(value));
+    return value > 0.374999f && value < 0.375001f;
+}
+
 bool TestHdrBlit() {
     using namespace biwa::graphics;
     auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {8, 8});
@@ -1609,6 +1639,36 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         return false;
     }
 
+    // Keep the binding 32-byte aligned with one guard word on either side.
+    auto reduction = header;
+    reduction[0x704 / 4] = 0x100 + sizeof(biwa::test::kReductionCode);
+    reduction[0x748 / 4] = 4;
+    reduction[0x74c / 4] = 2;
+    constexpr auto address = kResourceStorage + 0x400;
+    static_assert(address % 32 == 0);
+    std::array<std::int32_t, 4> extrema{73, 100, -100, 91};
+    if (!Write(&memory, kShaderStorage + 0x100, biwa::test::kReductionCode.data(), sizeof(biwa::test::kReductionCode)) ||
+        !Write(&memory, control, reduction.data(), sizeof(reduction)) ||
+        !call("nvnProgramSetShaders", {program, 1, args}) || !cpu.x[0] ||
+        !Write(&memory, address - 4, extrema.data(), sizeof(extrema)) ||
+        !call("nvnCommandBufferBeginRecording", {command}) ||
+        !call("nvnCommandBufferBindProgram", {command, program, 0x20}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, address, 8}) ||
+        !call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) ||
+        !call("nvnCommandBufferEndRecording", {command}) ||
+        !Write(&memory, data, &cpu.x[0], sizeof(cpu.x[0])) ||
+        !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !Read(&memory, address - 4, extrema.data(), sizeof(extrema)) ||
+        extrema != std::array<std::int32_t, 4>{73, -2, 1, 91}) {
+        if (nvn.failure()) std::cerr << *nvn.failure() << '\n';
+        std::cerr << "Signed storage reduction or bounds mismatch\n";
+        return false;
+    }
+    if (!Write(&memory, kShaderStorage + 0x100, biwa::test::kResourcesCode.data(), sizeof(biwa::test::kResourcesCode)) ||
+        !Write(&memory, control, header.data(), sizeof(header)) ||
+        !call("nvnProgramSetShaders", {program, 1, args}) || !cpu.x[0] ||
+        !Write(&memory, data, &resource_handle, sizeof(resource_handle))) return false;
+
     // Replay with a packaged BC1 sRGB array viewed as a cube. Only +X at
     // mip 1 has half-intensity sRGB red (about 0.23 after decoding).
     constexpr auto array_texture = kMemory + 0x8500;
@@ -1751,6 +1811,6 @@ int main(int argc, char** argv) {
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
-           TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
+           TestComputeDepth() && TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

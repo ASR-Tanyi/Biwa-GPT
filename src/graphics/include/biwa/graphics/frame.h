@@ -256,6 +256,12 @@ struct FrameStorageImage {
     std::uint32_t layer = 0;
 };
 
+struct FrameDepthSample {
+    std::uint64_t texture;
+    FrameExtent extent;
+    std::array<std::uint8_t, 2> wrap;
+};
+
 struct FrameCube {
     std::uint64_t texture;
     FrameExtent extent;
@@ -283,6 +289,7 @@ struct FrameDispatch {
     std::vector<std::byte> indexed_constants;
     std::array<FrameBufferData, kMaxwellBufferSlots> buffers{};
     std::array<std::optional<FrameCube>, kMaxwellSampledSlots> cubes{};
+    std::array<std::optional<FrameDepthSample>, kMaxwellSampledSlots> depth_samples{};
 };
 
 using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier, FrameDispatch>;

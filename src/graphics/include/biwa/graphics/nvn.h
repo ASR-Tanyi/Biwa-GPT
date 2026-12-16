@@ -360,6 +360,7 @@ class NvnFrame {
         StageStorage storage;
         std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots> texture_handles;
         std::array<std::optional<SampledCube>, kMaxwellSampledSlots> cubes{};
+        std::array<std::optional<FrameDepthSample>, kMaxwellSampledSlots> depth_samples{};
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,

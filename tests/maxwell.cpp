@@ -58,6 +58,26 @@ bool CheckCompute(const char* dump) {
     return !dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value();
 }
 
+bool CheckReduction(const char* dump) {
+    using namespace biwa::graphics;
+    auto code = biwa::test::kReductionCode;
+    const auto translate = [&](unsigned x) {
+        return TranslateMaxwellCompute(std::as_bytes(std::span(code)), {{x, 2, 1}, 0}, {});
+    };
+    const auto shader = translate(4);
+    if (!shader || !HasOpcode(shader->spirv, 236) || !HasOpcode(shader->spirv, 238) ||
+        !shader->buffers[17].read || !shader->buffers[17].write || translate(16)) return false;
+    code[9] |= 3; // The RED would expose the ballot as data.
+    if (translate(4)) return false;
+    code = biwa::test::kReductionCode;
+    code[7] |= 7ull << 3;
+    code[11] |= 7ull << 16; // An exit guarded by !PT is never taken.
+    if (translate(4)) return false;
+    code = biwa::test::kReductionCode;
+    code[11] ^= 1ull << 16; // Exit uses a different predicate.
+    return !translate(4) && (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
+}
+
 bool CheckTrig(const char* dump) {
     using namespace biwa::graphics;
     constexpr auto program = std::to_array<std::uint64_t>({
@@ -409,12 +429,13 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10) {
+    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11) {
         return 2;
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
+        !CheckReduction(argc >= 11 ? argv[10] : nullptr) ||
         !CheckTrig(argc >= 10 ? argv[9] : nullptr) ||
         !CheckComputeResources(argc >= 7 ? argv[6] : nullptr) ||
         !CheckSampled(argc >= 8 ? argv[7] : nullptr) ||

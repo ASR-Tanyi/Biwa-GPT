@@ -38,6 +38,15 @@ inline constexpr auto kComputeCode = std::to_array<std::uint64_t>({
 });
 
 inline constexpr graphics::MaxwellComputeLayout kResourcesLayout{{1, 1, 1}, 0};
+// Two rows of four lanes reduce signed X - 2 into SSBO 1. The full-warp
+// shuffle path is unreachable only when fewer than 32 lanes can participate.
+inline constexpr auto kReductionCode = std::to_array<std::uint64_t>({
+    0, 0x4c9807800c870000, 0x4c9807800c970001, 0xf0c8000002170004, // Base and thread X
+    0, 0x1c0fffffffe70404, 0x50d8e38000070007, 0x376403fffff70707, // X-2, VOTE, full mask?
+    0, 0xebf9000000980004, 0xebf9000041180004, 0xe30000000008000f, // @!P0 RED.S32 MIN, MAX, EXIT
+    0, 0xef17007cf0170405, 0xe30000000007000f, 0,
+});
+
 inline constexpr auto kResourcesCode = std::to_array<std::uint64_t>({
     0,
     0x4c9807800c470000,    // MOV R0, c[0][0x310]

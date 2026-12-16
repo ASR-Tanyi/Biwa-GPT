@@ -921,7 +921,7 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
         return Fail(Errc::kUnsupported, "Vulkan device does not support BC texture compression");
     }
     const auto required = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-                          (depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT :
                            (draw_enabled && !volume && !compressed ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0));
     if ((properties.optimalTilingFeatures & required) != required) {
         return Failf(Errc::kUnsupported, "Vulkan format {} lacks the required attachment features",
@@ -949,7 +949,7 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     target.samples = VK_SAMPLE_COUNT_1_BIT;
     target.tiling = VK_IMAGE_TILING_OPTIMAL;
     target.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                   (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
                     (!volume && dynamic_rendering_supported &&
                      (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
                         ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0));
@@ -1329,7 +1329,7 @@ struct VulkanFrame::Impl::ComputeBatch {
                     ++storage_count;
                 }
             }
-            cubes += dispatch->shader->cubes.count();
+            cubes += (dispatch->shader->cubes | dispatch->shader->sampled_2d).count();
             ++uniform_count;
             if (dispatch->shader->indexed_uniform_slot) {
                 if (kMaxwellUniformBytes > owner.limits.maxUniformBufferRange) {
@@ -1392,7 +1392,7 @@ void VulkanFrame::Impl::ReleaseComputePipeline(ComputePipeline& pipeline) {
 
 Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shared_ptr<const MaxwellShader>& shader) {
     const auto storage_count = std::ranges::count_if(shader->buffers, &MaxwellImageAccess::used);
-    const auto cube_count = shader->cubes.count();
+    const auto cube_count = (shader->cubes | shader->sampled_2d).count();
     if (storage_count > limits.maxPerStageDescriptorStorageBuffers || cube_count > limits.maxPerStageDescriptorSamplers ||
         cube_count > limits.maxPerStageDescriptorSampledImages) {
         return Fail(Errc::kUnsupported, "compute buffers or cubemaps exceed Vulkan per-stage descriptor limits");
@@ -1428,7 +1428,7 @@ Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shar
             }
         }
         for (unsigned i = 0; i < shader->cubes.size(); ++i) {
-            if (shader->cubes[i]) {
+            if (shader->cubes[i] || shader->sampled_2d[i]) {
                 bindings.push_back({kMaxwellSampledImageBinding + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
             }
@@ -1546,6 +1546,31 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
         VK_SAMPLER_ADDRESS_MODE_MAX_ENUM, VK_SAMPLER_ADDRESS_MODE_MAX_ENUM,
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     for (unsigned i = 0; i < cubes.size(); ++i) {
+        if (dispatch.shader->sampled_2d[i]) {
+            const auto& depth = dispatch.depth_samples[i];
+            if (!depth || dispatch.shader->cubes[i] || std::ranges::any_of(depth->wrap, [&](auto mode) {
+                    return mode >= wrap.size() || wrap[mode] == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
+                })) {
+                return Failf(Errc::kUnsupported, "unsupported compute depth sampler at slot {}", i);
+            }
+            const auto allocation = TargetImage(depth->texture, depth->extent, kDepthFormat, kDepthFormat, true);
+            if (!allocation) return std::unexpected(allocation.error());
+            auto* image = allocation->image;
+            if (!image->initialized && !written.contains(image)) {
+                return Failf(Errc::kUnsupported, "compute slot {} reads uninitialized depth", i);
+            }
+            auto view = View(*image, {kDepthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1, VK_IMAGE_VIEW_TYPE_2D});
+            if (!view) return std::unexpected(view.error());
+            VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sampler.addressModeU = wrap[depth->wrap[0]];
+            sampler.addressModeV = wrap[depth->wrap[1]];
+            sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            VkSampler handle = VK_NULL_HANDLE;
+            BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateSampler(device, &sampler, nullptr, &handle), "create depth sampler"));
+            batch.samplers.push_back(handle);
+            cubes[i] = {handle, *view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            continue;
+        }
         if (!dispatch.shader->cubes[i]) {
             continue;
         }
@@ -1617,8 +1642,9 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
     }
     for (unsigned i = 0; i < cubes.size(); ++i) {
         if (cubes[i].imageView) {
-            const auto& bound = *dispatch.cubes[i];
-            auto* image = &images.at(bound.texture);
+            const auto texture = dispatch.shader->sampled_2d[i] ? dispatch.depth_samples[i]->texture
+                                                                : dispatch.cubes[i]->texture;
+            auto* image = &images.at(texture);
             if (std::ranges::find(prepared.images, image, &PreparedDispatch::ImageUse::image) == prepared.images.end()) {
                 prepared.images.push_back({image, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
             }

@@ -2138,7 +2138,7 @@ void NvnFrame::ResolveCompute(DispatchRange& dispatch, const Resource* pool, con
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
         const auto& samplers = std::get<SamplerDescriptorPool>(sampler_pool->state);
         for (std::size_t slot = 0; slot < dispatch.cubes.size(); ++slot) {
-            if (dispatch.cubes[slot] || !dispatch.texture_handles[slot]) {
+            if (dispatch.cubes[slot] || dispatch.depth_samples[slot] || !dispatch.texture_handles[slot]) {
                 continue;
             }
             const auto handle = *dispatch.texture_handles[slot];
@@ -2149,13 +2149,22 @@ void NvnFrame::ResolveCompute(DispatchRange& dispatch, const Resource* pool, con
             }
             auto texture = descriptor->second.texture.lock();
             const auto& view = descriptor->second.view;
+            const auto& state = sampler->second;
+            if (texture && texture->format == kDepth24Stencil8Format && texture->target == kTexture2D &&
+                (view.target == TextureView::kInheritTarget || view.target == kTexture2D) &&
+                (!view.format || view.format == texture->format) && !view.depth_stencil_mode &&
+                view.swizzle == TextureView::kIdentitySwizzle && !view.first_layer && view.layers == 1 &&
+                !view.first_level && view.levels == 1 && texture->levels == 1 && !state.compare_mode &&
+                !state.reduction && !state.min_filter && !state.mag_filter && state.max_anisotropy <= 1.f) {
+                dispatch.depth_samples[slot] = FrameDepthSample{texture->id, texture->extent, {state.wrap_s, state.wrap_t}};
+                continue;
+            }
             if (!texture || view.layers != 6 || view.swizzle != TextureView::kIdentitySwizzle ||
                 view.depth_stencil_mode || (view.target != kTextureCube &&
                     !(view.target == TextureView::kInheritTarget && texture->target == kTextureCube))) {
                 continue;
             }
             const auto format = view.format ? view.format : texture->format;
-            const auto& state = sampler->second;
             const auto bc1 = [](auto f) { return f == kBc1RgbaUnorm || f == kBc1RgbaSrgb; };
             if ((!CompatibleColorView(texture->format, format) && !(bc1(texture->format) && bc1(format))) ||
                 state.compare_mode || state.reduction ||
@@ -3514,6 +3523,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     if (handle != resolved.texture_handles[slot]) {
                         resolved.texture_handles[slot] = handle;
                         resolved.cubes[slot].reset();
+                        resolved.depth_samples[slot].reset();
                     }
                 }
                 ResolveCompute(resolved, texture_pool, sampler_pool);
@@ -3609,6 +3619,13 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     }
                 }
                 for (unsigned slot = 0; slot < job.cubes.size(); ++slot) {
+                    if ((*shader)->sampled_2d[slot]) {
+                        if (!dispatch->depth_samples[slot]) {
+                            return Stop("nvnQueueSubmitCommands", std::format(
+                                "compute slot {} needs a nearest 2D depth sampler", slot));
+                        }
+                        job.depth_samples[slot] = dispatch->depth_samples[slot];
+                    }
                     if (!(*shader)->cubes.test(slot)) {
                         continue;
                     }
