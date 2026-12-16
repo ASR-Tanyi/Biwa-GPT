@@ -167,7 +167,7 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.thunks = NvnFrame::Thunks();
     const auto report = runtime::BootNso(exefs / "main", *kGamePrograms.front(), options);
     if (nvn.defaulted_draws()) {
-        std::cerr << std::format("NVN defaulted {} disabled vertex attributes across {} draws\n",
+        std::cerr << std::format("NVN disabled vertex defaults  locations={} draws={}\n",
                                  nvn.defaulted_attributes(), nvn.defaulted_draws());
     }
     if (!report) {

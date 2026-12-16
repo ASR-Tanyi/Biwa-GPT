@@ -384,6 +384,16 @@ bool CheckSampled(const char* dump) {
     const auto always = translate();
     code[13] |= 1ull << 15; // !PT as first operand.
     if (!always || !HasOpcode(always->spirv, 167) || !translate()) return false;
+    code[13] = 0x5bb283800ff70507; // FSETP.EQ.FTZ.AND P0, PT, R5, RZ, PT
+    const auto comparison = translate();
+    if (!comparison || !HasOpcode(comparison->spirv, 180)) return false;
+    code[13] = 0x48d1038c00070406; // FSET.BF.LT.AND.FTZ R6, |R4|, c3[0], PT
+    const auto less = translate();
+    if (!less || !HasOpcode(less->spirv, 184)) return false;
+    code[13] = 0x4ca0040c0017ff05; // SEL R5, RZ, c3[4], !P0
+    if (!translate()) return false;
+    code[13] = 0x5ca004000047ff05; // SEL R5, RZ, R4, !P0
+    if (!translate()) return false;
     code[13] = original;
     code[18] = 0xe34000000007000f; // BRK needs a matching PBK.
     if (translate()) return false;

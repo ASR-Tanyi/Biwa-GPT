@@ -1523,22 +1523,42 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shadow comparison mismatch\n";
         return false;
     }
-    // An enabled attribute still requires a buffer, even when the shader does not read it.
-    layout = {};
-    layout[10] = 0x20a;  // Stream 2 has no bound buffer.
-    if (!Write(&memory, inputs, layout.data(), sizeof(layout)) ||
-        !call("nvnCommandBufferBeginRecording", {kCommand}) ||
-        !call("nvnCommandBufferSetRenderTargets", {kCommand, 1, data + 0xa0, 0, 0, 0}) ||
-        !call("nvnCommandBufferBindProgram", {kCommand, program, 3}) ||
-        !call("nvnCommandBufferBindVertexAttribState", {kCommand, 11, inputs})) return false;
+    // Read the same cleared depth image as a regular sampler2D without a comparison.
+    constexpr auto depth_sampler = kMemory + 0xeb00;
+    if (!call("nvnSamplerBuilderSetCompare", {sampler_builder, 0, 2}) ||
+        !call("nvnSamplerInitialize", {depth_sampler, sampler_builder}) || !cpu.x[0] ||
+        !call("nvnSamplerPoolRegisterSampler", {samplers, 256, depth_sampler}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255}) {
+        std::cerr << "Fragment depth read mismatch\n";
+        return false;
+    }
+    // A shader that ignores location 10 must still reject broken enabled bindings.
     const auto draw = Find(memory, context, lookup, "nvnCommandBufferDrawArrays");
-    cpu = {};
-    cpu.x[0] = kCommand;
-    cpu.x[1] = 4;
-    cpu.x[3] = 3;
-    if (!draw || draw(&cpu, &context) != BIWA_NSO_HOST_CALLBACK_FAILED || !nvn.failure() ||
-        nvn.failure()->message().find("vertex stream 2 needs") == std::string::npos ||
-        !call("nvnCommandBufferEndRecording", {kCommand})) return false;
+    const auto reject = [&](std::uint32_t attribute, std::uint32_t divisor, std::string_view reason) {
+        const std::array stream_state{4u, divisor};
+        layout = {};
+        layout[10] = attribute;
+        if (!Write(&memory, inputs, layout.data(), sizeof(layout)) ||
+            !Write(&memory, bindings, stream_state.data(), sizeof(stream_state)) ||
+            !call("nvnCommandBufferBeginRecording", {kCommand}) ||
+            !call("nvnCommandBufferSetRenderTargets", {kCommand, 1, data + 0xa0, 0, 0, 0}) ||
+            !call("nvnCommandBufferBindProgram", {kCommand, program, 3}) ||
+            !call("nvnCommandBufferBindVertexAttribState", {kCommand, 11, inputs}) ||
+            !call("nvnCommandBufferBindVertexStreamState", {kCommand, 1, bindings})) return false;
+        cpu = {};
+        cpu.x[0] = kCommand;
+        cpu.x[1] = 4;
+        cpu.x[3] = 3;
+        return draw && draw(&cpu, &context) == BIWA_NSO_HOST_CALLBACK_FAILED && nvn.failure() &&
+               nvn.failure()->message().find(reason) != std::string::npos &&
+               call("nvnCommandBufferEndRecording", {kCommand});
+    };
+    if (!reject(0x20a, 0, "vertex stream 2 needs") ||
+        !reject(0x00a, 2, "divisor 2") ||
+        !reject(0x0ff, 0, "unsupported vertex location 10 format 0xff") ||
+        !reject(0x100a, 0, "stream 16")) return false;
     return call("nvnProgramFinalize", {program}) && call("nvnSamplerPoolFinalize", {samplers}) &&
            call("nvnMemoryPoolFinalize", {shader_pool});
 }

@@ -2567,17 +2567,20 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
     const auto& sampler = binding.sampler;
     const auto bc1 = [](auto f) { return f == kBc1RgbaUnorm || f == kBc1RgbaSrgb; };
     const auto bc7 = [](auto f) { return f == kBc7Unorm || f == kBc7Srgb; };
-    const bool shadow = texture.format == kDepth24Stencil8Format && format == texture.format &&
+    const bool depth = texture.format == kDepth24Stencil8Format && format == texture.format;
+    const bool raw_depth = depth && target == kTexture2D && view.layers == 1 && !sampler.compare_mode;
+    const bool shadow = depth &&
         (target == kTexture2DArray || target == kTexture2D) && view.swizzle == TextureView::kIdentitySwizzle &&
         sampler.compare_mode == 1 && sampler.compare_func >= 1 && sampler.compare_func <= 8;
     const bool cube = target == kTextureCube && view.layers == 6 && texture.extent.width == texture.extent.height;
     const bool color = (cube || (target == kTexture2D && view.layers == 1)) && !sampler.compare_mode &&
         (CompatibleColorView(texture.format, format) || (format == texture.format && CompressedBytes(format)) ||
          (bc1(texture.format) && bc1(format)) || (bc7(texture.format) && bc7(format)));
-    if ((!shadow && !color) || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
+    if ((!raw_depth && !shadow && !color) || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
         !view.layers || !view.levels || view.depth_stencil_mode || sampler.reduction) {
         return Failf(Errc::kUnsupported, "sampled slot {} has unsupported format {:#x}, view {:#x}, target {:#x}, "
-                     "{} layers or sampler compare/reduction", binding.slot, texture.format, format, target, view.layers);
+                     "{} layers, depth mode {}, compare {}, reduction {}", binding.slot, texture.format, format,
+                     target, view.layers, view.depth_stencil_mode, sampler.compare_mode, sampler.reduction);
     }
     return FrameSampledTexture{binding.slot, texture.id, texture.extent, ColorFormat(texture.format), ColorFormat(format),
         texture.levels, texture.layers, view.first_level, view.levels, view.first_layer, view.swizzle,
@@ -2585,7 +2588,7 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
         sampler.lod_min, sampler.lod_max, sampler.lod_bias, sampler.max_anisotropy, sampler.border,
         [this, keep = binding.texture, &context](auto level, auto layer) {
             return SampledTexels(*keep, context, level, layer);
-        }, view.layers, static_cast<std::uint8_t>(shadow ? sampler.compare_func : 0)};
+        }, view.layers, static_cast<std::uint8_t>(shadow ? sampler.compare_func : 0), depth};
 }
 
 Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, BiwaNsoContext& context,

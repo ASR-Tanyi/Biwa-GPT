@@ -182,6 +182,7 @@ struct FrameSampledTexture {
     std::function<Result<std::vector<std::byte>>(std::uint32_t, std::uint32_t)> load;
     std::uint32_t layer_count = 1;
     std::uint8_t compare_func = 0;  // NVN compare function, zero disables comparison.
+    bool depth = false;
 };
 
 struct FrameBufferData {

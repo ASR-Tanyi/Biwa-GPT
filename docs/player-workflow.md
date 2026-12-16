@@ -110,6 +110,8 @@ For a complete local RomFS, run from the kit directory with a disposable save an
 
 For a graphics translation error, the SHA-256 prefix identifies the shader from its header and code bytes. The vertex input string lists locations 0 through 15 in order. A dash means disabled, `f` means floating point, `i` means signed integer and `u` means unsigned integer. Any selector values shown reflect the uniforms in effect at submission.
 
+With `--trace`, match the serial in `Biwa vertex bind`, `Biwa vertex call` and `Biwa vertex draw` to follow a layout across `CallCommands`. The bind records the original count and one two-digit format per entry. On draws that use defaults, bit N of `enabled` identifies an enabled location and bit N of `defaults` identifies a disabled location read by the shader. The launch summary counts each defaulted location once per draw, regardless of the number of components or vertices.
+
 ### Override the shared fonts
 
 The executable embeds open-source shared fonts. Install your own dumped font files in the play folder's `data/fonts/` directory or pass `--shared-fonts <directory>`. Each slot accepts a TrueType file or a BFTTF from a decrypted firmware archive. Biwa tries `.ttf` before `.bfttf` and uses its bundled substitution for any missing slot.

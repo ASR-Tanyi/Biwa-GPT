@@ -2104,9 +2104,6 @@ std::optional<Status> Translator::LowerComputeInstruction(std::uint64_t word) {
     if ((word & UINT64_C(0xfc38000000000000)) == UINT64_C(0xc038000000000000)) {
         return SampleCube(word, false);
     }
-    if ((word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x5bb0000000000000)) {
-        return Compare(word, true);
-    }
     if ((word & UINT64_C(0xfef0000000000000)) == UINT64_C(0x3660000000000000) ||
         (word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x5b60000000000000)) {
         return Compare(word, false);
@@ -2413,6 +2410,7 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         return Compare(word, false);
     }
     if ((word & UINT64_C(0xfef0000000000000)) == UINT64_C(0x36b0000000000000) ||
+        (word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x5bb0000000000000) ||
         (word & UINT64_C(0xfff0000000000000)) == UINT64_C(0x4bb0000000000000)) {
         return Compare(word, true);
     }
@@ -2503,15 +2501,18 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     // DEPBAR.LE waits on a hardware scoreboard. The producer already
     // dominates its use in the SPIR-V value stream.
     if (Matches(word, UINT64_C(0xf0f0000034070000), Field(20, 6))) return {};
-    // FSET.BF.{GE,GEU}.AND.FTZ with constant-bank RHS and PT input.
-    if (Matches(word, UINT64_C(0x4896038000070000),
-                arithmetic_registers | kCbufOperand | Field(43, 1) | Field(51, 1))) {
+    // FSET.BF.AND.FTZ with a constant-bank RHS and PT input.
+    const bool less = Matches(word, UINT64_C(0x4891038000070000), arithmetic_registers | kCbufOperand | Field(54, 1));
+    if (less || Matches(word, UINT64_C(0x4896038000070000),
+                        arithmetic_registers | kCbufOperand | Field(43, 1) | Field(51, 1))) {
         const auto lhs = ReadRegister(src);
         if (!lhs) return Fail(Errc::kCorrupt, "Maxwell FSET reads an undefined register");
         const auto rhs = ReadConstantBank(word);
         if (!rhs) return std::unexpected(rhs.error());
-        const auto op = (word & Field(51, 1)) ? Op::kFUnordGreaterThanEqual : Op::kFOrdGreaterThanEqual;
-        const auto result = Binary(op, BoolType(), FloatOperand(lhs, true, (word >> 43) & 1), FloatOperand(*rhs, true));
+        const auto op = less ? Op::kFOrdLessThan :
+            (word & Field(51, 1)) ? Op::kFUnordGreaterThanEqual : Op::kFOrdGreaterThanEqual;
+        const auto x = FloatOperand(lhs, true, (word >> 43) & 1, (word >> 54) & 1);
+        const auto result = Binary(op, BoolType(), x, FloatOperand(*rhs, true));
         WriteRegister(reg, Select(uint_, result, Constant(0x3f800000), Constant(0)));
         return {};
     }
@@ -2554,11 +2555,16 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         }
         return {};
     }
-    if (Matches(word, 0x38a0000000070000ull, kDestination | kSourceA | kImmediate | Field(39, 4))) {
+    constexpr auto select_fields = kDestination | kSourceA | Field(39, 4);
+    const bool select_constant = Matches(word, 0x4ca0000000070000ull, select_fields | kCbufOperand);
+    const bool select_register = Matches(word, 0x5ca0000000070000ull, select_fields | kSourceB);
+    if (select_constant || select_register || Matches(word, 0x38a0000000070000ull, select_fields | kImmediate)) {
         const auto a = ReadRegister(src);
-        if (!a) return Fail(Errc::kCorrupt, "Maxwell SEL reads an undefined register");
-        const auto b = Constant(((word >> 20) & 0x7ffffu) | ((word >> 56) & 1 ? 0xfff80000u : 0u));
-        WriteRegister(reg, Select(uint_, PredicateValue((word >> 39) & 15), a, b));
+        const auto b = select_constant ? ReadConstantBank(word) :
+            Result<Id>{select_register ? ReadRegister((word >> 20) & 255) : Constant(imm)};
+        if (!b) return std::unexpected(b.error());
+        if (!a || !*b) return Fail(Errc::kCorrupt, "Maxwell SEL reads an undefined register");
+        WriteRegister(reg, Select(uint_, PredicateValue((word >> 39) & 15), a, *b));
         return {};
     }
     // IADD3.RS shifts the full intermediate sum, including the carry out of bit 31.

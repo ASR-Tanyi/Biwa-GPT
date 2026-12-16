@@ -2063,11 +2063,12 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             const auto& bound = *it;
             const bool shadow = draw.shaders[stage]->depth_compare_2d_array[slot];
             const bool cube = draw.shaders[stage]->cubes[slot];
-            if (shadow != bool(bound.compare_func) || bound.compare_func > 8 || bound.layer_count != (cube ? 6u : 1u)) {
+            if (shadow != bool(bound.compare_func) || bound.compare_func > 8 || (shadow && !bound.depth) ||
+                (cube && bound.depth) || bound.layer_count != (cube ? 6u : 1u)) {
                 return Fail(Errc::kUnsupported, "unsupported texture layer count or comparison mode");
             }
-            auto format = shadow ? kDepthFormat : ColorFormat(bound.view_format);
-            auto base = shadow ? kDepthFormat : ColorFormat(bound.format);
+            auto format = bound.depth ? kDepthFormat : ColorFormat(bound.view_format);
+            auto base = bound.depth ? kDepthFormat : ColorFormat(bound.format);
             if (!CompatibleSampledView(base, format)) {
                 return Fail(Errc::kUnsupported, "incompatible sampled image view format");
             }
@@ -2098,12 +2099,14 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 (!shadow && (bound.mag_filter || bound.min_filter % 2 || bound.min_filter >= 4 || bound.anisotropy > 1.f)
                      ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
             if ((features.optimalTilingFeatures & required) != static_cast<VkFormatFeatureFlags>(required)) {
-                return Failf(Errc::kUnsupported, "graphics texture slot {} has unsupported format/filter combination", slot);
+                return Failf(Errc::kUnsupported, "graphics texture slot {} has unsupported format/filter combination "
+                             "(format {}, min {}, mag {}, anisotropy {})", slot, static_cast<int>(format),
+                             bound.min_filter, bound.mag_filter, bound.anisotropy);
             }
-            if (shadow) {
+            if (bound.depth) {
                 if (bound.layer || bound.first_level || bound.level_count != 1 ||
                     (!image.initialized && !written.contains(&image))) {
-                    return Fail(Errc::kUnsupported, "shadow sample requires initialized depth at level and layer zero");
+                    return Fail(Errc::kUnsupported, "depth sample requires initialized depth at level and layer zero");
                 }
             } else {
                 const auto prior = compute.written_slices.find(&image);
@@ -2115,7 +2118,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 }
             }
             const auto type = cube ? VK_IMAGE_VIEW_TYPE_CUBE : shadow ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            const auto view = View(image, {format, shadow ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+            const auto view = View(image, {format, bound.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
                 bound.first_level, bound.level_count, bound.layer, bound.layer_count, type, bound.swizzle, true});
             if (!view) {
                 return std::unexpected(view.error());
