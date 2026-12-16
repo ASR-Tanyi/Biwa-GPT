@@ -2948,8 +2948,8 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                 return Fail(Errc::kInvalidArgument, "draw uniforms do not match the shader's reflected bindings");
             }
         }
-        if (programmable && (draw.shaders[1]->varyings & ~draw.shaders[0]->varyings).any()) {
-            return Fail(Errc::kUnsupported, "Maxwell fragment input is absent from the paired vertex shader");
+        if (programmable) {
+            BIWA_RETURN_IF_ERROR(ValidateMaxwellVaryings(*draw.shaders[0], *draw.shaders[1]));
         }
     }
     return {};

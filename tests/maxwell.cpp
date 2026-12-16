@@ -541,6 +541,15 @@ int main(int argc, char** argv) {
     if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11 && argc != 12 && argc != 13) {
         return 2;
     }
+    biwa::graphics::MaxwellShader vertex{}, fragment{};
+    fragment.stage = ShaderStage::kFragment;
+    vertex.defaulted_attrib_mask = 1u << 10;
+    vertex.varyings.set(4).set(5).set(6);
+    fragment.varyings.set(4).set(7);
+    auto link = ValidateMaxwellVaryings(vertex, fragment);
+    if (link || link.error().message().find("a[0x9c] (1.w)") == std::string::npos) return 1;
+    vertex.varyings.set(7);
+    if (!ValidateMaxwellVaryings(vertex, fragment)) return 1;
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||

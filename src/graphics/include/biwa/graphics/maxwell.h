@@ -91,6 +91,9 @@ struct MaxwellShader {
     auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
 };
 
+// Vertex fetch defaults do not apply to the interface between programmable stages.
+Status ValidateMaxwellVaryings(const MaxwellShader& vertex, const MaxwellShader& fragment);
+
 struct DriverConstants {
     std::uint32_t base_instance;
     std::uint32_t frame_height;

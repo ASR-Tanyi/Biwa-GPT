@@ -3996,6 +3996,29 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         submitted.shaders[i] = std::move(*shader);
                     }
                 }
+                if (submitted.shaders[0] && submitted.shaders[1]) {
+                    auto link = ValidateMaxwellVaryings(*submitted.shaders[0], *submitted.shaders[1]);
+                    if (!link) {
+                        auto detail = std::format("nvnQueueSubmitCommands (bind {} count={} enabled={:#06x}",
+                            draw.attrib_bind.serial, draw.attrib_bind.count, submitted.layout.EnabledAttribMask());
+                        for (unsigned i = 0; i < 2; ++i) {
+                            const auto& source = *draw.shaders[i];
+                            const auto hash = Sha256Of(std::span(source.image).first(source.code_size));
+                            detail += std::format(", {} {:#x} bytes SHA-256 ", i ? "fragment" : "vertex", source.code_size);
+                            for (auto byte : std::span(hash).first<8>()) detail += std::format("{:02x}", byte);
+                        }
+                        if (context.trace_nvn && context.trace_nvn_calls) {
+                            const auto& words = submitted.shaders[1]->uniform_words;
+                            for (std::size_t j = 0; j < words.size(); ++j) {
+                                const auto message = std::format("Biwa fragment link UBO {}+{:#x}={:#010x}",
+                                    words[j].slot, words[j].offset, submitted.uniform_words[1][j]);
+                                context.trace_nvn(&cpu, &context, message.c_str(), nullptr, false);
+                            }
+                        }
+                        failure_ = std::move(link.error()).WithContext(detail + ")");
+                        return BIWA_NSO_HOST_CALLBACK_FAILED;
+                    }
+                }
                 draws.push_back(std::move(submitted));
                 ++pass->draw_count;
             }

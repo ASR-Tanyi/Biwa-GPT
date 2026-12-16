@@ -3184,6 +3184,16 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
 
 }  // namespace
 
+Status ValidateMaxwellVaryings(const MaxwellShader& vertex, const MaxwellShader& fragment) {
+    const auto missing = fragment.varyings & ~vertex.varyings;
+    if (missing.none()) return {};
+    std::string detail;
+    for (unsigned i = 0; i < missing.size(); ++i) {
+        if (missing[i]) detail += std::format(" a[{:#x}] ({}.{})", 0x80 + i * 4, i / 4, "xyzw"[i % 4]);
+    }
+    return Failf(Errc::kUnsupported, "Maxwell fragment inputs missing from paired vertex outputs:{}", detail);
+}
+
 Result<ShaderStage> ReadMaxwellStage(std::span<const std::byte> image) {
     if (image.size() < kMaxwellHeaderSize + 16 || (image.size() - kMaxwellHeaderSize) % 8 != 0) {
         return Fail(Errc::kCorrupt, "invalid Maxwell header or instruction span");
