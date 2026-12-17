@@ -289,3 +289,12 @@ On Linux x64 with Lavapipe, the pinned game at Biwa `b93a2f9` reached the same d
 | Reused | 527 | 258,705,783 | 72 / 0 | 177.3 s |
 
 These single runs verify cache reuse and matching output. They do not establish a cache speedup. This Lavapipe version returned only the 32-byte Vulkan pipeline header. A desktop driver may store more data. The Checked validation run reached the same image at present 421 under concurrent load.
+
+The next AOT pass used paired Checked and Fastmem profiles through the opening sword strike. Biwa accepted 62 additional main entries and 40 SDK entries for this revision. At recovery commit `2705b8f`, the same procedure produced the following results.
+
+| Biwa disk cache | Presents | Interpreted instructions | Shader hits / misses | Elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 459 | 202,408,665 | 0 / 74 | 169.7 s |
+| Reused | 476 | 204,348,030 | 74 / 0 | 181.3 s |
+
+Both Fastmem runs matched the reference PPM. Checked matched at present 398 with synchronization validation enabled and a reused cache. Startup scheduling changed the number of presents. Interpreted work fell by about 21% compared with the first pair, with little change in elapsed time. The Vulkan driver accepted the warm pipeline cache. Neither pair demonstrates a wall-clock gain from disk caching.
