@@ -67,6 +67,8 @@ constexpr std::uint16_t EnabledAttribMask(const VertexClasses& inputs) {
     return mask;
 }
 
+using VaryingMask = std::bitset<kMaxwellVaryingComponents>;
+
 struct MaxwellShader {
     ShaderStage stage;
     std::vector<std::uint32_t> spirv;
@@ -74,7 +76,7 @@ struct MaxwellShader {
     bool reads_frame_height;
     std::vector<MaxwellUniformWord> uniform_words{};
     std::optional<unsigned> indexed_uniform_slot{};
-    std::bitset<kMaxwellVaryingComponents> varyings{};
+    VaryingMask varyings{};  // Actual AST writes or IPA reads, before linking.
     std::optional<MaxwellComputeLayout> compute;
     std::array<MaxwellImageAccess, kMaxwellImageSlots> images{};
     std::array<MaxwellImageAccess, kMaxwellBufferSlots> buffers{};
@@ -87,6 +89,11 @@ struct MaxwellShader {
 
     bool fragment_subgroup = false;
     std::uint16_t defaulted_attrib_mask = 0;  // Reachable generic ALD slots replaced by constants.
+
+    std::uint32_t varying_slots = 0;  // Locations with a physical vec4 interface.
+    VaryingMask definite_outputs{};    // Written on every path to a vertex exit.
+    VaryingMask flat_inputs{};
+    VaryingMask folded_inputs{};       // Completely absent float locations.
 
     auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
 };
@@ -123,7 +130,8 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        std::span<const std::byte> constants = {},
                                        VertexClasses inputs = kPositionInput,
                                        std::span<const MaxwellSelector> selectors = {},
-                                       std::optional<std::uint16_t> enabled_attrib_mask = {});
+                                       std::optional<std::uint16_t> enabled_attrib_mask = {},
+                                       std::uint32_t vertex_output_slots = UINT32_MAX);
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

@@ -535,21 +535,90 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     return conditional.has_value();
 }
 
+bool CheckVaryingLink(const char* path, char** dumps) {
+    using namespace biwa::graphics;
+    const auto source = biwa::ReadFileBytes(path);
+    if (!source || source->size() < kMaxwellHeaderSize) return false;
+    auto vs = biwa::test::kPartialVaryingVertex;
+    const auto vertex = [&] {
+        std::array<std::byte, kMaxwellHeaderSize + sizeof(vs)> image{};
+        std::memcpy(image.data(), source->data(), kMaxwellHeaderSize);
+        std::memcpy(image.data() + kMaxwellHeaderSize, vs.data(), sizeof(vs));
+        return TranslateMaxwell(image);
+    };
+    auto fs = biwa::test::kVaryingFragment;
+    const auto fragment = [&](unsigned modes, std::uint32_t slots) {
+        auto header = biwa::test::kSampledFragment.header;
+        header[6] = modes << 8;
+        std::array<std::byte, kMaxwellHeaderSize + sizeof(fs)> image{};
+        std::memcpy(image.data(), header.data(), sizeof(header));
+        std::memcpy(image.data() + kMaxwellHeaderSize, fs.data(), sizeof(fs));
+        return TranslateMaxwell(image, {}, {}, {}, {}, slots);
+    };
+    const auto conditional = vertex();
+    vs[10] |= UINT64_C(7) << 16;  // Unconditional W store.
+    const auto complete = vertex();
+    vs[13] = vs[11];
+    vs[11] = vs[10];
+    vs[10] = 0xe30000000000000f;  // @P0 EXIT can bypass the unconditional W store.
+    const auto early_exit = vertex();
+    vs[9] = 0xe30000000007000f;   // Exit before the predicate and W store.
+    const auto partial = vertex();
+    vs[7] = 0xeff0ff800987ff04;  // AST.64 a[0x98], R4 covers 1.zw.
+    const auto pair = vertex();
+    vs[7] = 0xeff1ff800907ff00;  // AST.128 a[0x90], R0 covers 1.xyzw.
+    const auto vector = vertex();
+    vs[7] &= ~UINT64_C(0xff00);  // Relative address through R0 is unsupported.
+    if (vertex()) return false;
+    vs[3] = 0xe30000000007000f;   // Exit immediately after position.
+    const auto absent = vertex();
+    if (!pair || pair->definite_outputs != VaryingMask{0xc0} ||
+        !vector || vector->definite_outputs != VaryingMask{0xf0} ||
+        !early_exit || !early_exit->varyings[7] || early_exit->definite_outputs != VaryingMask{0x70}) return false;
+    if (!conditional || !complete || !partial || !absent || partial->varying_slots != 2 ||
+        partial->varyings[7] || !conditional->varyings[7] || conditional->definite_outputs[7] ||
+        !complete->definite_outputs[7] || absent->varying_slots) return false;
+    const auto linked = fragment(0xaa, partial->varying_slots);
+    const auto folded = fragment(0xaa, absent->varying_slots);
+    const auto flat = fragment(0x55, complete->varying_slots);
+    if (!linked || !folded || !flat || linked->varying_slots != 2 || linked->folded_inputs.any() ||
+        folded->varying_slots || folded->folded_inputs.count() != 3 || !folded->folded_inputs[7] ||
+        !ValidateMaxwellVaryings(*partial, *linked) || !ValidateMaxwellVaryings(*conditional, *linked) ||
+        !ValidateMaxwellVaryings(*absent, *folded) || ValidateMaxwellVaryings(*partial, *folded) ||
+        !ValidateMaxwellVaryings(*early_exit, *linked) || ValidateMaxwellVaryings(*early_exit, *flat) ||
+        ValidateMaxwellVaryings(*absent, *linked) || !ValidateMaxwellVaryings(*complete, *flat) ||
+        ValidateMaxwellVaryings(*absent, *flat) || ValidateMaxwellVaryings(*conditional, *flat)) return false;
+    const auto link = ValidateMaxwellVaryings(*partial, *flat);
+    if (link || link.error().message().find("a[0x9c] (1.w)") == std::string::npos) return false;
+    // A folded slot may still use FragCoord, but cannot have a Location-decorated input.
+    for (std::size_t i = 5; i < folded->spirv.size();) {
+        const auto& words = folded->spirv;
+        const auto size = words[i] >> 16;
+        if (!size || size > words.size() - i) return false;
+        if ((words[i] & 0xffff) == 71 && size == 4 && words[i + 2] == 30 && words[i + 3] == 1) return false;
+        i += size;
+    }
+    if (fragment(0x2a, 0)) return false;  // Undeclared 1.w.
+    for (unsigned address : {0x2c0u, 0x2e0u}) {
+        fs[3] = (biwa::test::kVaryingFragment[3] & ~(UINT64_C(0x3ff) << 28)) | (std::uint64_t{address} << 28);
+        const auto invalid = fragment(0xaa, 0);
+        if (invalid || invalid.error().code() != biwa::Errc::kUnsupported) return false;
+    }
+    if (!dumps) return true;
+    for (const auto* shader : {&*partial, &*linked, &*folded}) {
+        if (!biwa::WriteFileAtomic(*dumps++, std::as_bytes(std::span(shader->spirv)))) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 5 && argc != 6 && argc != 7 && argc != 8 && argc != 9 && argc != 10 && argc != 11 && argc != 12 && argc != 13) {
-        return 2;
+    if (argc != 3 && (argc < 5 || argc > 13) && argc != 16) return 2;
+    if (!CheckVaryingLink(argv[1], argc == 16 ? argv + 13 : nullptr)) {
+        std::cerr << "Maxwell interstage linking regression\n";
+        return 1;
     }
-    biwa::graphics::MaxwellShader vertex{}, fragment{};
-    fragment.stage = ShaderStage::kFragment;
-    vertex.defaulted_attrib_mask = 1u << 10;
-    vertex.varyings.set(4).set(5).set(6);
-    fragment.varyings.set(4).set(7);
-    auto link = ValidateMaxwellVaryings(vertex, fragment);
-    if (link || link.error().message().find("a[0x9c] (1.w)") == std::string::npos) return 1;
-    vertex.varyings.set(7);
-    if (!ValidateMaxwellVaryings(vertex, fragment)) return 1;
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||

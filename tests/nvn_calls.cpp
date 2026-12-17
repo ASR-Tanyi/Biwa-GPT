@@ -1336,6 +1336,31 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // Reuse the same fragment program across partial, absent and conditional outputs.
+    auto varying_header = biwa::test::kSampledFragment.header;
+    varying_header[6] = 0xaa00;
+    const auto initialized = nvn.initialized_varyings();
+    const auto folded = nvn.folded_varyings();
+    const auto linked = nvn.varying_draws();
+    if (!write_stage(fragment, varying_header, biwa::test::kVaryingFragment)) return false;
+    for (unsigned variant : {0u, 1u, 2u, 3u, 0u}) {
+        auto code = biwa::test::kPartialVaryingVertex;
+        if (variant == 0) code[9] = 0xe30000000007000f;   // No W store.
+        if (variant == 1) code[3] = 0xe30000000007000f;   // No varying stores.
+        if (variant == 3) code[10] ^= 1u << 19;           // @!P0 writes zero.
+        const auto expected = variant == 3 ? biwa::graphics::Rgba8{64, 64, 0, 0} :
+                              variant == 1 ? biwa::graphics::Rgba8{191, 0, 0, 255} :
+                                             biwa::graphics::Rgba8{191, 64, 0, 255};
+        if (!write_stage(vertex, vertex_header, code) || !Write(&memory, data, stages.data(), sizeof(stages)) ||
+            !call("nvnProgramSetShaders", {program, 2, data}) || !run(257, true) ||
+            !nvn.pixels() || nvn.pixels()->center != expected) {
+            std::cerr << "Interstage default readback mismatch for variant " << variant << '\n';
+            return false;
+        }
+    }
+    if (nvn.initialized_varyings() != initialized + 2 || nvn.folded_varyings() != folded + 3 ||
+        nvn.varying_draws() != linked + 3 ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code)) return false;
     // Sparse ALD location 7 replaces W with the raw bits from stream 1.
     // Base instance 1 selects W=1. The parent's second stream points at W=0
     // until CallCommands replaces it, leaving stream 0 intact.

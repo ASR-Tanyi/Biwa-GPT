@@ -170,6 +170,10 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         std::cerr << std::format("NVN disabled vertex defaults  locations={} draws={}\n",
                                  nvn.defaulted_attributes(), nvn.defaulted_draws());
     }
+    if (nvn.varying_draws()) {
+        std::cerr << std::format("NVN interstage defaults  initialized={} folded={} draws={}\n",
+                                 nvn.initialized_varyings(), nvn.folded_varyings(), nvn.varying_draws());
+    }
     if (!report) {
         std::cerr << workspace->revision << ": " << report.error() << '\n';
         return 1;

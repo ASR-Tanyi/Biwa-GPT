@@ -36,6 +36,9 @@ class NvnFrame {
     static BiwaNsoResult Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context);
 
     [[nodiscard]] std::size_t defaulted_attributes() const { return defaulted_attributes_; }
+    [[nodiscard]] std::size_t initialized_varyings() const { return initialized_varyings_; }
+    [[nodiscard]] std::size_t folded_varyings() const { return folded_varyings_; }
+    [[nodiscard]] std::size_t varying_draws() const { return varying_draws_; }
     [[nodiscard]] std::size_t defaulted_draws() const { return defaulted_draws_; }
     [[nodiscard]] std::size_t frames() const { return frames_; }
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
@@ -552,7 +555,8 @@ class NvnFrame {
     BiwaNsoResult SetShaders(BiwaCpu& cpu, BiwaNsoContext& context);
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {},
-        std::span<const MaxwellSelector> selectors = {}, std::uint16_t enabled_attrib_mask = 0);
+        std::span<const MaxwellSelector> selectors = {}, std::uint16_t enabled_attrib_mask = 0,
+        std::uint32_t vertex_output_slots = UINT32_MAX);
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
@@ -643,6 +647,9 @@ class NvnFrame {
     std::size_t frames_ = 0;
     std::size_t defaulted_attributes_ = 0;
     std::size_t defaulted_draws_ = 0;
+    std::size_t initialized_varyings_ = 0;
+    std::size_t folded_varyings_ = 0;
+    std::size_t varying_draws_ = 0;
     std::uint64_t next_window_id_ = 1;
     std::uint64_t last_window_ = 0;
     bool last_window_retired_ = false;

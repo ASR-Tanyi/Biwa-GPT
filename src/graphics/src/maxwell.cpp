@@ -63,7 +63,6 @@ constexpr std::uint32_t kBuiltIn = 11;
 constexpr std::uint32_t kNoPerspective = 13;
 constexpr std::uint32_t kFlat = 14;
 constexpr std::uint32_t kLocation = 30;
-constexpr std::uint32_t kComponent = 31;
 constexpr std::uint32_t kBinding = 33;
 constexpr std::uint32_t kDescriptorSet = 34;
 constexpr std::uint32_t kOffset = 35;
@@ -412,7 +411,8 @@ class Translator {
                std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {},
                VertexClasses inputs = {}, std::uint16_t enabled_attrib_mask = 0);
     Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {},
-                              std::span<const MaxwellSelector> selectors = {});
+                              std::span<const MaxwellSelector> selectors = {},
+                              std::uint32_t vertex_output_slots = UINT32_MAX);
 
    private:
     Status LowerInstruction(std::uint64_t word);
@@ -555,8 +555,13 @@ class Translator {
     std::array<Id, kZeroRegister> registers_{};
     std::array<Id, 4> position_{};
     std::array<Id, 7> predicate_registers_{};
-    std::array<Id, kMaxwellVaryingComponents> varying_ids_{};
-    std::bitset<kMaxwellVaryingComponents> varyings_;
+    std::array<Id, kMaxwellVaryingComponents / 4> varying_ids_{};
+    std::array<Interpolation, kMaxwellVaryingComponents / 4> interpolation_{};
+    VaryingMask varyings_, flat_inputs_, folded_inputs_;
+    std::map<Pc, VaryingMask> stores_;
+    std::uint32_t vertex_output_slots_ = UINT32_MAX;
+    std::uint32_t varying_slots_ = 0;
+    Id varying_ptr_ = 0, varying_element_ = 0, varying_default_ = 0;
     bool mutable_registers_ = false;
 };
 
@@ -852,21 +857,36 @@ Result<Id> Translator::ReadIndexedConstant(unsigned bank, Id offset) {
 }
 
 Id Translator::Varying(unsigned component, Interpolation interpolation) {
-    auto& variable = varying_ids_[component];
-    if (!variable) {
-        varyings_.set(component);
-        const auto pointer = NewId();
-        variable = NewId();
-        const auto storage = stage_ == ShaderStage::kVertex ? kOutput : kInput;
-        Emit(declarations_, Op::kTypePointer, {pointer, storage, float_});
-        Emit(declarations_, Op::kVariable, {pointer, variable, storage});
-        Emit(annotations_, Op::kDecorate, {variable, kLocation, component / 4});
-        Emit(annotations_, Op::kDecorate, {variable, kComponent, component % 4});
-        if (interpolation == Interpolation::kFlat) {
-            Emit(annotations_, Op::kDecorate, {variable, kFlat});
-        } else if (interpolation == Interpolation::kScreenLinear) {
-            Emit(annotations_, Op::kDecorate, {variable, kNoPerspective});
+    const auto slot = component / 4;
+    auto& variable = varying_ids_[slot];
+    if (variable) return variable;
+    const bool vertex = stage_ == ShaderStage::kVertex;
+    const auto storage = vertex ? kOutput : kInput;
+    if (!varying_ptr_) {
+        varying_ptr_ = NewId();
+        Emit(declarations_, Op::kTypePointer, {varying_ptr_, storage, vec4_});
+        if (vertex) {
+            varying_element_ = NewId();
+            Emit(declarations_, Op::kTypePointer, {varying_element_, kOutput, float_});
+            const auto zero = NewId(), one = NewId();
+            varying_default_ = NewId();
+            Emit(declarations_, Op::kConstant, {float_, zero, 0});
+            Emit(declarations_, Op::kConstant, {float_, one, 0x3f800000});
+            Emit(declarations_, Op::kConstantComposite, {vec4_, varying_default_, zero, zero, zero, one});
         }
+    }
+    variable = NewId();
+    varying_slots_ |= 1u << slot;
+    interpolation_[slot] = interpolation;
+    Emit(declarations_, Op::kVariable, {varying_ptr_, variable, storage});
+    Emit(annotations_, Op::kDecorate, {variable, kLocation, slot});
+    if (vertex) {
+        // Even a predicated first AST must leave defined values on the untaken path.
+        Emit(entry_, Op::kStore, {variable, varying_default_});
+    } else if (interpolation == Interpolation::kFlat) {
+        Emit(annotations_, Op::kDecorate, {variable, kFlat});
+    } else if (interpolation == Interpolation::kScreenLinear) {
+        Emit(annotations_, Op::kDecorate, {variable, kNoPerspective});
     }
     return variable;
 }
@@ -881,7 +901,22 @@ Result<Id> Translator::Interpolant(unsigned offset) {
     if (mode == Interpolation::kUnused) {
         return Failf(Errc::kCorrupt, "Maxwell fragment reads undeclared varying a[0x{:x}]", offset);
     }
-    const auto value = Load(float_, Varying(component, mode));
+    const auto slot = component / 4;
+    varyings_.set(component);
+    Id value;
+    if (mode != Interpolation::kFlat && !(vertex_output_slots_ & (1u << slot))) {
+        // Fold the interpolated value, preserving the IPA numerator and multiplier below.
+        folded_inputs_.set(component);
+        value = Bitcast(float_, Constant(component % 4 == 3 ? 0x3f800000u : 0u));
+    } else {
+        if (mode == Interpolation::kFlat) flat_inputs_.set(component);
+        if (varying_ids_[slot] && interpolation_[slot] != mode) {
+            return Failf(Errc::kUnsupported, "mixed Maxwell interpolation modes at location {}", slot);
+        }
+        const auto vector = Load(vec4_, Varying(component, mode));
+        value = NewId();
+        Emit(body_, Op::kCompositeExtract, {float_, value, vector, component % 4});
+    }
     // IPA reads the perspective numerator before optional correction by the instruction's multiplier.
     return mode == Interpolation::kPerspective ? Binary(Op::kFMul, float_, value, FragmentCoordinate(3)) : value;
 }
@@ -1940,6 +1975,7 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
     Translator probe(stage_, bank_one_, compute_, image_formats_, vertex_classes_, enabled_attrib_mask_);
     probe.provenance_probe_ = true;
     probe.fragment_input_map_ = fragment_input_map_;
+    probe.vertex_output_slots_ = vertex_output_slots_;
     probe.cube_hints_ = cube_hints_;
     BIWA_RETURN_IF_ERROR(probe.LowerFlow(graph));
     using Origins = std::array<std::uint8_t, 256>;
@@ -2837,7 +2873,13 @@ Status Translator::LowerInstruction(std::uint64_t word) {
                     return Fail(Errc::kCorrupt, "Maxwell AST reads an undefined register");
                 }
                 if (component >= 4) {
-                    Emit(body_, Op::kStore, {Varying(component - 4), Bitcast(float_, value)});
+                    const auto index = component - 4;
+                    varyings_.set(index);
+                    if (!predicated_) stores_[current_pc_].set(index);
+                    const auto output = Varying(index);
+                    const auto ptr = NewId();
+                    Emit(body_, Op::kAccessChain, {varying_element_, ptr, output, Constant(index % 4)});
+                    Emit(body_, Op::kStore, {ptr, Bitcast(float_, value)});
                 } else if (mutable_registers_) {
                     auto& position = position_[component];
                     if (!position) {
@@ -3059,8 +3101,40 @@ Status Translator::StoreGraphicsOutput() {
     return {};
 }
 
+// A flat component must have an actual store on every path. Propagate the
+// components still unwritten at each PC and union at joins, including loop exits.
+VaryingMask DefiniteOutputs(const Graph& graph, const std::map<Pc, VaryingMask>& stores, VaryingMask writes) {
+    if (writes.none()) return {};
+    std::map<Pc, VaryingMask> incoming{{kEntry, writes}};
+    std::vector<Pc> pending{kEntry};
+    while (!pending.empty()) {
+        const auto pc = pending.back();
+        pending.pop_back();
+        auto missing = incoming.at(pc);
+        if (const auto it = stores.find(pc); it != stores.end()) missing &= ~it->second;
+        if (missing.none()) continue;
+        const auto forward = [&](Pc next) {
+            auto& prior = incoming[next];
+            if ((missing & ~prior).none()) return;
+            prior |= missing;
+            if (next != kExit) pending.push_back(next);
+        };
+        const auto& node = graph.instructions.at(pc);
+        if (node.flow == Flow::kIndirect) {
+            for (auto target : graph.indirect_targets.at(pc)) forward(target);
+        } else if (node.flow == Flow::kJump || node.flow == Flow::kExit) {
+            forward(node.taken);
+        }
+        if (node.flow == Flow::kInstruction || node.flow == Flow::kSsy || Predicate(node.word) != kAlways) {
+            forward(node.next);
+        }
+    }
+    return writes & ~incoming[kExit];
+}
+
 Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span<const std::byte> header,
-                                       std::span<const MaxwellSelector> selectors) {
+                                       std::span<const MaxwellSelector> selectors, std::uint32_t vertex_output_slots) {
+    vertex_output_slots_ = vertex_output_slots;
     if (code.size() > UINT32_MAX - 32) {
         return Fail(Errc::kCorrupt, "Maxwell code span exceeds 32-bit addressing");
     }
@@ -3179,13 +3253,20 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
     spirv.insert(spirv.end(), body_.begin(), body_.end());
     return MaxwellShader{stage_, std::move(spirv), uniform_values_[0] != 0, uniform_values_[1] != 0,
                          std::move(uniform_words_), indexed_slot_, varyings_, compute_, image_access_, buffer_access_, cubes_, sampled_2d_, graphics_storage_, used_inputs_,
-                         clip_distance_ != 0, depth_slots_, subgroup_, defaulted_attrib_mask_};
+                         clip_distance_ != 0, depth_slots_, subgroup_, defaulted_attrib_mask_, varying_slots_,
+                         stage_ == ShaderStage::kVertex ? DefiniteOutputs(*graph, stores_, varyings_) : VaryingMask{},
+                         flat_inputs_, folded_inputs_};
 }
 
 }  // namespace
 
 Status ValidateMaxwellVaryings(const MaxwellShader& vertex, const MaxwellShader& fragment) {
-    const auto missing = fragment.varyings & ~vertex.varyings;
+    auto missing = fragment.flat_inputs & ~vertex.definite_outputs;
+    for (unsigned i = 0; i < fragment.varyings.size(); ++i) {
+        if (!fragment.varyings[i]) continue;
+        const bool supplied = vertex.varying_slots & (1u << (i / 4));
+        if (fragment.folded_inputs[i] == supplied) missing.set(i);
+    }
     if (missing.none()) return {};
     std::string detail;
     for (unsigned i = 0; i < missing.size(); ++i) {
@@ -3257,7 +3338,8 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
 
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants,
                                        VertexClasses inputs, std::span<const MaxwellSelector> selectors,
-                                       std::optional<std::uint16_t> enabled_attrib_mask) {
+                                       std::optional<std::uint16_t> enabled_attrib_mask,
+                                       std::uint32_t vertex_output_slots) {
     auto stage = ReadMaxwellStage(image);
     if (!stage) {
         return std::unexpected(std::move(stage.error()));
@@ -3268,7 +3350,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
     }
     const auto enabled = enabled_attrib_mask.value_or(EnabledAttribMask(inputs));
     return Translator(*stage, constants, {}, {}, inputs, enabled)
-        .Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors);
+        .Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors, vertex_output_slots);
 }
 
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

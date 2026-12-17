@@ -87,7 +87,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-14 libvulkan1 mesa-vulkan-drivers spirv-tools
+          sudo apt-get install -y g++-14 libvulkan1 mesa-vulkan-drivers spirv-tools vulkan-validationlayers
           archive="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive.tar.xz" \
             "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$archive.tar.xz"
@@ -114,18 +114,17 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
 
-      - name: Validate translated Maxwell SPIR-V
+      - name: Validate Maxwell Vulkan readback and SPIR-V
         if: runner.os == 'Linux'
         run: |
-          build/tests/biwa_maxwell_test build/tests/maxwell.vert.sph build/tests/maxwell.frag.sph \
-            build/tests/maxwell.vert.spv build/tests/maxwell.frag.spv build/tests/maxwell.comp.spv build/tests/maxwell.resources.spv \
-            build/tests/maxwell.sampled.spv build/tests/maxwell.graphics.spv
-          spirv-val --target-env vulkan1.3 build/tests/maxwell.vert.spv
-          spirv-val --target-env vulkan1.3 build/tests/maxwell.frag.spv
-          spirv-val --target-env vulkan1.3 build/tests/maxwell.comp.spv
-          spirv-val --target-env vulkan1.3 build/tests/maxwell.resources.spv
-          spirv-val --target-env vulkan1.3 build/tests/maxwell.sampled.spv
-          spirv-val --target-env vulkan1.3 build/tests/maxwell.graphics.spv
+          export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+          build/tests/biwa_nvn_calls_test build/tests/validation-frames > validation.log 2>&1 || { cat validation.log; exit 1; }
+          if grep -E "Validation Error|VUID-" validation.log; then exit 1; fi
+          stages=(vert frag comp resources sampled graphics trig reduction shadow attrib partial linked folded)
+          modules=()
+          for stage in "${stages[@]}"; do modules+=("build/tests/maxwell.$stage.spv"); done
+          build/tests/biwa_maxwell_test build/tests/maxwell.vert.sph build/tests/maxwell.frag.sph "${modules[@]}"
+          for module in "${modules[@]}"; do spirv-val --target-env vulkan1.3 "$module"; done
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:

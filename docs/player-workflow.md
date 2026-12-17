@@ -114,14 +114,16 @@ For a graphics translation error, the SHA-256 prefix identifies the shader from 
 
 With `--trace`, match the serial in `Biwa vertex bind`, `Biwa vertex call` and `Biwa vertex draw` to follow a layout across `CallCommands`. The bind records the original count and one two-digit format per entry. On draws that use defaults, bit N of `enabled` identifies an enabled location and bit N of `defaults` identifies a disabled location read by the shader. The launch summary counts each defaulted location once per draw, regardless of the number of components or vertices.
 
+The separate `NVN interstage defaults` line counts statically missing float components once per linked draw. `initialized` counts components supplied by the vertex vector initializer. `folded` counts components replaced by constants for completely absent slots. The totals exclude conditional stores whose execution varies by vertex.
+
 If the shader pair fails to link, `a[0x9c] (1.w)` identifies the W component of interstage location 1. Check the vertex stores and fragment reads at that address. The `Biwa fragment link UBO` events contain the submitted fragment uniform words in hexadecimal. Application constant bank 3 corresponds to UBO slot 0.
 
 #### Full RomFS replay checkpoint
 
-Checked and Fastmem present the animated loading icon. The first recognizable 3D scene remains unverified. Two different shader pairs help distinguish the current failures.
+Checked and Fastmem present the animated loading icon. The first recognizable 3D scene remains unverified. Two different shader pairs exercise independent default-value rules.
 
 - Vertex `f1cae13d7a5b8c4a` with fragment `f164f5cd08cb1346` uses a ten-entry attribute bind inherited via `CallCommands`. Mask `0x0241` enables 0, 6 and 9. The vertex `ALD` at `+0xdf8` defaults slot 10 (`0x0400`), whose XYZ components modulate sampled RGB in the fragment stage.
-- Submission now stops at the interface check for vertex `5ede9fcede6e4653` and fragment `b5459c20afd2c29d` (mask `0x02c3`). The vertex program writes `1.xyz` only. Fragment `IPA` at `+0x188` reads `1.w` and feeds matrix multiply-adds. UBO 1 offsets `0x2ac`, `0x2bc`, `0x2cc` and `0x2dc` are all nonzero in both modes. This pair needs an interstage rule for unwritten components. The first pair also lacks this output when translated independently.
+- The stage linker pairs vertex `5ede9fcede6e4653` and fragment `b5459c20afd2c29d` (mask `0x02c3`). The vertex program writes `1.xyz` only. Fragment `IPA` at `+0x188` reads `1.w` and feeds matrix multiply-adds. UBO 1 offsets `0x2ac`, `0x2bc`, `0x2cc` and `0x2dc` are all nonzero in both modes. Scanning every instruction bundle before branch specialization finds 51 direct scalar stores. The only stores to location 1 are at `+0x1198`, `+0x11b0` and `+0x11c8` for X, Y and Z respectively. The generic mask at SPH byte offset `0x36` is `0x0fff6b36f773`, matching the stores. Its location 1 nibble is `0x7`. Both pairs use the vertex entry initializer for W.
 
 ### Override the shared fonts
 

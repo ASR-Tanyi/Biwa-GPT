@@ -1830,12 +1830,13 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
     const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs,
-    std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask) {
+    std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask, std::uint32_t vertex_output_slots) {
     Sha256 key;
     key.Update(std::as_bytes(std::span(source.digest)));
     key.Update(std::as_bytes(std::span(formats)));
     key.Update(std::as_bytes(std::span(inputs)));
     key.Update(std::as_bytes(std::span(&enabled_attrib_mask, 1)));
+    key.Update(std::as_bytes(std::span(&vertex_output_slots, 1)));
     for (const auto& selector : selectors) {
         const std::array item{selector.word.slot, selector.word.offset, selector.value};
         key.Update(std::as_bytes(std::span(item)));
@@ -1849,7 +1850,8 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     const auto code = image.first(source.code_size);
     const auto constants = image.subspan(source.code_size);
     auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
-                                     : TranslateMaxwell(code, constants, inputs, selectors, enabled_attrib_mask);
+                                     : TranslateMaxwell(code, constants, inputs, selectors,
+                                                        enabled_attrib_mask, vertex_output_slots);
     if (!translated) {
         return std::unexpected(std::move(translated).error());
     }
@@ -3868,7 +3870,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     if (draw.shaders[i]) {
                         auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
                                                    selectors.first(i == 0 ? selected : 0),
-                                                   i == 0 ? submitted.layout.EnabledAttribMask() : 0);
+                                                   i == 0 ? submitted.layout.EnabledAttribMask() : 0,
+                                                   i == 1 && submitted.shaders[0] ? submitted.shaders[0]->varying_slots : UINT32_MAX);
                         if (!shader) {
                             // Fingerprint the code without control data or pool-dependent padding.
                             const auto& source = *draw.shaders[i];
@@ -4017,6 +4020,15 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         }
                         failure_ = std::move(link.error()).WithContext(detail + ")");
                         return BIWA_NSO_HOST_CALLBACK_FAILED;
+                    }
+                    const auto& vertex = *submitted.shaders[0];
+                    const auto& fragment = *submitted.shaders[1];
+                    // Count static defaults per linked draw, never speculate on runtime predicates.
+                    const auto defaults = fragment.varyings & ~vertex.varyings;
+                    if (defaults.any()) {
+                        ++varying_draws_;
+                        initialized_varyings_ += (defaults & ~fragment.folded_inputs).count();
+                        folded_varyings_ += fragment.folded_inputs.count();
                     }
                 }
                 draws.push_back(std::move(submitted));
