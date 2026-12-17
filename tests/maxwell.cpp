@@ -357,12 +357,11 @@ bool CheckSelector(std::span<const std::byte> header) {
     // The instance base and scalar LDG can also execute under @P0
     // before a later @!P0 branch that skips a second, unguarded read.
     auto predicated = reuse;
-    predicated[6] = 0x4c1080000440ff04;
-    predicated[7] = 0x4c1008000450ff05;
-    predicated[9] = 0xeed4a00000c00403;
-    predicated[10] = 0xe24000000188000f;
-    predicated[11] = 0x4c1080000447ff04;
-    predicated[13] = 0x4c1008000457ff05;
+    predicated[7] = 0x4c1080000440ff04;
+    predicated[9] = 0x4c1008000450ff05;
+    predicated[10] = 0xeed4a00000c00403;
+    predicated[11] = 0xe24000000108000f;
+    predicated[13] = 0x4c1080000447ff04;
     predicated[14] = 0xeff07f800707ff03;
     std::memcpy(image.data() + kMaxwellHeaderSize, predicated.data(), sizeof(predicated));
     if (VertexSelectors(image, {}, kPositionInput, 1) != std::vector<MaxwellUniformWord>{{9, 4}}) return false;
