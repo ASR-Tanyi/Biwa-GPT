@@ -17,6 +17,7 @@
 #include "biwa/nx/storage.h"
 #include "biwa/runtime/module.h"
 #include "audio_renderer.h"
+#include "producer.h"
 #include "save_data.h"
 #include "shared_fonts.h"
 
@@ -106,6 +107,7 @@ class Ipc {
     [[nodiscard]] Connection CreateTransferMemory(const GuestMemory& memory, std::uint64_t address,
                                                    std::uint64_t size, std::uint32_t permission);
     [[nodiscard]] std::optional<IpcService> SharedMemory(std::uint32_t handle) const;
+    [[nodiscard]] BiwaWindowCrop ProducerCrop(std::uint32_t slot) const;
     [[nodiscard]] bool SampleNpad(GuestMemory& memory, std::uint64_t ticks, const BiwaPadState& pad);
     [[nodiscard]] std::uint32_t MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
     [[nodiscard]] std::uint32_t MapFontMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
@@ -142,6 +144,7 @@ class Ipc {
         bool allocated = false;
         bool open = false;
         bool connected = false;
+        ProducerCrops crops{};
         std::array<std::uint32_t, 2> references{};
     };
 
@@ -206,6 +209,7 @@ class Ipc {
     bool npad_active_ = false;
     std::uint32_t npad_published_style_ = 0;
     NpadLifo npad_lifo_;
+    std::uint64_t npad_sample_number_ = 0;
     std::uint32_t npad_hold_type_ = 0;
     float audio_device_volume_ = 1.0f;
     std::set<std::uint64_t> hid_mappings_;

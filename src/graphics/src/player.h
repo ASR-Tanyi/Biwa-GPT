@@ -11,6 +11,18 @@
 
 namespace biwa::graphics {
 
+struct DisplayRect {
+    int x, y, width, height;
+    bool operator==(const DisplayRect&) const = default;
+};
+
+constexpr DisplayRect FitDisplay(int width, int height) {
+    if (width <= 0 || height <= 0) return {};
+    const auto w = std::min<std::int64_t>(width, std::int64_t{height} * 16 / 9);
+    const auto h = std::max<std::int64_t>(1, std::min<std::int64_t>(height, std::int64_t{width} * 9 / 16));
+    return {int((width - w) / 2), int((height - h) / 2), int(w), int(h)};
+}
+
 // Keep the phase across small scheduling delays. After a stall, resume from
 // the current time instead of presenting a burst of missed frames.
 struct FramePacer {

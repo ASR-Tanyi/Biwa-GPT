@@ -579,6 +579,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     if (!Write(&memory, data, textures.data(), sizeof(textures)) ||
         !call("nvnWindowBuilderSetTextures", {window_builder, textures.size(), data}) ||
         !Write(&memory, data, zero.data(), sizeof(zero)) ||
+        !call("nvnWindowBuilderSetNativeWindow", {window_builder, 1}) ||
         !call("nvnWindowInitialize", {window, window_builder}) || cpu.x[0] != 1 ||
         !call("nvnCommandBufferInitialize", {command, kDevice}) || cpu.x[0] != 1 ||
         !call("nvnCommandBufferBeginRecording", {command}) ||
@@ -586,9 +587,12 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         std::cerr << "Window texture lists and concurrent command recordings must own their state\n";
         return false;
     }
+    context.producer_crop = [](void*, std::uint32_t) { return BiwaWindowCrop{1, 2, 32, 18}; };
     // Window crop is per window. The device controls the origin for both.
     std::array<std::uint32_t, 4> crop{};
-    if (!call("nvnDeviceGetWindowOriginMode", {kDevice}) || cpu.x[0] != 0 ||
+    if (!call("nvnWindowGetCrop", {window, data}) || !Read(&memory, data, crop.data(), sizeof(crop)) ||
+        crop != std::array{1u, 2u, 32u, 18u} ||
+        !call("nvnDeviceGetWindowOriginMode", {kDevice}) || cpu.x[0] != 0 ||
         !call("nvnDeviceSetWindowOriginMode", {kDevice, 1}) ||
         !call("nvnDeviceGetWindowOriginMode", {kDevice}) || cpu.x[0] != 1 ||
         !call("nvnDeviceSetWindowOriginMode", {kDevice, 0}) ||
@@ -599,10 +603,14 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         crop != std::array{3u, 4u, 24u, 16u} ||
         !call("nvnWindowGetCrop", {kWindow, data}) || !Read(&memory, data, crop.data(), sizeof(crop)) ||
         crop != std::array{0u, 0u, 48u, 32u} ||
+        !call("nvnWindowSetCrop", {window, 0, 0, 0, 0}) ||
+        !call("nvnWindowGetCrop", {window, data}) || !Read(&memory, data, crop.data(), sizeof(crop)) ||
+        crop != std::array{1u, 2u, 32u, 18u} ||
         !call("nvnWindowSetCrop", {window, 0, 0, 48, 32})) {
         std::cerr << "NVN window crop or device origin mismatch\n";
         return false;
     }
+    context.producer_crop = nullptr;
     constexpr std::uint32_t value = 0xfedcba98;
     constexpr auto timestamp_address = uniform + 0x20;
     if (!Write(&memory, data, &value, sizeof(value)) ||
@@ -964,6 +972,33 @@ bool TestFrameDump(const std::filesystem::path& directory) {
         if (std::memcmp(file->data() + i, color.data(), 3) != 0) {
             std::cerr << "Frame dump must preserve the presented RGB channels\n";
             return false;
+        }
+    }
+    return true;
+}
+
+bool TestDisplayBlit() {
+    using namespace biwa::graphics;
+    constexpr auto unorm = FrameColorFormat::kRgba8, srgb = FrameColorFormat::kRgba8Srgb;
+    for (const auto target : {unorm, srgb}) {
+        const FrameExtent extent = target == srgb ? FrameExtent{64, 18} : FrameExtent{32, 32};
+        auto frame = VulkanFrame::Create(FrameMode::kDisplayReadback, extent, FramePipeline::kClearOnly, 2, target);
+        if (!frame) return frame.error().code() == biwa::Errc::kNotFound;
+        for (const auto source : {unorm, srgb}) {
+            const auto key = source == srgb ? 2u : 1u;
+            const std::array<FrameCommand, 1> pass{
+                FramePass{key, {16, 9}, source, source, FrameClearColor{0.25f, 0.5f, 0.75f, 1.f}}};
+            if (!frame->SubmitCommands(pass, {}, {})) return false;
+            const auto pixels = frame->PresentTexture(key);
+            if (!pixels || !*pixels || (*pixels)->corner != Rgba8{0, 0, 0, 255}) return false;
+            const Rgba8 expected = source == srgb ? Rgba8{137, 188, 225, 255} : Rgba8{64, 128, 191, 255};
+            for (int i = 0; i < 4; ++i) {
+                if (std::abs((*pixels)->center[i] - expected[i]) > 1) {
+                    std::cerr << "Display blit changed encoded color channel " << i << " from "
+                              << int(expected[i]) << " to " << int((*pixels)->center[i]) << "\n";
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -2096,12 +2131,22 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
 
 bool TestPlayer() {
     using namespace biwa::graphics;
+    static_assert(FitDisplay(0, 720) == DisplayRect{} && FitDisplay(1280, 0) == DisplayRect{});
+    static_assert(FitDisplay(1920, 1080) == DisplayRect{0, 0, 1920, 1080});
+    static_assert(FitDisplay(2560, 1080) == DisplayRect{320, 0, 1920, 1080});
+    static_assert(FitDisplay(1024, 768) == DisplayRect{0, 96, 1024, 576});
     constexpr PlayerInput gamepad{0x1010, 31, 30, {-32768, 0, 8689, 32767}};
     const auto down = [](int key) { return key == 'K' || key == 'W' || key == 37; };
     const auto pad = MapPlayerInput(true, gamepad, down);
     const auto idle = MapPlayerInput(false, gamepad, down);
     if (pad.buttons != 0x231503 || pad.sticks[0] != -32767 || pad.sticks[1] != 32767 ||
         pad.sticks[2] != 0 || pad.sticks[3] != 32767 || idle.buttons || idle.sticks[0] || idle.sticks[1]) return false;
+    const auto quiet = [](int) { return false; };
+    const auto dead = MapPlayerInput(true, {0, 30, 30, {-7849, 7849, 8689, -8689}}, quiet);
+    const auto full = MapPlayerInput(true, {0, 0, 31, {32767, -32768, 32767, -32768}}, quiet);
+    if (dead.buttons || std::ranges::any_of(dead.sticks, [](int value) { return value != 0; }) ||
+        !(full.buttons & (1u << 9)) || full.sticks[0] != 32767 || full.sticks[1] != -32767 ||
+        full.sticks[2] != 32767 || full.sticks[3] != -32767) return false;
     FramePacer pacer;
     constexpr auto period = biwa::runtime::kVsyncPeriod;
     const FramePacer::Time t{period};
@@ -2197,6 +2242,6 @@ int main(int argc, char** argv) {
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
-           TestPresentation() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
+           TestPresentation() && TestDisplayBlit() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

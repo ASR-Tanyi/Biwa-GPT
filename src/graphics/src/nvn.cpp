@@ -736,14 +736,18 @@ BiwaNsoResult NvnFrame::WindowCrop(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto& window = std::get<Window>(object->state);
     if constexpr (set) {
         const auto x = W(cpu, 1), y = W(cpu, 2), w = W(cpu, 3), h = W(cpu, 4);
+        if (!(x | y | w | h)) {
+            window.explicit_crop.reset();
+            return BIWA_NSO_OK;
+        }
         if (!w || !h || x >= window.extent.width || y >= window.extent.height ||
             w > window.extent.width - x || h > window.extent.height - y) {
             return Stop(name, "crop outside window texture");
         }
-        window.crop = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), w, h};
+        window.explicit_crop = FrameRect{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), w, h};
     } else {
         static_assert(sizeof(FrameRect) == 16);
-        if (!WriteGuest(context, cpu.x[1], window.crop)) return MemoryFault(context, cpu.x[1]);
+        if (!WriteGuest(context, cpu.x[1], window.Crop(context))) return MemoryFault(context, cpu.x[1]);
     }
     return BIWA_NSO_OK;
 }
@@ -1139,13 +1143,14 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
             state.textures.push_back(texture);
         }
         state.extent = extent;
-        state.crop = {0, 0, extent.width, extent.height};
+        state.native = window.native_window != 0;
+        state.default_crop = {0, 0, extent.width, extent.height};
         // Native handheld windows may use an oversized swapchain allocation.
         // Start with the VI producer size until the guest supplies an explicit crop.
         if (window.native_window && extent.width > runtime::kHandheldWidth &&
             std::uint64_t{extent.width} * runtime::kHandheldHeight ==
                 std::uint64_t{extent.height} * runtime::kHandheldWidth) {
-            state.crop = {0, 0, runtime::kHandheldWidth, runtime::kHandheldHeight};
+            state.default_crop = {0, 0, runtime::kHandheldWidth, runtime::kHandheldHeight};
         }
     }
     if constexpr (kind == Object::kCommandBuffer) {
@@ -4110,14 +4115,14 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
         return Stop("nvnQueuePresentTexture", "the image has not been rendered");
     }
     const auto& device = std::get<Device>(objects_.at(object->builder.device).state);
+    const auto r = window.Crop(context);
     if (context.trace_nvn && context.trace_nvn_calls) {
-        const auto& r = window.crop;
         const auto message = std::format("Biwa present {}x{} crop {},{} {}x{} origin {}", image.extent.width,
             image.extent.height, r.x, r.y, r.width, r.height, device.upper_left ? "upper-left" : "lower-left");
         context.trace_nvn(&cpu, &context, message.c_str(), nullptr, false);
     }
     auto result = renderer_->PresentTexture(image.id, window.id, static_cast<std::uint32_t>(window.textures.size()),
-                                            {window.crop, !device.upper_left});
+                                            {r, !device.upper_left});
     if (!result) {
         failure_ = std::move(result).error();
         return BIWA_NSO_HOST_CALLBACK_FAILED;
@@ -4145,6 +4150,11 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
 BiwaNsoResult NvnFrame::Stop(std::string_view operation, std::string_view reason) {
     failure_.emplace(Errc::kInvalidArgument, std::format("{}: {}", operation, reason));
     return BIWA_NSO_HOST_CALLBACK_FAILED;
+}
+
+Status NvnFrame::StartWindow(bool fastmem, std::stop_source close) {
+    BIWA_RETURN_IF_ERROR(OpenRenderer());
+    return renderer_->StartWindow(fastmem, std::move(close));
 }
 
 void NvnFrame::WaitForClose() {

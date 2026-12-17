@@ -69,6 +69,11 @@ static inline void biwa_invalidate_reservation(BiwaMemorySpan* reservation, uint
     }
 }
 
+typedef struct BiwaWindowCrop {
+    int32_t x, y;
+    uint32_t width, height;
+} BiwaWindowCrop;
+
 typedef struct BiwaPadState {
     uint64_t buttons;
     int32_t sticks[4];  /* Left X/Y, right X/Y. Positive Y points up. */
@@ -112,6 +117,7 @@ struct BiwaNsoContext {
     BiwaNsoControl* control;
     void (*trace_module_entry)(const BiwaCpu* cpu, BiwaNsoContext* context);
     void (*trace_nvn)(const BiwaCpu* cpu, BiwaNsoContext* context, const char* procedure, const char* issue, bool lookup);
+    BiwaWindowCrop (*producer_crop)(void* state, uint32_t slot);
     bool (*publish_npad)(void* state, const BiwaPadState* pad);
     bool trace_nvn_calls;  /* Include successful graphics calls in the structured trace. */
 };

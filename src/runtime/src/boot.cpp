@@ -731,6 +731,7 @@ BiwaNsoContext MakeContext(DispatchState& state, std::uint64_t base) {
         .control = options.cooperative_threads ? nullptr : &execution.control,
         .trace_module_entry = execution.trace.recording() ? TraceModuleEntry : nullptr,
         .trace_nvn = execution.trace.enabled() ? TraceNvn : nullptr,
+        .producer_crop = [](void* state, std::uint32_t slot) { return Process(state).ipc.ProducerCrop(slot); },
         .publish_npad = PublishNpad,
         .trace_nvn_calls = execution.trace.recording(),
     };
@@ -1174,6 +1175,10 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .coverage = {},
         .threads = GuestThreads(process->memory, report.cpu, options, execution.control, execution.ipc),
     };
+    // Closing the window also wakes guest threads blocked on Horizon waits.
+    // Unregister before destroying execution. Never terminate a host thread
+    // during a filesystem operation or commit uncommitted save data on exit.
+    std::stop_callback close(options.window_close, [&execution] { execution.threads.Stop(); });
     constexpr auto return_pc = UINT64_MAX - 3;
     execution.threads.SetRunner([&](BiwaCpu& cpu) {
         DispatchState state{execution, &cpu};
@@ -1222,6 +1227,10 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         report.fault_address = stopped->fault_address;
         report.svc = stopped->svc;
         diagnosed = stopped->diagnosed;
+    }
+    if (options.window_close.stop_requested() && (report.result == BIWA_NSO_BLOCK_LIMIT ||
+        report.result == BIWA_NSO_THREAD_EXIT || report.result == BIWA_NSO_OK)) {
+        report.result = BIWA_NSO_WINDOW_CLOSED;
     }
     if (!diagnosed && report.result != BIWA_NSO_OK && report.result != BIWA_NSO_THREAD_EXIT &&
         report.result != BIWA_NSO_WINDOW_CLOSED) {

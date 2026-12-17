@@ -17,6 +17,7 @@
 #include "biwa/core/file.h"
 #include "biwa/nx/romfs_capture.h"
 #include "biwa/runtime/boot.h"
+#include "producer.h"
 #include "shared_fonts.h"
 #include "support/romfs_builder.h"
 
@@ -1009,6 +1010,7 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("HID must update existing mappings when the supported style changes to FullKey");
     }
     if (!context->publish_npad(context->state, &pressed) || !check_word(player_one + 0x28 + 0x60, 0x401) ||
+        !check_word(player_one + 0x28 + 0x28, 19) || !check_word(player_one + 0x1408 + 0x58, 20) ||
         !check_word(player_one + 0x1408 + 0x78, 1) || !check_word(handheld + 0x378 + 0x60, 0)) {
         return Failure("HID must restart input history on FullKey without updating the retired slot");
     }
@@ -1599,6 +1601,14 @@ BiwaNsoResult RequestMissingService(BiwaCpu* cpu, BiwaNsoContext* context) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    biwa::runtime::ProducerCrops crops;
+    biwa::runtime::ProducerCrops::Arguments queue{1, 0x54, 0, 0, 0, 1, 32, 16, 1312, 736};
+    if (!crops.Queue(queue) || crops.slots[0].width || crops.slots[1].x != 32 ||
+        crops.slots[1].width != 1280 || crops.slots[1].height != 720) return 1;
+    queue[8] = 16;
+    if (crops.Queue(queue) || crops.slots[1].width != 1280) return 1;
+    if (!crops.Queue({1, 0x54}) || crops.slots[1].width || crops.Queue({64, 0x54})) return 1;
+
     if (argc != 3) {
         return 2;
     }

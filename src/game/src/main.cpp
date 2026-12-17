@@ -162,6 +162,14 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     }
     options.companions = companions;
     NvnFrame nvn(launch.mode, kPortPipeline, launch.dump_frames);
+    if (launch.mode == FrameMode::kWindow) {
+        std::stop_source close;
+        options.window_close = close.get_token();
+        if (const auto opened = nvn.StartWindow(options.fastmem, std::move(close)); !opened) {
+            std::cerr << "Opening Vulkan window failed: " << opened.error() << '\n';
+            return opened.error().code() == Errc::kNotFound ? 77 : 1;
+        }
+    }
     options.port_data = &nvn;
     options.thunk_base = UINT64_C(0x7fff100000);
     options.thunks = NvnFrame::Thunks();
@@ -179,6 +187,8 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         return 1;
     }
     if (const auto& failure = nvn.failure()) {
+        std::cerr << std::format("{}: graphics stop at PC {:#x}: ", workspace->revision, report->cpu.pc)
+                  << *failure << std::endl;
         return failure->code() == Errc::kNotFound ? 77 : 1;
     }
     if (report->result == BIWA_NSO_WINDOW_CLOSED) {

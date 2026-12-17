@@ -81,6 +81,13 @@ if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
     return()
 endif()
 
+if(WIN32)
+    add_executable(biwa_win32_window_test win32_window.cpp)
+    target_link_libraries(biwa_win32_window_test PRIVATE biwa_core user32)
+    add_test(NAME win32_window COMMAND biwa_win32_window_test)
+    set_tests_properties(win32_window PROPERTIES TIMEOUT 15)
+endif()
+
 add_test(NAME flat_runtime COMMAND biwa_runtime_test)
 add_test(NAME lift_analysis COMMAND biwa_lift_analysis_test)
 

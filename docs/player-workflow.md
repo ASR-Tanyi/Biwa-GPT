@@ -79,7 +79,7 @@ The extraction record tracks the base and optional update archives. An unchanged
 
 1. The game executable opens its manifest, checks that the title and revision match the compiled port, and verifies and maps the pinned NSOs. If the manifest lists a RomFS image, the launcher passes it through `BootOptions::romfs_image`.
 2. The loader applies relocations, runs the module initializers, and transfers to the guest entry. Generated code handles lifted blocks. The interpreter handles supported instructions at valid guest targets the build did not cover. Horizon services provide the process environment.
-3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. On Windows the game opens a 1280 × 720 window by default. Use `--offscreen` for a run with neutral input and no host frame limiter.
+3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. On Windows the game opens a resizable 1280 × 720 window before guest boot. Use `--offscreen` for a run with neutral input and no host frame limiter.
 
 Pass `--dump-frames <directory>` to save changed non-black presentations as numbered PPM images in windowed or offscreen mode. Filenames use the presentation number, so gaps indicate skipped black or repeated frames. Use a separate directory per run when comparing Checked and Fastmem. PPM files contain full-resolution RGB pixels and are uncompressed.
 
@@ -99,15 +99,26 @@ The window samples the keyboard and first connected XInput controller together a
 | Left and right stick clicks | F, H |
 | Plus, Minus | Enter, Backspace |
 
-The Vulkan swapchain uses FIFO VSync with a 60 Hz target. Actual speed depends on guest execution and rendering time. Losing focus or minimizing sends neutral input on the next presentation. A short press between frames can be missed. The window close button requests a stop at the next presentation.
+Keyboard stick directions above are listed in up, left, down, right order. Home, Capture, motion and physical rumble are unmapped. XInput uses per-axis inner deadzones of 7849 for the left stick and 8689 for the right. The remaining travel maps to ±32767 with positive Y up. A trigger becomes a digital press above 30. The first connected pad and keyboard can be used together.
 
-For a Windows smoke test with the prepared port and full RomFS, run the following from the kit directory.
+The Win32 message loop clears held keys on focus loss. Losing focus or minimizing sends neutral input at the next presentation. Short presses between frames can be missed. Closing the window signals the runtime to stop, wakes parked guest threads and waits for running host operations to finish. Only saves committed by the guest persist with a normal save directory.
+
+#### Windows hardware check
+
+Use the Windows x64 dev kit, a Vulkan 1.3 driver, CMake 3.28 or later, Ninja and the x64 UCRT llvm-mingw tools on `PATH`. Rebuild the play folder with this kit so the executable links the new runtime. For the pinned ExeFS and matching raw RomFS, run from the extracted kit directory in PowerShell. Change the local input paths as needed.
 
 ```powershell
-.\eow-play\echoes-of-wisdom.exe --strict-ipc --ephemeral-save --romfs C:\path\to\romfs.bin
+.\biwa.exe prepare --exefs "D:\Dumps\EOW\ExeFS" --out .\eow-input
+.\biwa.exe build --port .\ports\retail\echoes-of-wisdom --workspace .\eow-input --out .\eow-play
+.\eow-play\echoes-of-wisdom.exe --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\checked.log
+.\eow-play\echoes-of-wisdom.exe --fastmem --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\fastmem.log
 ```
 
-Check the dungeon orientation, hold and release a direction, switch focus while holding a key, reconnect the gamepad and restore the minimized window. Verify frame delivery on a high-refresh monitor. Live device input, presentation timing and interactive gameplay still need hardware verification.
+1. Run Checked first and close it before starting Fastmem. The window title updates once per second with the number of Vulkan presents accepted per second, their mean interval in milliseconds, the last active input source and the memory mode. FIFO VSync and the 60 Hz target limit playback. The title cannot measure physical scanout or GPU execution time.
+2. Check the upright room and doorway colors. Resize wider and taller than 16:9. Expect centered black bars, no stretching or gamma shifts. Minimize, restore and try a second monitor or refresh rate.
+3. Try the keyboard, both sticks, triggers, and gamepad reconnect. Hold W, Alt+Tab, release it outside the game and switch back. Verify that movement stops. Try closing during loading.
+4. The commands use disposable saves. For a persistence test replace `--ephemeral-save` with `--save-dir .\eow-test-save` on both runs and reopen after a guest save completes. Use an isolated directory.
+5. Report the kit commit, GPU, driver, resolution, refresh rate, controller, title readings, last action and corresponding log. For a reproducible stop, add `--trace .\eow-stop.jsonl` before the stderr redirection. Detailed tracing can be large and affect timing. Keep game data, keys and saves private.
 
 ### Echoes of Wisdom bring-up
 

@@ -43,6 +43,7 @@ class NvnFrame {
     [[nodiscard]] std::size_t frames() const { return frames_; }
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
     [[nodiscard]] const std::optional<Error>& failure() const { return failure_; }
+    Status StartWindow(bool fastmem, std::stop_source close);
     void WaitForClose();
 
    private:
@@ -430,7 +431,17 @@ class NvnFrame {
         std::uint64_t acquiring_queue = 0;
         bool acquired = false;
         FrameExtent extent{};
-        FrameRect crop{};
+        bool native = false;
+        FrameRect default_crop{};
+        std::optional<FrameRect> explicit_crop;
+        FrameRect Crop(BiwaNsoContext& context) const {
+            if (explicit_crop) return *explicit_crop;
+            if (native && context.producer_crop) {
+                const auto crop = context.producer_crop(context.state, active_texture);
+                if (crop.width && crop.height) return {crop.x, crop.y, crop.width, crop.height};
+            }
+            return default_crop;
+        }
     };
 
     struct Sync {

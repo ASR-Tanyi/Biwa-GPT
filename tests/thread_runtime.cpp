@@ -179,6 +179,30 @@ BiwaNsoResult Main(BiwaCpu* cpu, BiwaNsoContext* context) {
     return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
 }
 
+BiwaNsoResult Park(BiwaCpu* cpu, BiwaNsoContext* context) {
+    auto& source = *static_cast<std::stop_source*>(context->port_data);
+    std::thread window([&] {
+        std::this_thread::sleep_for(20ms);
+        source.request_stop();
+    });
+    cpu->x[0] = UINT64_C(30000000000);
+    const auto result = biwa_nso_svc(cpu, context, 0x0b);
+    window.join();
+    return result;
+}
+
+bool CloseWhileLoading(const std::filesystem::path& input, bool fastmem) {
+    std::stop_source source;
+    const BiwaNsoBlock blocks[] = {{0, Park}};
+    auto program = biwa_nso_program;
+    program.blocks = blocks;
+    program.block_count = std::size(blocks);
+    const auto report = biwa::runtime::BootNso(input, program, {
+        .port_data = &source, .run_main_initializers = false, .fastmem = fastmem, .window_close = source.get_token(),
+    });
+    return report && report->result == BIWA_NSO_WINDOW_CLOSED;
+}
+
 bool Run(const std::filesystem::path& input, bool fastmem) {
     BlockingOutput blocked;
     std::ostream output(&blocked);
@@ -205,6 +229,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const bool fastmem = std::string_view(argv[2]) == "fastmem";
+    if (!CloseWhileLoading(argv[1], fastmem)) {
+        std::cerr << "Closing while the guest is parked must wake it before another present\n";
+        return 1;
+    }
     if (!Run(argv[1], fastmem)) {
         std::cerr << "Concurrent guest progress during blocked host output or timeout handling failed\n";
         return 1;

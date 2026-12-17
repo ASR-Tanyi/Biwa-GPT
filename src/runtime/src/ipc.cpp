@@ -185,9 +185,9 @@ struct NpadHoldState {
 };
 static_assert(sizeof(NpadHoldState) == 8 && offsetof(NpadHoldState, valid) == 4);
 
-void AppendNpad(NpadLifo& lifo, std::uint32_t style, std::uint64_t ticks, const BiwaPadState& pad) {
+void AppendNpad(NpadLifo& lifo, std::uint32_t style, std::uint64_t number, std::uint64_t ticks,
+                const BiwaPadState& pad) {
     constexpr auto connected = 1u, rails = (1u << 2) | (1u << 4);
-    const auto number = lifo.records[lifo.tail].sampling_number + 1;
     if (lifo.count) lifo.tail = (lifo.tail + 1) % lifo.capacity;
     lifo.timestamp = ticks;
     lifo.count = std::min(lifo.count + 1, lifo.capacity);
@@ -241,6 +241,7 @@ struct PreselectedUserParameter {
 };
 static_assert(sizeof(PreselectedUserParameter) == 0x88);
 constexpr PreselectedUserParameter kPreselectedUser;
+constexpr std::uint32_t kBinderQueueBuffer = 7;
 constexpr std::uint32_t kBinderConnect = 10;
 constexpr std::uint32_t kBinderDisconnect = 11;
 constexpr std::uint32_t kNativeWindowCpuApi = 2;
@@ -538,7 +539,7 @@ bool IsDefaultDisplay(std::span<const std::uint32_t> name) {
     return std::ranges::equal(std::as_bytes(name), std::as_bytes(std::span(expected)));
 }
 
-std::optional<std::array<std::uint32_t, 3>> ReadProducerArguments(const GuestMemory& memory, MapAliasBuffer input,
+std::optional<ProducerCrops::Arguments> ReadProducerArguments(const GuestMemory& memory, MapAliasBuffer input,
                                                                   std::size_t count) {
     // ParcelHeader followed by strict-mode policy, the UTF-16 interface token, and the request fields.
     constexpr char16_t interface[] = u"android.gui.IGraphicBufferProducer";
@@ -554,7 +555,7 @@ std::optional<std::array<std::uint32_t, 3>> ReadProducerArguments(const GuestMem
     const auto body = input.address + sizeof(header);
     std::array<std::uint32_t, 2> token_header{};
     std::array<char16_t, std::size(interface)> token{};
-    std::array<std::uint32_t, 3> arguments{};
+    ProducerCrops::Arguments arguments{};
     if (!memory.Read(body, std::as_writable_bytes(std::span(token_header))) ||
         token_header != std::array<std::uint32_t, 2>{0x100, std::size(interface) - 1} ||
         !memory.Read(body + sizeof(token_header), std::as_writable_bytes(std::span(token))) ||
@@ -1898,11 +1899,19 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
         return std::unexpected(kInvalidArgument);
     }
     const auto input = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+    static constexpr std::array<std::uint32_t, 9> connected{20, 16, 0, 36, kHandheldWidth, kHandheldHeight, 0, 0, 0};
+    if (in[1] == kBinderQueueBuffer) {
+        if (!layer->connected || input.mode != kMapAliasNormal || request.Output()->size < sizeof(connected)) {
+            return std::unexpected(kInvalidArgument);
+        }
+        const auto args = ReadProducerArguments(memory, input, ProducerCrops::Arguments{}.size());
+        if (!args || !layer->crops.Queue(*args)) return std::unexpected(kInvalidArgument);
+        return IpcReply{.output = std::as_bytes(std::span(connected))};
+    }
     const bool connect = in[1] == kBinderConnect;
     if (!connect && in[1] != kBinderDisconnect) {
         return IpcReply{.result = kUnknownCommand};
     }
-    static constexpr std::array<std::uint32_t, 9> connected{20, 16, 0, 36, kHandheldWidth, kHandheldHeight, 0, 0, 0};
     static constexpr std::array<std::uint32_t, 5> disconnected{4, 16, 0, 20, 0};
     const auto output = connect ? std::as_bytes(std::span<const std::uint32_t>(connected))
                                 : std::as_bytes(std::span<const std::uint32_t>(disconnected));
@@ -1914,8 +1923,16 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchBinder(const IpcRequest& req
                               : (*arguments)[0] != kNativeWindowCpuApi)) {
         return std::unexpected(kInvalidArgument);
     }
+    layer->crops = {};
     layer->connected = connect;
     return IpcReply{.output = output};
+}
+
+BiwaWindowCrop Ipc::ProducerCrop(std::uint32_t slot) const {
+    const std::lock_guard lock(mutex_);
+    // Only the managed display layer feeds native NVN presentation.
+    const auto& layer = layers_[kManagedLayerId - 1];
+    return layer.connected && slot < layer.crops.slots.size() ? layer.crops.slots[slot] : BiwaWindowCrop{};
 }
 
 std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap) {
@@ -1953,7 +1970,7 @@ bool Ipc::SampleNpad(GuestMemory& memory, std::uint64_t ticks, const BiwaPadStat
     const std::lock_guard lock(mutex_);
     const auto style = npad_published_style_;
     if (!style) return true;
-    AppendNpad(npad_lifo_, style, ticks, pad);
+    AppendNpad(npad_lifo_, style, ++npad_sample_number_, ticks, pad);
     // Publish each complete ring under the guest memory lock. A later mapping
     // receives the same history, including samples taken before it was opened.
     const auto bytes = std::as_bytes(std::span(&npad_lifo_, 1));
@@ -1982,7 +1999,7 @@ bool Ipc::PublishNpad(GuestMemory& memory) {
     }
     npad_lifo_ = {};
     if (style) {
-        AppendNpad(npad_lifo_, style, 0, {});
+        AppendNpad(npad_lifo_, style, ++npad_sample_number_, 0, {});
         WriteNpad(entry, style, npad_lifo_);
         for (const auto base : hid_mappings_) {
             if (!memory.PublishShared(base + NpadOffset(style), entry)) {

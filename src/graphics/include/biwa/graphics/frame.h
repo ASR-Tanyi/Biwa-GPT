@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <variant>
 
 #include "biwa/core/error.h"
@@ -18,7 +19,9 @@
 
 namespace biwa::graphics {
 
-enum class FrameMode { kOffscreen, kWindow };
+// Display readback uses the final window blit with the requested extent and
+// RGBA8 encoding, without creating a native window or requiring WSI.
+enum class FrameMode { kOffscreen, kWindow, kDisplayReadback };
 enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
 enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float,
                               kBc1Unorm, kBc1Srgb, kBc4Unorm, kBc5Unorm, kBc5Snorm, kBc7Srgb, kBc3Srgb, kRg8Unorm,
@@ -343,6 +346,7 @@ class VulkanFrame {
                                                       std::uint32_t preferred_images = 2, FramePresentation presentation = {});
     void ReleaseTexture(std::uint64_t texture);
     void ReleaseWindow(std::uint64_t window);
+    Status StartWindow(bool fastmem, std::stop_source close);
     // A closed window returns nullopt. An unfocused window returns a neutral pad.
     [[nodiscard]] std::optional<BiwaPadState> PollWindow() const;
     void WaitForClose();
