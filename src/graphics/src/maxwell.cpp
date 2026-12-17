@@ -210,7 +210,10 @@ std::map<Pc, SelectorEdge> SelectorEdges(const Graph& graph) {
         if (pc <= entry_branch) continue;
         if (pc >= loop) break;
         auto w = node.word;
-        if (node.flow == Flow::kJump && w >> 48 == 0xe240 && (w & 31) == 15 && (Predicate(w) & 7) == flag) {
+        // Instance reads may be individually predicated before a later
+        // branch on the same selector. Keep both uses in the same proof.
+        if ((Predicate(w) & 7) == flag && (node.flow == Flow::kInstruction ||
+            (node.flow == Flow::kJump && w >> 48 == 0xe240 && (w & 31) == 15))) {
             edges.emplace(pc, SelectorEdge{pc, start->second.word, {}, start->second.literal, false});
         }
         if (node.flow != Flow::kInstruction) continue;
@@ -219,7 +222,7 @@ std::map<Pc, SelectorEdge> SelectorEdges(const Graph& graph) {
         case 0x3820: case 0x3848: case 0x3859: case 0x489e: case 0x49a0:
         case 0x4c10: case 0x4c58: case 0x4c68: case 0x4c98: case 0x5080:
         case 0x50b0: case 0x59a0: case 0x59a2: case 0x5c58: case 0x5c68:
-        case 0x5c98: case 0x7a02: case 0xeed6: case 0xef94: case 0xef95:
+        case 0x5c98: case 0x7a02: case 0xeed4: case 0xeed6: case 0xef94: case 0xef95:
         case 0xefd8: case 0xefd9: case 0xeff0: case 0xf0f0:
             break;
         case 0x4b65: // ISETP.EQ with a constant bank operand
@@ -261,7 +264,12 @@ void Specialize(Graph& graph, std::span<const MaxwellSelector> selectors) {
                 if (!second) continue;
                 match |= *second == 0;
             }
-            if (match == bool(Predicate(node.word) & 8)) node.taken = node.next;
+            const bool skip = match == bool(Predicate(node.word) & 8);
+            if (node.flow == Flow::kInstruction) {
+                node.word = (node.word & ~kPredicate) | ((skip ? kNever : kAlways) << 16);
+                continue;
+            }
+            if (skip) node.taken = node.next;
         }
         node.flow = Flow::kJump;
         node.word = (node.word & ~kPredicate) | (kAlways << 16);
@@ -3469,7 +3477,7 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
     std::set<Pc> ambiguous;
     for (const auto& [pc, node] : graph->instructions) {
         auto w = node.word;
-        if (Matches(w, 0x4c10800000070000ull, kSourceA | kCbufOperand | kDestination)) {
+        if (Predicate(w) != kNever && Matches(w, 0x4c10800000000000ull, kPredicate | kSourceA | kCbufOperand | kDestination)) {
             auto base = BufferDriverWord(w, ShaderStage::kVertex);
             if (base && *base % 4 == 0 && (missing_storage & (1u << (*base / 4)))) ambiguous.insert(pc);
         }
@@ -3486,15 +3494,19 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
     unsigned budget = 32;
     for (const auto& [pc, edge] : SelectorEdges(*graph)) {
         const auto& node = graph->instructions.at(pc);
-        // Ignore branches whose successors all reach the same disabled loads.
-        auto successors = edge.table ? graph->indirect_targets.at(pc) : std::vector<Pc>{node.next, node.taken};
-        if (successors.size() > budget) break;
-        budget -= unsigned(successors.size());
-        const auto first = Reachable(*graph, successors.front());
-        if (std::ranges::none_of(std::span(successors).subspan(1), [&](Pc target) {
-            const auto other = Reachable(*graph, target);
-            return std::ranges::any_of(ambiguous, [&](Pc load) { return first.contains(load) != other.contains(load); });
-        })) continue;
+        if (node.flow == Flow::kInstruction) {
+            if (!ambiguous.contains(pc)) continue;
+        } else {
+            // Ignore branches whose successors all reach the same disabled loads.
+            auto successors = edge.table ? graph->indirect_targets.at(pc) : std::vector<Pc>{node.next, node.taken};
+            if (successors.size() > budget) break;
+            budget -= unsigned(successors.size());
+            const auto first = Reachable(*graph, successors.front());
+            if (std::ranges::none_of(std::span(successors).subspan(1), [&](Pc target) {
+                const auto other = Reachable(*graph, target);
+                return std::ranges::any_of(ambiguous, [&](Pc load) { return first.contains(load) != other.contains(load); });
+            })) continue;
+        }
         const auto add = [&](MaxwellUniformWord word) {
             if (std::ranges::find(result, word) == result.end()) result.push_back(word);
         };

@@ -354,6 +354,24 @@ bool CheckSelector(std::span<const std::byte> header) {
     values[0].value = 1;
     auto taken = TranslateMaxwell(image, {}, kPositionInput, one);
     if (!skipped || skipped->graphics_storage.any() || !taken || !taken->graphics_storage[0]) return false;
+    // The instance base and scalar LDG can also execute under @P0
+    // before a later @!P0 branch that skips a second, unguarded read.
+    auto predicated = reuse;
+    predicated[6] = 0x4c1080000440ff04;
+    predicated[7] = 0x4c1008000450ff05;
+    predicated[9] = 0xeed4a00000c00403;
+    predicated[10] = 0xe24000000188000f;
+    predicated[11] = 0x4c1080000447ff04;
+    predicated[13] = 0x4c1008000457ff05;
+    predicated[14] = 0xeff07f800707ff03;
+    std::memcpy(image.data() + kMaxwellHeaderSize, predicated.data(), sizeof(predicated));
+    if (VertexSelectors(image, {}, kPositionInput, 1) != std::vector<MaxwellUniformWord>{{9, 4}}) return false;
+    values[0].value = 0;
+    skipped = TranslateMaxwell(image, {}, kPositionInput, one);
+    values[0].value = 1;
+    taken = TranslateMaxwell(image, {}, kPositionInput, one);
+    if (!skipped || skipped->graphics_storage.any() || !taken || !taken->graphics_storage[0] ||
+        !taken->buffers[0].read) return false;
     // A constant-bank comparison can overwrite P1 while P0 remains live.
     reuse[6] = 0x4b65039401c7ff0f;
     std::memcpy(image.data() + kMaxwellHeaderSize, reuse.data(), sizeof(reuse));
