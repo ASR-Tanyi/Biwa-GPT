@@ -15,11 +15,28 @@
 #include <string_view>
 
 #include "biwa/nx/storage.h"
+#include "biwa/runtime/module.h"
 #include "audio_renderer.h"
 #include "save_data.h"
 #include "shared_fonts.h"
 
 namespace biwa::runtime {
+
+struct NpadLifo {
+    struct Record {
+        std::uint64_t guard;
+        std::uint64_t sampling_number;
+        BiwaPadState pad;
+        std::uint32_t attributes;
+        std::uint32_t reserved;
+    };
+    std::uint64_t timestamp = 0;
+    std::uint64_t capacity = 17;
+    std::uint64_t tail = 0;
+    std::uint64_t count = 0;
+    std::array<Record, 17> records{};
+};
+static_assert(sizeof(NpadLifo) == 0x350 && offsetof(NpadLifo::Record, attributes) == 0x28);
 
 class GuestMemory;
 struct ControllerApplet;
@@ -89,6 +106,7 @@ class Ipc {
     [[nodiscard]] Connection CreateTransferMemory(const GuestMemory& memory, std::uint64_t address,
                                                    std::uint64_t size, std::uint32_t permission);
     [[nodiscard]] std::optional<IpcService> SharedMemory(std::uint32_t handle) const;
+    [[nodiscard]] bool SampleNpad(GuestMemory& memory, std::uint64_t ticks, const BiwaPadState& pad);
     [[nodiscard]] std::uint32_t MapHidMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
     [[nodiscard]] std::uint32_t MapFontMemory(GuestMemory& memory, std::uint64_t address, bool unmap);
 
@@ -187,6 +205,7 @@ class Ipc {
     std::uint32_t npad_ids_ = 0;
     bool npad_active_ = false;
     std::uint32_t npad_published_style_ = 0;
+    NpadLifo npad_lifo_;
     std::uint32_t npad_hold_type_ = 0;
     float audio_device_volume_ = 1.0f;
     std::set<std::uint64_t> hid_mappings_;

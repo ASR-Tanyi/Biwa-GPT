@@ -181,6 +181,10 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     if (const auto& failure = nvn.failure()) {
         return failure->code() == Errc::kNotFound ? 77 : 1;
     }
+    if (report->result == BIWA_NSO_WINDOW_CLOSED) {
+        std::cout << std::format("Window closed after {} frames\n", nvn.frames());
+        return 0;
+    }
     if (report->result != BIWA_NSO_SUPERVISOR_CALL || report->svc != runtime::kSvcExitProcess) {
         if (report->result == BIWA_NSO_OK || report->result == BIWA_NSO_THREAD_EXIT) {
             std::cerr << std::format("{}: guest execution ended before ExitProcess at PC {:#x}\n",

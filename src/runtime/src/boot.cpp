@@ -614,6 +614,11 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
     return result;
 }
 
+bool PublishNpad(void* state, const BiwaPadState* pad) {
+    auto& execution = Process(state);
+    return execution.ipc.SampleNpad(execution.memory, ReadCounter(state), *pad);
+}
+
 void TraceModuleEntry(const BiwaCpu* cpu, BiwaNsoContext* context) {
     Process(context->state).trace.EnterModule(*cpu);
 }
@@ -726,6 +731,7 @@ BiwaNsoContext MakeContext(DispatchState& state, std::uint64_t base) {
         .control = options.cooperative_threads ? nullptr : &execution.control,
         .trace_module_entry = execution.trace.recording() ? TraceModuleEntry : nullptr,
         .trace_nvn = execution.trace.enabled() ? TraceNvn : nullptr,
+        .publish_npad = PublishNpad,
         .trace_nvn_calls = execution.trace.recording(),
     };
 }
@@ -1217,7 +1223,8 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         report.svc = stopped->svc;
         diagnosed = stopped->diagnosed;
     }
-    if (!diagnosed && report.result != BIWA_NSO_OK && report.result != BIWA_NSO_THREAD_EXIT) {
+    if (!diagnosed && report.result != BIWA_NSO_OK && report.result != BIWA_NSO_THREAD_EXIT &&
+        report.result != BIWA_NSO_WINDOW_CLOSED) {
         execution.trace.Stop(report.cpu, report.result, report.fault_address);
     }
     report.interpreted_instructions = execution.interpreted + state.interpreted;

@@ -185,25 +185,17 @@ struct NpadHoldState {
 };
 static_assert(sizeof(NpadHoldState) == 8 && offsetof(NpadHoldState, valid) == 4);
 
-struct NpadLifoSample {
-    std::uint64_t timestamp = 0;
-    std::uint64_t capacity = 17;
-    std::uint64_t tail = 0;
-    std::uint64_t count = 1;
-    std::uint64_t guard = 1;
-    std::uint64_t sampling_number = 1;
-    std::uint64_t buttons = 0;
-    std::array<std::int32_t, 4> sticks{};
-    std::uint32_t attributes;
-    std::uint32_t reserved = 0;
-};
-static_assert(sizeof(NpadLifoSample) == 0x50 && offsetof(NpadLifoSample, attributes) == 0x48);
+void AppendNpad(NpadLifo& lifo, std::uint32_t style, std::uint64_t ticks, const BiwaPadState& pad) {
+    constexpr auto connected = 1u, rails = (1u << 2) | (1u << 4);
+    const auto number = lifo.records[lifo.tail].sampling_number + 1;
+    if (lifo.count) lifo.tail = (lifo.tail + 1) % lifo.capacity;
+    lifo.timestamp = ticks;
+    lifo.count = std::min(lifo.count + 1, lifo.capacity);
+    lifo.records[lifo.tail] = {number, number, pad, style == kNpadHandheld ? connected | rails : connected, 0};
+}
 
-void WriteNeutralNpad(std::span<std::byte> entry, std::uint32_t style) {
+void WriteNpad(std::span<std::byte> entry, std::uint32_t style, const NpadLifo& lifo) {
     const bool handheld = style == kNpadHandheld;
-    constexpr auto connected = 1u;
-    constexpr auto rails = (1u << 2) | (1u << 4);
-    const NpadLifoSample lifo{.attributes = handheld ? connected | rails : connected};
     const std::uint32_t device = handheld ? (1u << 2) | (1u << 3) : 1u;
     constexpr std::uint64_t properties = (1u << 3) | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 15);
     const std::array<std::uint32_t, 3> battery{4, handheld ? 4u : 0u, handheld ? 4u : 0u};
@@ -238,7 +230,6 @@ constexpr std::size_t kFsPathSize = 0x301;
 // Allow the SDK to marshal both fixed-size paths of a filesystem rename.
 constexpr std::uint32_t kFsPointerBufferSize = 0x800;
 constexpr std::uint32_t kDefaultDisplayId = 1;
-constexpr auto kVsyncPeriod = std::chrono::nanoseconds(16666667);
 constexpr std::uint32_t kManagedLayerId = 1;
 constexpr std::uint32_t kRecordingLayerId = 2;
 constexpr std::array<std::uint64_t, 2> kLocalUserId{1, 0};
@@ -1940,8 +1931,8 @@ std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool
         const NpadHoldState hold{.orientation = npad_hold_type_};
         std::vector<std::byte> snapshot(kNpadHoldOffset + sizeof(hold));
         if (npad_published_style_) {
-            WriteNeutralNpad(std::span(snapshot).subspan(NpadOffset(npad_published_style_), kNpadPublishedSize),
-                             npad_published_style_);
+            WriteNpad(std::span(snapshot).subspan(NpadOffset(npad_published_style_), kNpadPublishedSize),
+                      npad_published_style_, npad_lifo_);
         }
         std::memcpy(snapshot.data() + kNpadHoldOffset, &hold, sizeof(hold));
         const auto [entry, inserted] = hid_mappings_.insert(address);
@@ -1958,8 +1949,25 @@ std::uint32_t Ipc::MapHidMemory(GuestMemory& memory, std::uint64_t address, bool
     return 0;
 }
 
+bool Ipc::SampleNpad(GuestMemory& memory, std::uint64_t ticks, const BiwaPadState& pad) {
+    const std::lock_guard lock(mutex_);
+    const auto style = npad_published_style_;
+    if (!style) return true;
+    AppendNpad(npad_lifo_, style, ticks, pad);
+    // Publish each complete ring under the guest memory lock. A later mapping
+    // receives the same history, including samples taken before it was opened.
+    const auto bytes = std::as_bytes(std::span(&npad_lifo_, 1));
+    const auto offset = style == kNpadHandheld ? kNpadHandheldLifo : kNpadFullKeyLifo;
+    for (const auto base : hid_mappings_) {
+        const auto address = base + NpadOffset(style);
+        if (!memory.PublishShared(address + offset, bytes) ||
+            !memory.PublishShared(address + kNpadSystemExtLifo, bytes)) return false;
+    }
+    return true;
+}
+
 bool Ipc::PublishNpad(GuestMemory& memory) {
-    // Expose one neutral controller, preferring the built-in pad in handheld mode.
+    // Expose one controller, preferring the built-in pad in handheld mode.
     const bool handheld = (npad_styles_ & kNpadHandheld) && (npad_ids_ & kNpadHandheldIdBit);
     const bool full_key = (npad_styles_ & kNpadFullKey) && (npad_ids_ & 1);
     const auto style = !npad_active_ ? 0u : handheld ? kNpadHandheld : full_key ? kNpadFullKey : 0u;
@@ -1972,8 +1980,10 @@ bool Ipc::PublishNpad(GuestMemory& memory) {
             return false;
         }
     }
+    npad_lifo_ = {};
     if (style) {
-        WriteNeutralNpad(entry, style);
+        AppendNpad(npad_lifo_, style, 0, {});
+        WriteNpad(entry, style, npad_lifo_);
         for (const auto base : hid_mappings_) {
             if (!memory.PublishShared(base + NpadOffset(style), entry)) {
                 return false;

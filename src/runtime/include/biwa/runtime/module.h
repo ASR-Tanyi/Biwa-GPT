@@ -26,7 +26,8 @@ typedef enum BiwaNsoResult {
     BIWA_NSO_TRANSFER, /* Internal result. Retire native continuations and dispatch the current PC. */
     BIWA_NSO_YIELD,    /* The current thread has reached a scheduling point. */
     BIWA_NSO_NO_RUNNABLE_THREAD,
-    BIWA_NSO_THREAD_EXIT
+    BIWA_NSO_THREAD_EXIT,
+    BIWA_NSO_WINDOW_CLOSED
 } BiwaNsoResult;
 
 typedef struct BiwaNsoContext BiwaNsoContext;
@@ -68,6 +69,11 @@ static inline void biwa_invalidate_reservation(BiwaMemorySpan* reservation, uint
     }
 }
 
+typedef struct BiwaPadState {
+    uint64_t buttons;
+    int32_t sticks[4];  /* Left X/Y, right X/Y. Positive Y points up. */
+} BiwaPadState;
+
 struct BiwaNsoContext {
     uint64_t base;
     void* state;
@@ -106,6 +112,7 @@ struct BiwaNsoContext {
     BiwaNsoControl* control;
     void (*trace_module_entry)(const BiwaCpu* cpu, BiwaNsoContext* context);
     void (*trace_nvn)(const BiwaCpu* cpu, BiwaNsoContext* context, const char* procedure, const char* issue, bool lookup);
+    bool (*publish_npad)(void* state, const BiwaPadState* pad);
     bool trace_nvn_calls;  /* Include successful graphics calls in the structured trace. */
 };
 

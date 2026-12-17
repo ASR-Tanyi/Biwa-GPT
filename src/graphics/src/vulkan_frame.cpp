@@ -26,6 +26,14 @@
 #include "position_color_spirv.h"
 #include "vulkan_dispatch.h"
 
+#ifdef _WIN32
+#include <atomic>
+#include <future>
+#include <thread>
+#include <xinput.h>
+#include "player.h"
+#endif
+
 namespace biwa::graphics {
 namespace {
 
@@ -351,6 +359,10 @@ bool ReadsUniforms(const FrameDraw& draw) {
 #ifdef _WIN32
 struct Display {
     HWND window = nullptr;
+    std::thread pump;
+    std::atomic<bool> closed{false};
+    FramePacer pacer;
+    bool outdated = false;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     std::vector<VkImage> images;
@@ -358,14 +370,24 @@ struct Display {
 };
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
     if (message == WM_CLOSE) {
-        PostQuitMessage(0);  // Destroy the window after its Vulkan surface.
+        auto& display = *reinterpret_cast<Display*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        display.closed.store(true);
+        display.closed.notify_all();
+        return 0;  // Keep the HWND alive until its Vulkan surface has been released.
+    }
+    if (message == WM_APP) {
+        PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-Result<HWND> OpenWindow(HINSTANCE module) {
+Result<HWND> OpenWindow(HINSTANCE module, Display& display) {
     constexpr auto* kClass = L"BiwaFirstFrame";
     WNDCLASSW type{};
     type.lpfnWndProc = WindowProc;
@@ -377,13 +399,13 @@ Result<HWND> OpenWindow(HINSTANCE module) {
     }
 
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, 640, 360};
+    RECT bounds{0, 0, 1280, 720};
     if (!AdjustWindowRect(&bounds, style, FALSE)) {
         return Failf(Errc::kIo, "AdjustWindowRect failed (Win32 error {})", GetLastError());
     }
     const HWND window = CreateWindowExW(0, kClass, L"Biwa", style, CW_USEDEFAULT, CW_USEDEFAULT,
                                         bounds.right - bounds.left, bounds.bottom - bounds.top,
-                                        nullptr, nullptr, module, nullptr);
+                                        nullptr, nullptr, module, &display);
     if (!window) {
         return Failf(Errc::kIo, "CreateWindowExW failed (Win32 error {})", GetLastError());
     }
@@ -486,8 +508,8 @@ struct VulkanFrame::Impl {
     Status CreateSurface(Display& display);
     Status CreateSwapchain(Display& display, VkFormat backing, std::uint32_t count);
     void DestroyDisplay(Display& display);
-    Result<std::uint32_t> Acquire(const Display& display);
-    Status Present(const Display& display, std::uint32_t index);
+    Result<std::optional<std::uint32_t>> Acquire(Display& display);
+    Status Present(Display& display, std::uint32_t index);
     void RecordBlit(const ImageAllocation& image, const Display& display, VkImage present_image) const;
 #endif
 
@@ -2596,7 +2618,8 @@ void VulkanFrame::Impl::RecordBlit(const ImageAllocation& image, const Display& 
     blit.dstOffsets[1] = {static_cast<std::int32_t>(display.extent.width),
                           static_cast<std::int32_t>(display.extent.height), 1};
     vk.CmdBlitImage(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, present_image,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                    image.features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     Transition(present_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                VK_ACCESS_TRANSFER_WRITE_BIT, 0);
@@ -2720,14 +2743,31 @@ void VulkanFrame::Impl::DestroyDisplay(Display& display) {
     if (display.surface) {
         vk.DestroySurfaceKHR(instance, display.surface, nullptr);
     }
-    if (display.window) {
-        DestroyWindow(display.window);
+    if (display.pump.joinable()) {
+        if (display.window) PostMessageW(display.window, WM_APP, 0, 0);
+        display.pump.join();
     }
 }
 
 Status VulkanFrame::Impl::CreateSurface(Display& display) {
     const HINSTANCE module = GetModuleHandleW(nullptr);
-    auto opened = OpenWindow(module);
+    // The presenting guest thread can change or exit. Keep HWND ownership
+    // and message dispatch independent of guest scheduling and GPU waits.
+    std::promise<Result<HWND>> ready;
+    auto result = ready.get_future();
+    display.pump = std::thread([&display, module, ready = std::move(ready)]() mutable {
+        auto window = OpenWindow(module, display);
+        const HWND handle = window.value_or(nullptr);
+        ready.set_value(std::move(window));
+        if (!handle) return;
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        DestroyWindow(handle);
+    });
+    auto opened = result.get();
     if (!opened) {
         return std::unexpected(std::move(opened).error());
     }
@@ -2840,11 +2880,15 @@ Status VulkanFrame::Impl::CreateSwapchain(Display& display, VkFormat backing, st
     return {};
 }
 
-Result<std::uint32_t> VulkanFrame::Impl::Acquire(const Display& display) {
+Result<std::optional<std::uint32_t>> VulkanFrame::Impl::Acquire(Display& display) {
     std::uint32_t index = 0;
     BIWA_RETURN_IF_ERROR(VkCheck(vk.ResetFences(device, 1, &fence), "vkResetFences"));
     const auto result = vk.AcquireNextImageKHR(device, display.swapchain, UINT64_C(5'000'000'000),
                                                VK_NULL_HANDLE, fence, &index);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        display.outdated = true;
+        return std::nullopt;  // No image acquired, so the fence will not signal.
+    }
     if (result != VK_SUBOPTIMAL_KHR) {
         BIWA_RETURN_IF_ERROR(VkCheck(result, "vkAcquireNextImageKHR"));
     }
@@ -2853,13 +2897,17 @@ Result<std::uint32_t> VulkanFrame::Impl::Acquire(const Display& display) {
     return index;
 }
 
-Status VulkanFrame::Impl::Present(const Display& display, std::uint32_t index) {
+Status VulkanFrame::Impl::Present(Display& display, std::uint32_t index) {
     VkPresentInfoKHR present{};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     present.swapchainCount = 1;
     present.pSwapchains = &display.swapchain;
     present.pImageIndices = &index;
     const auto result = vk.QueuePresentKHR(queue, &present);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        display.outdated = true;
+        return {};
+    }
     if (result == VK_SUBOPTIMAL_KHR) {
         return {};
     }
@@ -3595,6 +3643,18 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
         auto& display = where->second;
         if (created) {
             BIWA_RETURN_IF_ERROR(CreateSurface(display));
+        }
+        last_display = window;
+        std::this_thread::sleep_until(display.pacer.Schedule(std::chrono::steady_clock::now()));
+        if (display.closed.load() || IsIconic(display.window)) return std::nullopt;
+        if (display.outdated) {
+            BIWA_RETURN_IF_ERROR(VkCheck(vk.DeviceWaitIdle(device), "wait for retired swapchain"));
+            vk.DestroySwapchainKHR(device, display.swapchain, nullptr);
+            display.swapchain = VK_NULL_HANDLE;
+            display.images.clear();
+            display.outdated = false;
+        }
+        if (!display.swapchain) {
             BIWA_RETURN_IF_ERROR(CreateSwapchain(display, image.format, count));
         }
         if (!dump_frames.empty()) {
@@ -3604,18 +3664,18 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
         if (!index) {
             return std::unexpected(index.error());
         }
+        if (!*index) return std::nullopt;
         BIWA_RETURN_IF_ERROR(BeginCommands());
         RecordOutput(source, crop, presentation.lower_left, cropped);
-        RecordBlit(image, display, display.images[*index]);
+        RecordBlit(image, display, display.images[**index]);
         if (!dump_frames.empty()) {
             RecordReadback(image);
         }
         BIWA_RETURN_IF_ERROR(EndAndSubmit());
-        BIWA_RETURN_IF_ERROR(Present(display, *index));
+        BIWA_RETURN_IF_ERROR(Present(display, **index));
         if (!dump_frames.empty()) {
             BIWA_RETURN_IF_ERROR(ReadPixels(image.extent));
         }
-        last_display = window;
         return std::nullopt;
     }
 #else
@@ -3735,14 +3795,38 @@ void VulkanFrame::ReleaseWindow(std::uint64_t window) {
 #endif
 }
 
+std::optional<BiwaPadState> VulkanFrame::PollWindow() const {
+#ifdef _WIN32
+    if (!impl_ || !impl_->displays.contains(impl_->last_display)) return std::nullopt;
+    const auto& display = impl_->displays.at(impl_->last_display);
+    if (display.closed.load()) return std::nullopt;
+    if (GetForegroundWindow() != display.window || IsIconic(display.window)) return BiwaPadState{};
+
+    // XInput is optional. Load only the system copy and keep it for the
+    // process lifetime. Polling each frame also handles controller hotplug.
+    static const auto get_state = []() -> decltype(&XInputGetState) {
+        const auto library = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return library ? reinterpret_cast<decltype(&XInputGetState)>(GetProcAddress(library, "XInputGetState")) : nullptr;
+    }();
+    PlayerInput input{};
+    XINPUT_STATE state{};
+    for (DWORD i = 0; get_state && i < XUSER_MAX_COUNT; ++i) {
+        if (get_state(i, &state) != ERROR_SUCCESS) continue;
+        const auto& pad = state.Gamepad;
+        input = {pad.wButtons, pad.bLeftTrigger, pad.bRightTrigger,
+                 {pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY}};
+        break;
+    }
+    return MapPlayerInput(true, input, [](int key) { return GetAsyncKeyState(key) < 0; });
+#else
+    return std::nullopt;
+#endif
+}
+
 void VulkanFrame::WaitForClose() {
 #ifdef _WIN32
     if (impl_ && impl_->displays.contains(impl_->last_display)) {
-        MSG message{};
-        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+        impl_->displays.at(impl_->last_display).closed.wait(false);
     }
 #endif
 }

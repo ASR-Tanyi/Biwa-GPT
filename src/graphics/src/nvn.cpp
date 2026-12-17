@@ -345,7 +345,7 @@ BiwaNsoResult NvnFrame::Invoke(BiwaCpu* cpu, BiwaNsoContext* context) {
 }
 
 void NvnFrame::TraceCall(const BiwaCpu& cpu, BiwaNsoContext& context, const char* name, BiwaNsoResult result) const {
-    if (result == BIWA_NSO_OK) {
+    if (result == BIWA_NSO_OK || result == BIWA_NSO_WINDOW_CLOSED) {
         context.trace_nvn(&cpu, &context, name, nullptr, false);
     } else if (result == BIWA_NSO_MEMORY_FAULT) {
         const auto issue = std::format("guest memory fault at {:#x}", context.fault_address);
@@ -4133,6 +4133,11 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
             last_window_retired_ = false;
         }
         last_window_ = window.id;
+        const auto pad = renderer_->PollWindow();
+        if (!pad) return BIWA_NSO_WINDOW_CLOSED;
+        if (context.publish_npad && !context.publish_npad(context.state, &*pad)) {
+            return Stop("nvnQueuePresentTexture", "could not publish controller sample");
+        }
     }
     return BIWA_NSO_OK;
 }

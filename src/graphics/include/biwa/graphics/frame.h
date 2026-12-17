@@ -14,6 +14,7 @@
 
 #include "biwa/core/error.h"
 #include "biwa/graphics/maxwell.h"
+#include "biwa/runtime/module.h"
 
 namespace biwa::graphics {
 
@@ -342,6 +343,8 @@ class VulkanFrame {
                                                       std::uint32_t preferred_images = 2, FramePresentation presentation = {});
     void ReleaseTexture(std::uint64_t texture);
     void ReleaseWindow(std::uint64_t window);
+    // A closed window returns nullopt. An unfocused window returns a neutral pad.
+    [[nodiscard]] std::optional<BiwaPadState> PollWindow() const;
     void WaitForClose();
 
    private:

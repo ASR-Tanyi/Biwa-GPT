@@ -79,11 +79,35 @@ The extraction record tracks the base and optional update archives. An unchanged
 
 1. The game executable opens its manifest, checks that the title and revision match the compiled port, and verifies and maps the pinned NSOs. If the manifest lists a RomFS image, the launcher passes it through `BootOptions::romfs_image`.
 2. The loader applies relocations, runs the module initializers, and transfers to the guest entry. Generated code handles lifted blocks. The interpreter handles supported instructions at valid guest targets the build did not cover. Horizon services provide the process environment.
-3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. First-frame acceptance means that a frame drawn by the guest appears on screen. Input, audio, and saves are gameplay milestones.
+3. The game creates its graphics objects and submits work through NVN. The shared NVN backend translates that work to Vulkan and presents the guest's frame through the Win32 window. On Windows the game opens a 1280 × 720 window by default. Use `--offscreen` for a run with neutral input and no host frame limiter.
 
 Pass `--dump-frames <directory>` to save changed non-black presentations as numbered PPM images in windowed or offscreen mode. Filenames use the presentation number, so gaps indicate skipped black or repeated frames. Use a separate directory per run when comparing Checked and Fastmem. PPM files contain full-resolution RGB pixels and are uncompressed.
 
 The launcher prints the guest module and offset, available symbol, and guest frame-pointer backtrace for unhandled SVCs, IPC issues, and NVN failures. `--trace <file>` records JSON Lines with first execution in each module, SVC and IPC requests and results, NVN calls, and terminal faults. It records RomFS read offsets and lengths. `--strict-ipc` stops at the first unknown service, unknown command, unsupported HIPC layout, or missing or unreadable RomFS data. The default lets the guest handle IPC errors.
+
+### Window controls on Windows
+
+The window samples the keyboard and first connected XInput controller together at each guest presentation. Gamepad face buttons follow physical position, so the right button (Xbox B) sends Switch A.
+
+| Switch control | Keyboard |
+| --- | --- |
+| Left stick | W A S D |
+| Right stick | Numeric keypad 8 4 2 6 with Num Lock on |
+| D-pad | Arrow keys |
+| A, B, X, Y | K, J, I, U |
+| L, R, ZL, ZR | Q, E, Z, C |
+| Left and right stick clicks | F, H |
+| Plus, Minus | Enter, Backspace |
+
+The Vulkan swapchain uses FIFO VSync with a 60 Hz target. Actual speed depends on guest execution and rendering time. Losing focus or minimizing sends neutral input on the next presentation. A short press between frames can be missed. The window close button requests a stop at the next presentation.
+
+For a Windows smoke test with the prepared port and full RomFS, run the following from the kit directory.
+
+```powershell
+.\eow-play\echoes-of-wisdom.exe --strict-ipc --ephemeral-save --romfs C:\path\to\romfs.bin
+```
+
+Check the dungeon orientation, hold and release a direction, switch focus while holding a key, reconnect the gamepad and restore the minimized window. Verify frame delivery on a high-refresh monitor. Live device input, presentation timing and interactive gameplay still need hardware verification.
 
 ### Echoes of Wisdom bring-up
 

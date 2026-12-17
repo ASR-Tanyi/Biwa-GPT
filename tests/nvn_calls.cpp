@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "biwa/core/file.h"
+#include "../src/graphics/src/player.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/memory.h"
 #include "support/maxwell_compute.h"
@@ -2093,7 +2094,27 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
 
 }  // namespace
 
+bool TestPlayer() {
+    using namespace biwa::graphics;
+    constexpr PlayerInput gamepad{0x1010, 31, 30, {-32768, 0, 8689, 32767}};
+    const auto down = [](int key) { return key == 'K' || key == 'W' || key == 37; };
+    const auto pad = MapPlayerInput(true, gamepad, down);
+    const auto idle = MapPlayerInput(false, gamepad, down);
+    if (pad.buttons != 0x231503 || pad.sticks[0] != -32767 || pad.sticks[1] != 32767 ||
+        pad.sticks[2] != 0 || pad.sticks[3] != 32767 || idle.buttons || idle.sticks[0] || idle.sticks[1]) return false;
+    FramePacer pacer;
+    constexpr auto period = biwa::runtime::kVsyncPeriod;
+    const FramePacer::Time t{period};
+    return pacer.Schedule(t) == t && pacer.Schedule(t) == t + period &&
+           pacer.Schedule(t + period * 10) == t + period * 10 &&
+           pacer.Schedule(t + period * 10) == t + period * 11;
+}
+
 int main(int argc, char** argv) {
+    if (!TestPlayer()) {
+        std::cerr << "Window input or frame pacing mismatch\n";
+        return 1;
+    }
     GuestMemory memory;
     if (!memory.Map(kMemory, 0xd000, GuestAccess::kRead | GuestAccess::kWrite) ||
         !memory.Map(kMemory + 0xe000, 0x1000, GuestAccess::kRead | GuestAccess::kWrite) ||

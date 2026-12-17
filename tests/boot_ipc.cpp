@@ -883,6 +883,24 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         context->write(context->state, mapped_address, &hid_byte, sizeof(hid_byte))) {
         return Failure("HID shared memory must expose one connected, neutral handheld pad and map read-only");
     }
+    const BiwaPadState pressed{0x401, {-32767, 123, 456, 32767}}, released{};
+    if (!context->publish_npad || !context->publish_npad(context->state, &pressed) ||
+        !check_word(handheld + 0x378 + 0x10, 1) || !check_word(handheld + 0x378 + 0x18, 2) ||
+        !check_word(handheld + 0x378 + 0x50, 2) || !check_word(handheld + 0x378 + 0x58, 2) ||
+        !check_word(handheld + 0x378 + 0x60, 0x401) || !check_word(handheld + 0x378 + 0x68, 0xffff8001) ||
+        !check_word(handheld + 0x1408 + 0x74, 32767) ||
+        !map_shared(0x14, shared, 0x40000, 0, 0) || !map_shared(0x13, shared, 0x40000, 1, 0) ||
+        !check_word(handheld + 0x1408 + 0x60, 0x401)) {
+        return Failure("Live HID input must reach the handheld and SystemExt rings and survive remapping");
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!context->publish_npad(context->state, &released)) return Failure("HID release failed");
+    }
+    if (!check_word(handheld + 0x378 + 0x10, 0) || !check_word(handheld + 0x378 + 0x18, 17) ||
+        !check_word(handheld + 0x378 + 0x28, 18) || !check_word(handheld + 0x378 + 0x30, 0) ||
+        !check_word(handheld + 0x1408 + 0x38, 0) || !check_word(handheld + 0x1408 + 0x60, 0x401)) {
+        return Failure("HID history must wrap, release the stick and retain the previous press");
+    }
     open_controller[10] = 11;  // GetLibraryAppletCreator.
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || !reply[12]) {
         return Failure("A library applet creator must be available on the application proxy");
@@ -989,6 +1007,10 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !check_word(handheld, 0) || !check_word(handheld + 0x378 + 0x18, 0) ||
         !check_word(player_one, 1) || !check_word(player_one + 0x28 + 0x48, 1)) {
         return Failure("HID must update existing mappings when the supported style changes to FullKey");
+    }
+    if (!context->publish_npad(context->state, &pressed) || !check_word(player_one + 0x28 + 0x60, 0x401) ||
+        !check_word(player_one + 0x1408 + 0x78, 1) || !check_word(handheld + 0x378 + 0x60, 0)) {
+        return Failure("HID must restart input history on FullKey without updating the retired slot");
     }
     if (!exercise_controller(0, false, true) || !with_handle(kCloseHandle, applet, 0)) {
         return Failure("Controller support must return Player 1 for a compatible FullKey pad");
