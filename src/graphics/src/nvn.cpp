@@ -3158,15 +3158,16 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         multisample.raster_samples > 1 || (multisample.enables & ~1u)) {
         return Stop(name, "unsupported polygon, color, or multisample state");
     }
-    if (!state->depth_texture && (depth_stencil.depth_test || depth_stencil.stencil_test)) {
-        return Stop(name, "depth and stencil tests require a depth-stencil attachment");
-    }
+    // A color-only pass has no depth or stencil values to test or update.
+    // Keep the bound state intact for a subsequent SetRenderTargets.
+    const bool has_depth = state->depth_texture != nullptr;
     draw.raster = {.viewport = state->viewport, .scissor = state->scissor, .depth_range = state->depth_range,
                    .cull_face = polygon.cull_face,
                    .counter_clockwise = polygon.front_face == 1, .primitive = static_cast<std::uint8_t>(primitive),
                    .depth_clamp = state->depth_clamp, .rasterizer_discard = state->rasterizer_discard,
-                   .sample_enabled = state->sample_enabled, .depth_test = depth_stencil.depth_test != 0, .depth_write = depth_stencil.depth_write != 0,
-                   .depth_compare = depth_stencil.depth_func, .stencil_test = depth_stencil.stencil_test != 0,
+                   .sample_enabled = state->sample_enabled, .depth_test = has_depth && depth_stencil.depth_test,
+                   .depth_write = has_depth && depth_stencil.depth_write, .depth_compare = depth_stencil.depth_func,
+                   .stencil_test = has_depth && depth_stencil.stencil_test,
                    .stencil = depth_stencil.stencil, .stencil_values = state->stencil_values};
     if (polygon.offset_enables & 4u) {  // Fill mode.
         draw.raster.depth_bias = state->polygon_offset;

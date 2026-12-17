@@ -838,6 +838,17 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !Write(&memory, raster_data, &instance_color, sizeof(instance_color)) ||
         !call("nvnCommandBufferSetBlendColor", {command, raster_data}) ||
         !call("nvnCommandBufferDrawElementsInstanced", {command, 5, 2, 3, index_address, UINT32_MAX, 7, 2}) ||
+        // The wrong stencil reference cannot reject a color-only draw. Reattach
+        // depth without rebinding state and reject one draw per failing test.
+        !call("nvnCommandBufferSetStencilRef", {command, 3, 0x1b}) ||
+        !call("nvnCommandBufferSetRenderTargets", {command, 1, data}) ||
+        !call("nvnCommandBufferDrawElementsBaseVertex", {command, 5, 2, 3, index_address, UINT32_MAX}) ||
+        !call("nvnCommandBufferSetRenderTargets", {command, 1, data, 0, depth_texture}) ||
+        !call("nvnCommandBufferDrawElementsBaseVertex", {command, 5, 2, 3, index_address, UINT32_MAX}) ||
+        !call("nvnCommandBufferSetStencilRef", {command, 3, 0x1a}) ||
+        !Write(&memory, raster_data, &prepass_depth, sizeof(prepass_depth)) ||
+        !call("nvnCommandBufferSetDepthRanges", {command, 0, 1, raster_data}) ||
+        !call("nvnCommandBufferDrawElementsBaseVertex", {command, 5, 2, 3, index_address, UINT32_MAX}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
         std::cerr << "NVN command recording must accept copied pipeline state\n";
         return false;
@@ -856,10 +867,10 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         return false;
     }
     const std::uint8_t blitted_blue = nvn.pixels() ? nvn.pixels()->center[2] : 0;
-    // Two instances add 0.125 each to red over the base draw's 128/255.
+    // Two instances and one color-only draw add 0.125 each to red over the base draw's 128/255.
     // Allow adjacent sRGB values after blending into an 8-bit attachment.
     const auto red_channel = nvn.pixels() ? nvn.pixels()->center[0] : std::uint8_t{};
-    if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 || std::abs(red_channel - 225) > 1 ||
+    if (!nvn.pixels() || blitted_blue < 187 || blitted_blue > 188 || std::abs(red_channel - 241) > 1 ||
         nvn.pixels()->center != biwa::graphics::Rgba8{red_channel, 0, blitted_blue, 255} ||
         nvn.pixels()->corner != biwa::graphics::Rgba8{255, 0, 0, 255}) {
         std::cerr << "The draw must test copied depth and stencil and preserve the HDR and R8 blits\n";
