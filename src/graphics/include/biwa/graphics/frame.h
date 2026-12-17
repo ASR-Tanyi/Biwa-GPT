@@ -195,6 +195,7 @@ struct FrameDraw {
     VertexLayout layout;
     std::array<std::size_t, 16> vertex_offsets{};
     std::uint32_t vertex_count = 0;
+    std::uint32_t first_vertex = 0;  // Already reflected in staged buffer offsets.
     std::uint32_t base_instance = 0;
     std::uint32_t instance_count = 1;
     FrameRasterState raster{};

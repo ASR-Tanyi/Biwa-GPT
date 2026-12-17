@@ -223,9 +223,13 @@ bool CheckDefaultedInputs(const char* path, const char* dump) {
     const auto enabled = translate(VertexClass::kFloat, slot);
     if (!enabled || enabled->inputs[10] != VertexClass::kFloat || enabled->defaulted_attrib_mask ||
         translate(VertexClass::kDisabled, slot)) return false;
+    code[1] = 0xefd87f802fc7ff00ull; // VertexIndex is independent of the generic attribute mask.
+    code[2] = 0xeff07f800707ff00ull;
+    const auto index = translate(VertexClass::kDisabled, 0);
+    if (!index || !index->reads_vertex_index || index->defaulted_attrib_mask) return false;
     for (auto word : {0xefd87f801807ff00ull,  // Generic location 16.
                       0xefd9ff8017c7ff00ull,  // Crosses the end of location 15.
-                      0xefd87f802fc7ff00ull,  // Unsupported system input.
+                      0xefd87f802f47ff00ull,  // Unsupported system input.
                       0xefd87f8012070100ull}) {  // Relative ALD.
         code[1] = word;
         if (translate(VertexClass::kDisabled, 0)) return false;
@@ -393,6 +397,15 @@ bool CheckSampled(const char* dump) {
     code[13] = 0x4894038c00070406; // FSET.BF.GT.AND.FTZ
     const auto greater = translate();
     if (!greater || !HasOpcode(greater->spirv, 186)) return false;
+    code[13] = 0x50a0038000070d07; // No local I2I.CC producer.
+    if (translate()) return false;
+    code[13] = 0xe24000000100000d; // BRA.NEU cannot use a stale flag from IADD.CC.
+    if (translate()) return false;
+    code[13] = 0xc13a0087a0470400; // TEX.LB with R4 bias.
+    const auto biased = translate();
+    if (!biased || !HasOpcode(biased->spirv, 87)) return false;
+    code[13] |= 1ull << 54; // Combined bias and AOFFI not implemented.
+    if (translate()) return false;
     code[13] = 0x5c681e0000570406; // Reserved FMUL scale.
     if (translate()) return false;
     code[13] = 0xc0fa0087a0670400; // IPA result is not a constant texel offset.

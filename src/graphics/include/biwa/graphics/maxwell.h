@@ -26,7 +26,8 @@ inline constexpr unsigned kMaxwellStorageSlots = 16;
 // Compute c[0] has 16 UBOs followed by 16 SSBOs.
 inline constexpr unsigned kMaxwellBufferSlots = 2 * kMaxwellStorageSlots;
 inline constexpr unsigned kGraphicsStorageBinding = 2 * kMaxwellSampledSlots;
-inline constexpr unsigned kGraphicsDriverWords = 2 + 4 * kMaxwellStorageSlots;
+inline constexpr unsigned kGraphicsBufferBase = 3;
+inline constexpr unsigned kGraphicsDriverWords = kGraphicsBufferBase + 4 * kMaxwellStorageSlots;
 inline constexpr unsigned kMaxwellBufferBase = 2 + kMaxwellImageSlots;
 inline constexpr unsigned kMaxwellComputeDriverWords = kMaxwellBufferBase + 4 * kMaxwellBufferSlots;
 inline constexpr unsigned kMaxwellComputeConstantsBinding = 2;
@@ -93,6 +94,7 @@ struct MaxwellShader {
     std::uint32_t varying_slots = 0;  // Locations with a physical vec4 interface.
     VaryingMask definite_outputs{};    // Written on every path to a vertex exit.
     VaryingMask flat_inputs{};
+    bool reads_vertex_index = false;
     VaryingMask folded_inputs{};       // Completely absent float locations.
 
     auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
@@ -104,8 +106,9 @@ Status ValidateMaxwellVaryings(const MaxwellShader& vertex, const MaxwellShader&
 struct DriverConstants {
     std::uint32_t base_instance;
     std::uint32_t frame_height;
+    std::uint32_t first_vertex;
 };
-static_assert(sizeof(DriverConstants) == 8);
+static_assert(sizeof(DriverConstants) == kGraphicsBufferBase * sizeof(std::uint32_t));
 
 inline constexpr std::size_t kMaxwellHeaderSize = 0x50;
 inline constexpr std::uint32_t kDriverBaseInstanceOffset = 0x644;

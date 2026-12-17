@@ -274,7 +274,9 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
             if (!unconditional) {
                 BIWA_RETURN_IF_ERROR(enqueue(following, stack, true));
             }
-        } else if ((word & ~(displacement | kPredicate)) == UINT64_C(0xe24000000000000f)) {  // BRA
+        } else if ((word & ~(displacement | kPredicate)) == UINT64_C(0xe24000000000000f) ||
+                   (!unconditional && (word & ~(displacement | kPredicate)) == UINT64_C(0xe24000000000000d))) {
+            // BRA or @Pn BRA.NEU. The latter always retains its fallthrough edge.
             BIWA_RETURN_IF_ERROR(branch(SkipSchedule(BranchBase(pc, word)), stack));
         } else if ((word & ~kPredicate) == UINT64_C(0xf0f800000000000f)) {  // SYNC
             if (stack.empty() || stack.back().second) {

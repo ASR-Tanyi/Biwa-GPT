@@ -338,7 +338,7 @@ struct DrawPipeline {
 
 bool ReadsUniforms(const FrameDraw& draw) {
     return std::ranges::any_of(draw.shaders, [](const auto& shader) {
-        return shader && (shader->reads_base_instance || shader->reads_frame_height ||
+        return shader && (shader->reads_base_instance || shader->reads_frame_height || shader->reads_vertex_index ||
                           !shader->uniform_words.empty() || shader->indexed_uniform_slot || shader->graphics_storage.any());
     });
 }
@@ -1818,7 +1818,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
         }
         for (std::size_t i = pass->first_draw; i < pass->first_draw + pass->draw_count; ++i) {
             const auto& draw = draws[i];
-            const DriverConstants constants{draw.base_instance, pass->extent.height};
+            const DriverConstants constants{draw.base_instance, pass->extent.height, draw.first_vertex};
             for (std::size_t stage = 0; stage < draw.shaders.size(); ++stage) {
                 if (draw.shaders[stage]) {
                     auto* destination = values.data() + i * per_draw + stage * driver_stride;

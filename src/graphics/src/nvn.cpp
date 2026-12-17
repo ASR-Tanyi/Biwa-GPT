@@ -3146,7 +3146,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         return BIWA_NSO_OK;
     }
     auto& recording = *state->recording;
-    FrameDraw draw{.vertex_count = count,
+    FrameDraw draw{.vertex_count = count, .first_vertex = first,
                    .base_instance = base_instance, .instance_count = instance_count};
     const auto& device = objects_.at(recording.device);
     draw.zero_to_one_depth = std::get<Device>(device.state).zero_to_one_depth;

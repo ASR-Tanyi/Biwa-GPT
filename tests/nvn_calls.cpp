@@ -1142,6 +1142,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     bool sparse = false;
+    unsigned first_vertex = 0;
+    bool indexed_draw = false;
     unsigned attrib_count = 8;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
@@ -1162,7 +1164,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
             !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
             !call("nvnCommandBufferBindVertexStreamState", {secondary, sparse ? 2u : 1u, sparse ? bindings : stream}) ||
-            (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle)})) ||
+            (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle) + first_vertex * sizeof(triangle[0])})) ||
             (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
                         !call("nvnCommandBufferBindVertexBuffer", {secondary, 1, vertices + 24, 8}))) ||
             (permutation && (!Write(&memory, data + 0xd8, &permutation, 4) ||
@@ -1188,7 +1190,9 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
             !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
-            (clear_gpu && !sparse && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
+            (clear_gpu && !sparse && !(indexed_draw
+                ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
+                : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
             (sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
@@ -1229,6 +1233,36 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment constant texel offset mismatch\n";
         return false;
     }
+    // Two identical triangles share a stream. ClipDistance = VertexIndex - 3
+    // must clip the first and keep the second after the stream is rebased.
+    constexpr auto index_code = std::to_array<std::uint64_t>({
+        0, 0xefd9ff800807ff00, 0xefd87f802fc7ff04, 0x1c0fffffffd70404,
+        0, 0x5cb8000000472a04, 0xeff07f802c07ff04, 0xeff1ff800707ff00,
+        0, 0xe30000000007000f, 0, 0,
+    });
+    if (!Write(&memory, vertices + sizeof(triangle), triangle.data(), sizeof(triangle)) ||
+        !write_stage(vertex, vertex_header, index_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) {
+        std::cerr << "Unexpected VertexIndex at firstVertex zero\n";
+        return false;
+    }
+    first_vertex = 3;
+    constexpr std::array vertex_indices{0u, 1u, 2u};
+    if (!Write(&memory, vertices + 128, vertex_indices.data(), sizeof(vertex_indices)) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "VertexIndex lost firstVertex during stream rebasing\n";
+        return false;
+    }
+    indexed_draw = true;
+    if (!run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255} ||
+        !write_stage(vertex, vertex_header, vertex_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data})) {
+        std::cerr << "VertexIndex lost indexed baseVertex\n";
+        return false;
+    }
+    indexed_draw = false;
+    first_vertex = 0;
     // Switch the same shader and stride from two to three components. The third
     // component must clip the triangle beyond the far plane, then let it through.
     std::array<std::array<float, 3>, 3> xyz{{{-1, -1, 2}, {3, -1, 2}, {-1, 3, 2}}};
@@ -1537,6 +1571,39 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
         !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
         std::cerr << "Fragment shifted integer sum mismatch\n";
+        return false;
+    }
+    // Truncating UINT_MAX to float and back gives 0xffffff00. The sign
+    // test selects 1, so IADD3 gives -2. Both comparisons must produce full
+    // masks for OR.NZ of their complements to leave P0 false.
+    constexpr auto particles = std::to_array<std::uint64_t>({
+        0, 0x010ffffffff7f004, 0x5cb8018000470a05, 0x5cb0118000570a05,
+        0, 0x375513fff0070500, 0x364d02000017ff06, 0x5cc603000067ff07,
+        0, 0x5cba000000772a08, 0x308403bf00070809, 0x365503800017060a,
+        0, 0x5c40338000a709ff, 0x0103f8000007f001, 0x010000000000f001,
+        0, 0x5ce0800000773aff, 0x50a0038000070d0f, 0x010000000007f002,
+        0, 0x589403800ff10802, 0x3829000001f7070b, 0x1d00000000170b0b, // 1 - (-2 >> 31) == 2
+        0, 0x3655138000270b03, 0xe30000000007000f, 0,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, particles) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 255, 255, 255}) {
+        std::cerr << "Fragment particle conversion or predicate mismatch\n";
+        return false;
+    }
+    // LUT 0xec computes (2 & 6) | 1 = 3. With P0 true, the first BRA.NEU
+    // must skip the red overwrite and the second must fall through to green.
+    constexpr auto flags = std::to_array<std::uint64_t>({
+        0, 0x010000000027f004, 0x010000000067f005, 0x0103f8000007f003,
+        0, 0x3cec028000170407, 0x3655138000370700, 0x3665038000370707,
+        0, 0x58c283800ff7ffff, 0xe24000000080000d, 0x010000000007f000,
+        0, 0x010000000007f001, 0x58c283800ff700ff, 0xe24000000100000d,
+        0, 0x0103f8000007f001, 0x0983fc0000070002, 0xe30000000007000f,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, flags) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 255, 128, 255}) {
+        std::cerr << "Fragment condition-code branch or negated immediate add mismatch\n";
         return false;
     }
     // FMUL.M2(.25, 1), FMUL.D4(1, 1), CEIL(.25), RCP(-(-1)).
