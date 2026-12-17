@@ -107,6 +107,11 @@ struct FrameRect {
     std::uint32_t height;
 };
 
+struct FramePresentation {
+    std::optional<FrameRect> crop;
+    bool lower_left = false;
+};
+
 struct FrameViewport {
     float x;
     float y;
@@ -334,7 +339,7 @@ class VulkanFrame {
     Status UploadVolume(std::uint64_t texture, FrameExtent extent, std::uint32_t depth,
                         std::span<const std::byte> rgba8);
     Result<std::optional<FramePixels>> PresentTexture(std::uint64_t texture, std::uint64_t window = 0,
-                                                      std::uint32_t preferred_images = 2);
+                                                      std::uint32_t preferred_images = 2, FramePresentation presentation = {});
     void ReleaseTexture(std::uint64_t texture);
     void ReleaseWindow(std::uint64_t window);
     void WaitForClose();

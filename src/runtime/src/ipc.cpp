@@ -18,6 +18,7 @@
 
 #include "biwa/core/file.h"
 #include "biwa/runtime/boot.h"
+#include "biwa/runtime/display.h"
 #include "biwa/runtime/memory.h"
 #include "horizon_result.h"
 
@@ -249,8 +250,6 @@ struct PreselectedUserParameter {
 };
 static_assert(sizeof(PreselectedUserParameter) == 0x88);
 constexpr PreselectedUserParameter kPreselectedUser;
-constexpr unsigned kHandheldWidth = 1280;
-constexpr unsigned kHandheldHeight = 720;
 constexpr std::uint32_t kBinderConnect = 10;
 constexpr std::uint32_t kBinderDisconnect = 11;
 constexpr std::uint32_t kNativeWindowCpuApi = 2;

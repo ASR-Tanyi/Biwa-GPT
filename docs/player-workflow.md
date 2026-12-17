@@ -120,9 +120,11 @@ If the shader pair fails to link, `a[0x9c] (1.w)` identifies the W component of 
 
 #### Full RomFS replay checkpoint
 
-Checked and Fastmem both presented the first recognizable 3D dungeon room on Linux x64 with Mesa lavapipe at `36800e1`. Both runs used the pinned ExeFS and full RomFS with `--offscreen --strict-ipc --ephemeral-save --trace <file> --dump-frames <directory>`. Fastmem also used `--fastmem`. Align the captures by the room fade because the animated loading icon can last a different number of frames.
+Checked and Fastmem both presented the first recognizable 3D dungeon room on Linux x64 with Mesa lavapipe using the presentation code at `ad8d2d1`. Both runs used the pinned ExeFS and full RomFS with `--offscreen --strict-ipc --ephemeral-save --trace <file> --dump-frames <directory>`. Fastmem also used `--fastmem`. Align the captures by the room fade because the animated loading icon can last a different number of frames.
 
-Fastmem frames 904–963 and Checked frames 1002–1061 matched byte for byte across 60 consecutive PPM files. Fastmem 963 and Checked 1061 both had SHA-256 `f42aadf641a5001f7ceeccc973bc3e3dca9eed6c385bbdfb756a9790c8edd66d`. The frame shows a lit doorway, carved wall panels and a foreground pillar. The scene appears vertically inverted, and its nonblack bounds occupy the upper-left 1280 × 720 of the 1920 × 1080 image. Both runs were stopped after verification. Further gameplay and visual accuracy remain unverified.
+Both traces resolved the origin and crop setters without invoking them before the room appeared. The native window therefore used the VI handheld default. The trace shows `Biwa present 1920x1080 crop 0,0 1280x720 origin lower-left`.
+
+Fastmem frames 796–855 and Checked frames 919–978 matched byte for byte across 60 consecutive PPM files. The last pair had SHA-256 `72cdac70674b1a9ea81d927b751ca9280b0a50c6e7a036e9cf35bef5837679b2`. The upright dungeon extends across 1920 × 1080, with the floor below the doorway and carved wall panels. For a presentation check, crop the first 1280 × 720 pixels of the earlier inverted Fastmem frame 963 at `36800e1`, reverse the rows and bilinearly resize in linear light. After conversion back to sRGB, every channel matched the new frame 855 within one 8-bit level. This checks that the transform preserved the rendered geometry and colors. Accuracy against console output and further gameplay remain unverified.
 
 The following shader pairs exercise independent default-value rules.
 

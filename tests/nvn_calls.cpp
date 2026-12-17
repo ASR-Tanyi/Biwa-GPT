@@ -585,6 +585,23 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         std::cerr << "Window texture lists and concurrent command recordings must own their state\n";
         return false;
     }
+    // Window crop is per window. The device controls the origin for both.
+    std::array<std::uint32_t, 4> crop{};
+    if (!call("nvnDeviceGetWindowOriginMode", {kDevice}) || cpu.x[0] != 0 ||
+        !call("nvnDeviceSetWindowOriginMode", {kDevice, 1}) ||
+        !call("nvnDeviceGetWindowOriginMode", {kDevice}) || cpu.x[0] != 1 ||
+        !call("nvnDeviceSetWindowOriginMode", {kDevice, 0}) ||
+        !call("nvnWindowSetCrop", {window, 3, 4, 24, 16}) ||
+        call("nvnWindowSetCrop", {window, 47, 0, 2, 32}) ||
+        call("nvnWindowSetCrop", {window, 0, 0, UINT32_MAX, 32}) ||
+        !call("nvnWindowGetCrop", {window, data}) || !Read(&memory, data, crop.data(), sizeof(crop)) ||
+        crop != std::array{3u, 4u, 24u, 16u} ||
+        !call("nvnWindowGetCrop", {kWindow, data}) || !Read(&memory, data, crop.data(), sizeof(crop)) ||
+        crop != std::array{0u, 0u, 48u, 32u} ||
+        !call("nvnWindowSetCrop", {window, 0, 0, 48, 32})) {
+        std::cerr << "NVN window crop or device origin mismatch\n";
+        return false;
+    }
     constexpr std::uint32_t value = 0xfedcba98;
     constexpr auto timestamp_address = uniform + 0x20;
     if (!Write(&memory, data, &value, sizeof(value)) ||
@@ -860,6 +877,9 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
         !Write(&memory, index_address, &good_indices, sizeof(good_indices)) ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        // Inspect the R8 blit at raw row zero before presenting the same
+        // texture from the lower-left origin below.
+        !call("nvnDeviceSetWindowOriginMode", {kDevice, 1}) ||
         !call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
         !call("nvnDeviceFinalizeCommandHandle", {kDevice, raster_recording}) ||
         !call("nvnBufferFinalize", {index_buffer})) {
@@ -888,6 +908,20 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnQueuePresentTexture", {kQueue, window, 1}) ||
         !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 188, 0, 255}) {
         std::cerr << "An acquired image can present its preserved contents without another submission\n";
+        return false;
+    }
+    if (!call("nvnDeviceSetWindowOriginMode", {kDevice, 0}) ||
+        !call("nvnQueueAcquireTexture", {kQueue, window, data}) ||
+        !call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
+        !nvn.pixels() || nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, blitted_blue, 255} ||
+        !call("nvnQueueAcquireTexture", {kQueue, window, data}) ||
+        !call("nvnQueuePresentTexture", {kQueue, window, 1}) ||
+        !call("nvnWindowSetCrop", {window, 0, 0, 1, 1}) ||
+        !call("nvnQueueAcquireTexture", {kQueue, window, data}) ||
+        !call("nvnQueuePresentTexture", {kQueue, window, 0}) ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 0, 0, 255} ||
+        nvn.pixels()->corner != biwa::graphics::Rgba8{0, 0, 0, 255}) {
+        std::cerr << "Origin or crop did not apply to the preserved window image\n";
         return false;
     }
     return true;
@@ -932,6 +966,42 @@ bool TestFrameDump(const std::filesystem::path& directory) {
         }
     }
     return true;
+}
+
+bool TestPresentation() {
+    using namespace biwa::graphics;
+    constexpr FrameExtent full{1920, 1080}, half{1280, 360};
+    constexpr auto format = FrameColorFormat::kRgba8;
+    auto frame = VulkanFrame::Create(FrameMode::kOffscreen, full);
+    if (!frame) return frame.error().code() == biwa::Errc::kNotFound;
+    // Rows [0,360) are red and [360,720) green. Blue outside the crop
+    // must never bleed into the scaled region, even at the first texel.
+    const std::array<FrameCommand, 5> commands{
+        FramePass{1, full, format, format, FrameClearColor{0, 0, 1, 1}},
+        FramePass{2, half, format, format, FrameClearColor{1, 0, 0, 1}},
+        FramePass{3, half, format, format, FrameClearColor{0, 1, 0, 1}},
+        FrameCopy{{2, half, format, 0, 0, half}, {1, full, format, 0, 0, half}},
+        FrameCopy{{3, half, format, 0, 0, half}, {1, full, format, 0, 360, half}},
+    };
+    if (!frame->SubmitCommands(commands, {}, {})) return false;
+    for (bool lower : {true, false}) {
+        auto result = frame->PresentTexture(1, 0, 2, {FrameRect{0, 0, 1280, 720}, lower});
+        if (!result || !*result) return false;
+        const auto& pixels = **result;
+        if (pixels.corner != (lower ? Rgba8{0, 255, 0, 255} : Rgba8{255, 0, 0, 255}) ||
+            std::abs(pixels.center[lower ? 0 : 1] - 213) > 1 ||
+            std::abs(pixels.center[lower ? 1 : 0] - 43) > 1 || pixels.center[2] || pixels.center[3] != 255) {
+            std::cerr << "Window origin, crop or linear interpolation mismatch\n";
+            return false;
+        }
+    }
+    const auto offset = frame->PresentTexture(1, 0, 2, {FrameRect{80, 360, 640, 360}, true});
+    const auto square = frame->PresentTexture(1, 0, 2, {FrameRect{0, 0, 360, 360}, true});
+    const auto raw = frame->PresentTexture(1);
+    return offset && *offset && (*offset)->corner == Rgba8{0, 255, 0, 255} &&
+           square && *square && (*square)->corner == Rgba8{0, 0, 0, 255} &&
+           (*square)->center == Rgba8{255, 0, 0, 255} &&
+           raw && *raw && (*raw)->corner == Rgba8{255, 0, 0, 255} && (*raw)->center == Rgba8{0, 255, 0, 255};
 }
 
 bool TestComputeDepth() {
@@ -2106,6 +2176,6 @@ int main(int argc, char** argv) {
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
-           TestComputeDepth() && TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
+           TestPresentation() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

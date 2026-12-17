@@ -144,11 +144,12 @@ add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(frame_readback PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
 
 add_test(NAME maxwell_translation COMMAND biwa_maxwell_test "${maxwell_vertex}" "${maxwell_fragment}")
+# The lower-left triangle flips to the bottom of the presented image. The top-left pixel is clear.
 add_test(NAME maxwell_frame COMMAND "${CMAKE_COMMAND}"
     "-DFRAME=$<TARGET_FILE:biwa_maxwell_frame_test>"
     "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
     "-DNSO=${maxwell_nso}"
-    "-DEXPECTED=ExitProcess frames=1 center=0,128,191,255 corner=64,128,191,128"
+    "-DEXPECTED=ExitProcess frames=1 center=0,128,191,255 corner=32,128,192,255"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/frame_readback.cmake")
 set_tests_properties(maxwell_frame PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
 

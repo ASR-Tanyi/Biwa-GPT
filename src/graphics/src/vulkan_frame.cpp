@@ -473,7 +473,10 @@ struct VulkanFrame::Impl {
     void CopyImage(ImageAllocation& source, ImageAllocation& destination, const FrameCopy& copy);
     Status ValidateDraws(FrameExtent extent, bool has_depth, std::span<const std::byte> vertices,
                          std::span<const FrameDraw> draws) const;
-    Result<std::optional<FramePixels>> PresentTexture(std::uint64_t key, std::uint64_t window, std::uint32_t count);
+    Result<std::optional<FramePixels>> PresentTexture(std::uint64_t key, std::uint64_t window, std::uint32_t count,
+                                                      FramePresentation presentation);
+    Status PrepareOutput(ImageAllocation& output, FrameExtent extent, VkFormat format);
+    void RecordOutput(ImageAllocation& source, FrameRect crop, bool lower_left, bool cropped);
     void RecordReadback(const ImageAllocation& image) const;
     Status Submit();
     Status PrepareReadback(VkExtent2D extent);
@@ -515,6 +518,7 @@ struct VulkanFrame::Impl {
     VkBool32 astc_ldr_supported = VK_FALSE;
     VkBool32 anisotropy_supported = VK_FALSE;
     std::map<std::uint64_t, ImageAllocation> images;
+    ImageAllocation crop_image, output_image;
     BufferAllocation readback;
     const std::filesystem::path dump_frames;
     std::uint64_t frame_number = 0;
@@ -593,6 +597,8 @@ VulkanFrame::Impl::~Impl() {
         }
         ReleaseBuffer(vertex_buffer);
         ReleaseBuffer(vertex_upload);
+        ReleaseImage(crop_image);
+        ReleaseImage(output_image);
         ReleaseBuffer(readback);
         ReleaseBuffer(driver_buffer);
         for (auto& [key, image] : images) {
@@ -3513,14 +3519,76 @@ void VulkanFrame::Impl::CopyImage(ImageAllocation& source, ImageAllocation& dest
     }
 }
 
+Status VulkanFrame::Impl::PrepareOutput(ImageAllocation& output, FrameExtent extent, VkFormat format) {
+    if (output.image && output.extent.width == extent.width && output.extent.height == extent.height &&
+        output.format == format) return {};
+    ReleaseImage(output);
+    output = {};
+    return CreateTargetImage(output, extent, format);
+}
+
+void VulkanFrame::Impl::RecordOutput(ImageAllocation& source, FrameRect crop, bool lower_left, bool cropped) {
+    UseImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    if (!cropped && !lower_left) return;
+    const VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    // Isolate the source rectangle so linear sampling clamps to its edges.
+    // Row zero is still the guest origin here, even for lower-left windows.
+    if (cropped) {
+        UseImage(crop_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkImageCopy region{layer, {crop.x, crop.y, 0}, layer, {}, {crop.width, crop.height, 1}};
+        vk.CmdCopyImage(commands, source.image, source.layout, crop_image.image, crop_image.layout, 1, &region);
+        UseImage(crop_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    }
+    auto& input = cropped ? crop_image : source;
+    const auto width = source.extent.width, height = source.extent.height;
+    auto w = width, h = height;
+    if (std::uint64_t{width} * crop.height > std::uint64_t{height} * crop.width) {
+        w = std::max(1u, static_cast<unsigned>(std::uint64_t{height} * crop.width / crop.height));
+    } else {
+        h = std::max(1u, static_cast<unsigned>(std::uint64_t{width} * crop.height / crop.width));
+    }
+    const auto x = (width - w) / 2, y = (height - h) / 2;
+    if (w != width || h != height) {
+        UseImage(output_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue black{{0.f, 0.f, 0.f, 1.f}};
+        vk.CmdClearColorImage(commands, output_image.image, output_image.layout, &black, 1, &kColorRange);
+    }
+    UseImage(output_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = layer;
+    blit.srcOffsets[0].y = lower_left ? static_cast<int>(crop.height) : 0;
+    blit.srcOffsets[1] = {static_cast<int>(crop.width), lower_left ? 0 : static_cast<int>(crop.height), 1};
+    blit.dstOffsets[0] = {static_cast<int>(x), static_cast<int>(y), 0};
+    blit.dstOffsets[1] = {static_cast<int>(x + w), static_cast<int>(y + h), 1};
+    vk.CmdBlitImage(commands, input.image, input.layout, output_image.image, output_image.layout, 1, &blit,
+                    cropped ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    UseImage(output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+}
+
 Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64_t key, std::uint64_t window,
-                                                                     std::uint32_t count) {
+                                                                     std::uint32_t count, FramePresentation presentation) {
     const auto it = images.find(key);
     if (it == images.end() || !it->second.initialized ||
         std::ranges::find(kColorFormats, it->second.format) == kColorFormats.end()) {
         return Fail(Errc::kInvalidArgument, "presentation requires a rendered RGBA8 image");
     }
-    auto& image = it->second;
+    auto& source = it->second;
+    const auto [width, height] = source.extent;
+    const auto crop = presentation.crop.value_or(FrameRect{0, 0, width, height});
+    if (crop.x < 0 || crop.y < 0 || !crop.width || !crop.height ||
+        std::uint64_t(crop.x) + crop.width > width || std::uint64_t(crop.y) + crop.height > height) {
+        return Fail(Errc::kInvalidArgument, "invalid presentation rectangle");
+    }
+    const bool cropped = crop.width != width || crop.height != height;
+    const bool transform = cropped || presentation.lower_left;
+    if (transform) {
+        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+            (cropped ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
+        if ((source.features & required) != required) return Fail(Errc::kUnsupported, "unsupported presentation blit");
+        BIWA_RETURN_IF_ERROR(PrepareOutput(output_image, {width, height}, source.format));
+        if (cropped) BIWA_RETURN_IF_ERROR(PrepareOutput(crop_image, {crop.width, crop.height}, source.format));
+    }
+    auto& image = transform ? output_image : source;
 #ifdef _WIN32
     if (mode == FrameMode::kWindow) {
         const auto [where, created] = displays.try_emplace(window);
@@ -3537,8 +3605,7 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
             return std::unexpected(index.error());
         }
         BIWA_RETURN_IF_ERROR(BeginCommands());
-        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                 VK_ACCESS_TRANSFER_READ_BIT);
+        RecordOutput(source, crop, presentation.lower_left, cropped);
         RecordBlit(image, display, display.images[*index]);
         if (!dump_frames.empty()) {
             RecordReadback(image);
@@ -3557,7 +3624,7 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
 #endif
     BIWA_RETURN_IF_ERROR(PrepareReadback(image.extent));
     BIWA_RETURN_IF_ERROR(BeginCommands());
-    UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    RecordOutput(source, crop, presentation.lower_left, cropped);
     RecordReadback(image);
     BIWA_RETURN_IF_ERROR(EndAndSubmit());
     return ReadPixels(image.extent).transform([](FramePixels pixels) { return std::optional(pixels); });
@@ -3635,11 +3702,11 @@ Status VulkanFrame::UploadVolume(std::uint64_t texture, FrameExtent extent, std:
 }
 
 Result<std::optional<FramePixels>> VulkanFrame::PresentTexture(std::uint64_t texture, std::uint64_t window,
-                                                              std::uint32_t count) {
+                                                              std::uint32_t count, FramePresentation presentation) {
     if (!impl_) {
         return Fail(Errc::kInvalidArgument, "the Vulkan renderer is closed");
     }
-    auto result = impl_->PresentTexture(texture, window, count);
+    auto result = impl_->PresentTexture(texture, window, count, presentation);
     if (!result) {
         // A failed acquisition or submit may leave an image owned by the device.
         impl_.reset();

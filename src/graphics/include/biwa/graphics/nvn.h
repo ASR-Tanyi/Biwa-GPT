@@ -429,6 +429,8 @@ class NvnFrame {
         std::uint32_t active_texture = 0;
         std::uint64_t acquiring_queue = 0;
         bool acquired = false;
+        FrameExtent extent{};
+        FrameRect crop{};
     };
 
     struct Sync {
@@ -465,6 +467,7 @@ class NvnFrame {
     };
 
     struct Device {
+        bool upper_left = false;
         bool zero_to_one_depth = false;
     };
 
@@ -523,6 +526,8 @@ class NvnFrame {
     BiwaNsoResult Lookup(BiwaCpu& cpu, BiwaNsoContext& context, std::uint64_t address, bool bootstrap);
     BiwaNsoResult GetProcAddress(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetDeviceInteger(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool set> BiwaNsoResult WindowOrigin(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <bool set> BiwaNsoResult WindowCrop(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetDepthMode(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult MapPool(BiwaCpu& cpu, BiwaNsoContext& context);
     template <Object kind> BiwaNsoResult LabelObject(BiwaCpu& cpu, BiwaNsoContext& context);
