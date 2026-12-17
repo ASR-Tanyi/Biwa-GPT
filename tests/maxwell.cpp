@@ -161,6 +161,29 @@ bool CheckComputeResources(const char* dump) {
            (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
 }
 
+bool CheckRegisterIset(std::span<const std::byte> header) {
+    constexpr auto size = biwa::graphics::kMaxwellHeaderSize;
+    std::array<std::uint64_t, 8> code{
+        0, 0x010000000007f00f,  // MOV32I R15, 0
+        0x5b5513800ff70f11,     // ISET.EQ.AND.BF R17, R15, RZ, PT
+        0xeff07f800707ff11,     // AST a[0x70], R17
+        0, 0xe30000000007000f, 0, 0};
+    std::array<std::byte, size + sizeof(code)> image{};
+    std::memcpy(image.data(), header.data(), size);
+    const auto translate = [&] {
+        std::memcpy(image.data() + size, code.data(), sizeof(code));
+        return TranslateMaxwell(image);
+    };
+    for (const auto word : {0x5b5513800ff70f11ull, 0x5b55038000f70f11ull}) {
+        code[2] = word;
+        auto shader = translate();
+        if (!shader || !HasOpcode(shader->spirv, 170) || !HasOpcode(shader->spirv, 169) ||
+            HasOpcode(shader->spirv, 178)) return false;
+    }
+    code[2] ^= UINT64_C(1) << 45;  // unsupported predicate combination
+    return !translate();
+}
+
 bool CheckForwardBranch(std::span<const std::byte> header) {
     constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
     std::array<std::uint64_t, 8> code{
@@ -433,20 +456,28 @@ bool CheckSampled(const char* dump) {
 
 bool CheckUnsupportedResources(std::span<const std::byte> header) {
     constexpr auto header_size = biwa::graphics::kMaxwellHeaderSize;
-    std::array<std::uint64_t, 4> code{
+    std::array<std::uint64_t, 8> code{
         0,
         0xef9400300007ff00,  // LDC.B32 R0, c[3][RZ]
         0xef9400400007ff01,  // LDC.B32 R1, c[4][RZ]
-        0xe30000000007000f,  // EXIT
-    };
+        0xef9400300007ff02,  // Reuse c[3] rather than assigning another binding.
+        0,
+        0xef9400f00007ff03,  // LDC.B32 R3, c[15][RZ]
+        0xe30000000007000f, 0};
     std::array<std::byte, header_size + sizeof(code)> image{};
     std::memcpy(image.data(), header.data(), header_size);
     std::memcpy(image.data() + header_size, code.data(), sizeof(code));
-    const auto second_bank = TranslateMaxwell(image);
-    if (second_bank || second_bank.error().code() != biwa::Errc::kUnsupported ||
-        second_bank.error().message().find("c[4] conflicts with c[3]") == std::string::npos) {
+    const auto banks = TranslateMaxwell(image);
+    if (!banks || banks->indexed_uniform_slots != std::vector<unsigned>{0, 1, 12}) {
+        if (!banks) std::cerr << banks.error() << '\n';
         return false;
     }
+    code[3] = 0xef9400500007ff02;  // Fourth bank exceeds the dynamic UBO budget.
+    std::memcpy(image.data() + header_size, code.data(), sizeof(code));
+    const auto excessive = TranslateMaxwell(image);
+    if (excessive || excessive.error().code() != biwa::Errc::kUnsupported ||
+        excessive.error().message().find("too many indexed") == std::string::npos) return false;
+    code[3] = 0xe30000000007000f;
     constexpr std::pair<std::uint64_t, std::string_view> textured[] = {
         {0xc03800078007ff00, "TEX"},
         {0xd03800078007ff00, "TEXS"},
@@ -487,7 +518,7 @@ bool CheckGraphicsBuffers(const char* path, const char* dump) {
         std::cerr << shader.error() << '\n';
         return false;
     }
-    return shader->clip_distance && shader->inputs == inputs && shader->indexed_uniform_slot == 3 &&
+    return shader->clip_distance && shader->inputs == inputs && shader->indexed_uniform_slots == std::vector<unsigned>{3} &&
            shader->graphics_storage.count() == 1 && shader->graphics_storage[0] && shader->buffers[0].read &&
            (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
 }
@@ -511,7 +542,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     if (shader->stage != stage || !shader->reads_base_instance ||
         shader->reads_frame_height != (stage == ShaderStage::kFragment) || shader->spirv.front() != 0x07230203 ||
         shader->uniform_words.size() != (stage == ShaderStage::kFragment ? 1u : 0u) ||
-        shader->indexed_uniform_slot != (stage == ShaderStage::kFragment ? std::optional{0u} : std::nullopt) ||
+        shader->indexed_uniform_slots != (stage == ShaderStage::kFragment ? std::vector<unsigned>{0} : std::vector<unsigned>{}) ||
         shader->varyings.count() != 3 || !shader->varyings[0] || !shader->varyings[4] || !shader->varyings[8] ||
         (stage == ShaderStage::kFragment &&
          shader->uniform_words.front() != biwa::graphics::MaxwellUniformWord{0, 4})) {
@@ -531,7 +562,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
     if (stage == ShaderStage::kVertex) {
         // The BRX table must contain every reachable entry. Its dispatcher uses OpLoopMerge and OpSwitch.
         if (TranslateMaxwell(bytes, constants.first(4)) || !HasOpcode(shader->spirv, 246) ||
-            !HasOpcode(shader->spirv, 251) || !CheckForwardBranch(bytes) || !CheckGuardedTable(bytes) || !CheckSelector(bytes)) {
+            !HasOpcode(shader->spirv, 251) || !CheckRegisterIset(bytes) || !CheckForwardBranch(bytes) || !CheckGuardedTable(bytes) || !CheckSelector(bytes)) {
             return false;
         }
     } else if (!CheckUnsupportedResources(bytes)) {

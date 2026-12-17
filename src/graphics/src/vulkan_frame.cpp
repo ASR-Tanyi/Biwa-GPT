@@ -170,6 +170,8 @@ Result<std::vector<std::byte>> DecodeAstc(std::span<const std::byte> blocks, std
 }
 
 constexpr std::array kShaderStages{VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+constexpr unsigned kIndexedBindings = kGraphicsIndexedBanks * kShaderStages.size();
+constexpr unsigned kDriverBindings = kShaderStages.size() + kIndexedBindings;
 constexpr std::array kTriangleTopologies{VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
                                          VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
 constexpr std::array kBlendFactors{
@@ -353,7 +355,7 @@ struct DrawPipeline {
 bool ReadsUniforms(const FrameDraw& draw) {
     return std::ranges::any_of(draw.shaders, [](const auto& shader) {
         return shader && (shader->reads_base_instance || shader->reads_frame_height || shader->reads_vertex_index ||
-                          !shader->uniform_words.empty() || shader->indexed_uniform_slot || shader->graphics_storage.any());
+                          !shader->uniform_words.empty() || !shader->indexed_uniform_slots.empty() || shader->graphics_storage.any());
     });
 }
 
@@ -516,7 +518,7 @@ struct VulkanFrame::Impl {
     VkDeviceSize driver_stride = 0;
     VkDeviceSize driver_range = 0;
     VkDeviceSize indexed_range = 0;
-    std::vector<std::array<std::uint32_t, kShaderStages.size()>> indexed_offsets;
+    std::vector<std::array<std::uint32_t, kIndexedBindings>> indexed_offsets;
     VkDescriptorSetLayout driver_layout = VK_NULL_HANDLE;
     VkDescriptorPool driver_pool = VK_NULL_HANDLE;
     VkDescriptorSet driver_set = VK_NULL_HANDLE;
@@ -1264,7 +1266,7 @@ Result<VkShaderModule> VulkanFrame::Impl::Shader(std::span<const std::uint32_t> 
 }
 
 Status VulkanFrame::Impl::CreateDrawLayout() {
-    std::array<VkDescriptorSetLayoutBinding, 2 * kShaderStages.size()> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, kDriverBindings> bindings{};
     for (std::uint32_t i = 0; i < bindings.size(); ++i) {
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, kShaderStages[i % kShaderStages.size()], nullptr};
     }
@@ -1452,7 +1454,7 @@ struct VulkanFrame::Impl::ComputeBatch {
             }
             cubes += (dispatch->shader->cubes | dispatch->shader->sampled_2d).count();
             ++uniform_count;
-            if (dispatch->shader->indexed_uniform_slot) {
+            if (!dispatch->shader->indexed_uniform_slots.empty()) {
                 if (kMaxwellUniformBytes > owner.limits.maxUniformBufferRange) {
                     return Fail(Errc::kUnsupported, "indexed compute constants exceed the Vulkan uniform range");
                 }
@@ -1527,7 +1529,7 @@ Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shar
         std::vector<VkDescriptorSetLayoutBinding> bindings{
             {kMaxwellComputeConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        if (shader->indexed_uniform_slot) {
+        if (!shader->indexed_uniform_slots.empty()) {
             bindings.push_back({kMaxwellComputeIndexedBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                 VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
@@ -1836,7 +1838,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
             range = std::max<VkDeviceSize>(range, driver_bytes + std::span(words).size_bytes());
         }
         uses_indexed |= std::ranges::any_of(draw.shaders, [](const auto& shader) {
-            return shader && shader->indexed_uniform_slot;
+            return shader && !shader->indexed_uniform_slots.empty();
         });
     }
     const VkDeviceSize slot_range = uses_indexed ? kMaxwellUniformBytes : range;
@@ -1860,7 +1862,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
         const auto empty_slot = static_cast<std::uint32_t>(bytes);
         bytes += stride;
         for (std::size_t i = 0; i < draws.size(); ++i) {
-            for (std::size_t stage = 0; stage < kShaderStages.size(); ++stage) {
+            for (std::size_t stage = 0; stage < kIndexedBindings; ++stage) {
                 auto& offset = indexed_offsets[i][stage];
                 offset = empty_slot;
                 if (!draws[i].indexed_uniforms[stage].empty()) {
@@ -1874,7 +1876,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
         }
     }
     if (!driver_set) {
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * kShaderStages.size()};
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kDriverBindings};
         VkDescriptorPoolCreateInfo pool_info{};
         pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         pool_info.maxSets = 1;
@@ -1900,7 +1902,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
     }
     if (needs_buffer || driver_range != range || indexed_range != slot_range) {
         const VkDescriptorBufferInfo buffers[]{{driver_buffer.buffer, 0, range}, {driver_buffer.buffer, 0, slot_range}};
-        std::array<VkWriteDescriptorSet, 2 * kShaderStages.size()> writes{};
+        std::array<VkWriteDescriptorSet, kDriverBindings> writes{};
         for (std::uint32_t i = 0; i < writes.size(); ++i) {
             auto& write = writes[i];
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1908,7 +1910,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
             write.dstBinding = i;
             write.descriptorCount = 1;
             write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-            write.pBufferInfo = &buffers[i / kShaderStages.size()];
+            write.pBufferInfo = &buffers[i >= kShaderStages.size()];
         }
         vk.UpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
         driver_range = range;
@@ -1940,9 +1942,11 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
                     if (!words.empty()) {
                         std::memcpy(destination + driver_bytes, words.data(), words.size_bytes());
                     }
-                    const auto& indexed = draw.indexed_uniforms[stage];
-                    if (!indexed.empty()) {
-                        std::memcpy(values.data() + indexed_offsets[i][stage], indexed.data(), indexed.size());
+                    for (auto binding = stage; binding < kIndexedBindings; binding += kShaderStages.size()) {
+                        const auto& indexed = draw.indexed_uniforms[binding];
+                        if (!indexed.empty()) {
+                            std::memcpy(values.data() + indexed_offsets[i][binding], indexed.data(), indexed.size());
+                        }
                     }
                 }
             }
@@ -2567,11 +2571,11 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
         if (ReadsUniforms(draw)) {
             const auto draw_index = first_draw + i;
             const auto offset = (draw_index * kShaderStages.size()) * driver_stride;
-            const std::uint32_t offsets[]{static_cast<std::uint32_t>(offset),
-                                          static_cast<std::uint32_t>(offset + driver_stride),
-                                          indexed_offsets[draw_index][0], indexed_offsets[draw_index][1]};
+            std::array<std::uint32_t, kDriverBindings> offsets{static_cast<std::uint32_t>(offset),
+                                                              static_cast<std::uint32_t>(offset + driver_stride)};
+            std::ranges::copy(indexed_offsets[draw_index], offsets.begin() + kShaderStages.size());
             vk.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipelines[i].layout,
-                                     0, 1, &driver_set, std::size(offsets), offsets);
+                                     0, 1, &driver_set, offsets.size(), offsets.data());
         }
         for (unsigned slot = 0; slot < draw.layout.bindings.size(); ++slot) {
             if (!draw.layout.bindings[slot].end) continue;
@@ -3113,10 +3117,15 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
         }
         for (std::size_t i = 0; i < draw.shaders.size(); ++i) {
             const auto expected = draw.shaders[i] ? draw.shaders[i]->uniform_words.size() : 0;
-            const auto indexed_size = draw.indexed_uniforms[i].size();
-            if (draw.uniform_words[i].size() != expected || indexed_size > kMaxwellUniformBytes ||
-                (indexed_size != 0 && (!draw.shaders[i] || !draw.shaders[i]->indexed_uniform_slot))) {
+            const auto banks = draw.shaders[i] ? draw.shaders[i]->indexed_uniform_slots.size() : 0;
+            if (draw.uniform_words[i].size() != expected || banks > kGraphicsIndexedBanks) {
                 return Fail(Errc::kInvalidArgument, "draw uniforms do not match the shader's reflected bindings");
+            }
+            for (unsigned bank = 0; bank < kGraphicsIndexedBanks; ++bank) {
+                const auto bytes = draw.indexed_uniforms[bank * kShaderStages.size() + i].size();
+                if (bytes > kMaxwellUniformBytes || (bytes && bank >= banks)) {
+                    return Fail(Errc::kInvalidArgument, "indexed draw uniforms do not match the shader's bindings");
+                }
             }
         }
         if (programmable) {

@@ -49,9 +49,10 @@ void Metadata(auto& io, MaxwellShader& shader) {
     io.Word(shader.reads_vertex_index, 1);
     io.Word(shader.defaulted_attrib_mask, UINT16_MAX);
     io.Word(shader.varying_slots);
-    auto indexed = shader.indexed_uniform_slot.value_or(kMaxwellUniformSlots);
-    io.Word(indexed, kMaxwellUniformSlots);
-    if (indexed < kMaxwellUniformSlots) shader.indexed_uniform_slot = indexed;
+    auto indexed = static_cast<unsigned>(shader.indexed_uniform_slots.size());
+    io.Word(indexed, shader.stage == ShaderStage::kCompute ? 1u : kGraphicsIndexedBanks);
+    shader.indexed_uniform_slots.resize(indexed);
+    for (auto& slot : shader.indexed_uniform_slots) io.Word(slot, kMaxwellUniformSlots - 1);
     if (shader.stage == ShaderStage::kCompute) {
         if (!shader.compute) shader.compute.emplace();
         for (auto& size : shader.compute->local_size) io.Word(size);

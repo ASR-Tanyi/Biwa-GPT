@@ -214,7 +214,7 @@ struct FrameDraw {
     std::optional<FrameIndices> indices;
     bool zero_to_one_depth = false;
     std::array<std::vector<std::uint32_t>, 2> uniform_words{};
-    std::array<std::vector<std::byte>, 2> indexed_uniforms{};
+    std::array<std::vector<std::byte>, 2 * kGraphicsIndexedBanks> indexed_uniforms{};
     std::array<std::vector<FrameSampledTexture>, 2> sampled{};
     std::array<std::array<FrameBufferData, kMaxwellStorageSlots>, 2> storage{};
 };

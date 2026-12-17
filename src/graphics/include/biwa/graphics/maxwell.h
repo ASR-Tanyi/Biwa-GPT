@@ -17,6 +17,9 @@ namespace biwa::graphics {
 // Compute uses a separate Vulkan pipeline layout.
 enum class ShaderStage : std::uint32_t { kVertex = 0, kFragment = 1, kCompute = 2 };
 
+// Vulkan guarantees eight dynamic UBO bindings. Reserve one driver
+// binding per graphics stage and interleave the remaining banks by stage.
+inline constexpr unsigned kGraphicsIndexedBanks = 3;
 inline constexpr unsigned kMaxwellUniformSlots = 14;
 inline constexpr unsigned kMaxwellUniformBytes = 64 * 1024;
 inline constexpr unsigned kMaxwellVaryingComponents = 32 * 4;
@@ -76,7 +79,7 @@ struct MaxwellShader {
     bool reads_base_instance;
     bool reads_frame_height;
     std::vector<MaxwellUniformWord> uniform_words{};
-    std::optional<unsigned> indexed_uniform_slot{};
+    std::vector<unsigned> indexed_uniform_slots{};  // In descriptor order.
     VaryingMask varyings{};  // Actual AST writes or IPA reads, before linking.
     std::optional<MaxwellComputeLayout> compute;
     std::array<MaxwellImageAccess, kMaxwellImageSlots> images{};

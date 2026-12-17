@@ -976,7 +976,7 @@ bool TestCache(const std::filesystem::path& directory) {
     shader.images[5].read = true;
     shader.buffers[30].write = true;
     shader.uniform_words.push_back({3, 64});
-    shader.indexed_uniform_slot = 2;
+    shader.indexed_uniform_slots = {2};
     shader.sampled_2d.set(31);
     shader.varyings.set(127);
     shader.folded_inputs.set(64);
@@ -986,7 +986,7 @@ bool TestCache(const std::filesystem::path& directory) {
         !loaded->compute || loaded->compute->local_size != shader.compute->local_size ||
         loaded->compute->shared_bytes != 64 || !loaded->images[5].read || !loaded->buffers[30].write ||
         loaded->varyings != shader.varyings || loaded->folded_inputs != shader.folded_inputs ||
-        loaded->sampled_2d != shader.sampled_2d || loaded->indexed_uniform_slot != 2) return false;
+        loaded->sampled_2d != shader.sampled_2d || loaded->indexed_uniform_slots != shader.indexed_uniform_slots) return false;
     const auto corrupt = [&](std::string_view extension) {
         for (const auto& file : std::filesystem::recursive_directory_iterator(root)) {
             if (file.path().extension() != extension) continue;
@@ -1307,7 +1307,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnProgramSetShaders", {program, 2, data}) ||
         !call("nvnBufferBuilderSetDefaults", {buffer_builder}) ||
         !call("nvnBufferBuilderSetDevice", {buffer_builder, kDevice}) ||
-        !call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, 0x3000, 0x200}) ||
+        !call("nvnBufferBuilderSetStorage", {buffer_builder, kPool, 0x3000, 0x400}) ||
         !call("nvnBufferInitialize", {kBuffer, buffer_builder}) ||
         !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
         !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
@@ -1351,6 +1351,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     unsigned attrib_count = 8;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
+    bool indexed_banks = false;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
     const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false) {
@@ -1374,6 +1375,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (permutation && (!Write(&memory, data + 0xd8, &permutation, 4) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 9, vertices + 256, 4}) ||
                 !call("nvnCommandBufferUpdateUniformBuffer", {secondary, vertices + 256, 4, 0, 4, data + 0xd8}))) ||
+            (indexed_banks && (
+                !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 1, vertices + 256, 4}) ||
+                !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 12, vertices + 512, 4}) ||
+                !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 0, vertices + 768, 4}))) ||
             (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {secondary, 1, 0, storage_address, 32})) ||
             (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
                               !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
@@ -1615,6 +1620,28 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // Noncontiguous banks supply R, G and the value to round. The ISET
+    // result reaches B as floating 1.0 or 0.0. Rebind with changed data.
+    constexpr std::array<std::uint64_t, 12> bank_fragment{
+        0, 0xef9400400007ff00, 0xef9400f00007ff01, 0xef9400300007ff04,
+        0, 0x5cb0100000470904, 0x5b5513800ff70402, 0x0103f8000007f003,
+        0, 0xe30000000007000f, 0, 0};
+    indexed_banks = true;
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, bank_fragment) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data})) return false;
+    for (float input : {0.5f, 0.75f, -2.f, 65536.f}) {
+        const bool zero = input <= 0.5f;
+        const float red = zero ? 0.25f : 0.75f, green_value = 1.f - red;
+        const auto expected = zero ? biwa::graphics::Rgba8{64, 191, 255, 255} : biwa::graphics::Rgba8{191, 64, 0, 255};
+        if (!Write(&memory, vertices + 256, &red, 4) || !Write(&memory, vertices + 512, &green_value, 4) ||
+            !Write(&memory, vertices + 768, &input, 4) || !run(257, true) ||
+            !nvn.pixels() || nvn.pixels()->center != expected) {
+            std::cerr << "Indexed bank, U16 rounding or ISET readback mismatch for " << input << '\n';
+            return false;
+        }
+    }
+    indexed_banks = false;
     // Reuse the same fragment program across partial, absent and conditional outputs.
     auto varying_header = biwa::test::kSampledFragment.header;
     varying_header[6] = 0xaa00;

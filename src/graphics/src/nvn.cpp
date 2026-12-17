@@ -3690,8 +3690,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 const bool after_write = std::ranges::any_of(words, [&](const MaxwellUniformWord& word) {
                     const auto& range = dispatch->uniforms[word.slot];
                     return word.offset + 4 <= range.size && overlaps(storage_dirty, range.address + word.offset, 4);
-                }) || ((*shader)->indexed_uniform_slot && [&] {
-                    const auto& range = dispatch->uniforms[*(*shader)->indexed_uniform_slot];
+                }) || (!(*shader)->indexed_uniform_slots.empty() && [&] {
+                    const auto& range = dispatch->uniforms[(*shader)->indexed_uniform_slots.front()];
                     return overlaps(storage_dirty, range.address, range.size);
                 }());
                 if (after_write) {
@@ -3752,8 +3752,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         return MemoryFault(context, range.address + word.offset);
                     }
                 }
-                if (const auto slot = (*shader)->indexed_uniform_slot) {
-                    const auto& range = dispatch->uniforms[*slot];
+                if (!(*shader)->indexed_uniform_slots.empty()) {
+                    const auto& range = dispatch->uniforms[(*shader)->indexed_uniform_slots.front()];
                     job.indexed_constants.resize(range.size & ~3u);
                     if (!job.indexed_constants.empty() && !snapshot(range.address, job.indexed_constants)) {
                         return MemoryFault(context, range.address);
@@ -4064,9 +4064,11 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 }
                             }
                         }
-                        if (const auto slot = (*shader)->indexed_uniform_slot) {
-                            const auto& range = draw.uniforms[i][*slot];
-                            auto& bytes = submitted.indexed_uniforms[i];
+                        std::size_t binding = i;
+                        for (const auto slot : (*shader)->indexed_uniform_slots) {
+                            const auto& range = draw.uniforms[i][slot];
+                            auto& bytes = submitted.indexed_uniforms[binding];
+                            binding += submitted.shaders.size();
                             bytes.resize(range.size & ~3u);
                             if (!bytes.empty() && !snapshot(range.address, bytes)) {
                                 return MemoryFault(context, range.address);
