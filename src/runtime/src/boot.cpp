@@ -86,6 +86,7 @@ struct Execution {
     BiwaNsoControl control;
     std::mutex state_mutex;
     std::map<std::uint64_t, std::set<std::uint64_t>> coverage;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> samples;
     std::size_t interpreted = 0;
     std::chrono::steady_clock::time_point counter_start = std::chrono::steady_clock::now();
     std::int64_t clock_epoch = std::chrono::floor<std::chrono::seconds>(
@@ -704,6 +705,10 @@ BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
     const auto result = StepChecked(*cpu, *context, entry.word, entry.op);
     if (result == BIWA_NSO_OK || result == BIWA_NSO_SUPERVISOR_CALL) {
         ++state.interpreted;
+        if (state.execution.options.fallback_profile && state.interpreted % 4093 == 0) {
+            const std::lock_guard lock(state.execution.state_mutex);
+            ++state.execution.samples[{context->base, pc - context->base}];
+        }
         // A fallthrough instruction can become a branch target later.
         if (new_entry && !entry.covered) {
             const std::lock_guard lock(state.execution.state_mutex);
@@ -1237,6 +1242,16 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         execution.trace.Stop(report.cpu, report.result, report.fault_address);
     }
     report.interpreted_instructions = execution.interpreted + state.interpreted;
+    if (options.fallback_profile) {
+        *options.fallback_profile << "# interpreted " << report.interpreted_instructions << " stride 4093\n";
+        for (const auto& [key, hits] : execution.samples) {
+            const auto module = std::ranges::find(process->modules, key.first, &BiwaNsoLoadedModule::base);
+            if (module == process->modules.end()) continue;
+            const auto index = module - process->modules.begin();
+            const auto name = index ? options.companions[index - 1].name : std::string_view("main");
+            *options.fallback_profile << std::format("{} {:#x} {}\n", name, key.second, hits);
+        }
+    }
     if (const auto main = execution.coverage.find(process->modules.front().base); main != execution.coverage.end()) {
         report.coverage.assign(main->second.begin(), main->second.end());
     }

@@ -251,3 +251,20 @@ The same tests use `prepare` without the SDK, check that the resulting workspace
 Retail validation targets a supported title revision. The player builds from its local NSP, opens the resulting executable, and sees a frame submitted by the guest on the monitor.
 
 [Current runtime and port design](architecture.md) · [Original Biwa extraction design](https://github.com/ASR-Tanyi/Biwa/blob/dbc15bb86e83720f61a0eb0dc0ef5ef8f85cc90e/docs/design/03-extract.md)
+
+## Scripted controller replay
+
+Pass `--input-script actions.txt` to the game with or without `--offscreen`. Each line gives a positive, strictly increasing presentation number, a complete button state and optionally four signed axes in LX LY RX RY order. Each axis ranges from -32767 to 32767 with positive Y up. Omitted axes center both sticks. Use `-` for no buttons. Lines may contain `#` comments.
+
+```text
+1 -
+30 Plus
+34 -
+60 A+B 0 32767 0 0
+75 - 0 32767 0 0
+100 -
+```
+
+Names are case sensitive. Use A, B, X, Y, LS, RS, L, R, ZL, ZR, Plus, Minus, Left, Up, Right and Down. Join simultaneous presses with `+`. The script replaces live input and publishes one Npad sample after each successful present, initially neutral. State holds between events and after the last one. Window close still works. Use `--frame-limit 120` to stop after 120 presents. Loading times can vary across hosts and runs, so align scene comparisons by content. The input sequence is deterministic, while guest scheduling is not.
+
+Use `--profile-fallback samples.txt` with a new output path to count sampled interpreted PCs by module and offset. The first line reports total interpreted instructions and sample stride. For a restart test reuse the same isolated `--save-dir` on both launches and check that the guest actually committed a save before exiting.

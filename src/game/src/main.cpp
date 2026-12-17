@@ -45,6 +45,9 @@ struct LaunchOptions {
     bool ephemeral_save = false;
     std::filesystem::path trace;
     std::filesystem::path dump_frames;
+    std::filesystem::path input_script;
+    std::filesystem::path fallback_profile;
+    std::size_t frame_limit = 0;
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
     std::filesystem::path shared_fonts;
@@ -81,6 +84,9 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
     const auto bundled = workspace.romfs ? data / "romfs.bin" : std::filesystem::path{};
     const auto& image = launch.romfs.empty() ? bundled : launch.romfs;
     const auto aliases_trace = [&](const auto& path) { return SameFile(launch.trace, path); };
+    if (aliases_trace(launch.input_script) || SameFile(launch.capture_romfs, launch.input_script)) {
+        return Fail(Errc::kInvalidArgument, "Use separate paths for the input script, trace and capture");
+    }
     if (aliases_trace(image) || aliases_trace(bundled) || aliases_trace(launch.capture_romfs) ||
         std::ranges::any_of(launch.replay_romfs, aliases_trace) ||
         std::ranges::any_of(launch.capture_bases, aliases_trace)) {
@@ -154,6 +160,25 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         }
         options.trace_output = &trace;
     }
+    std::vector<graphics::ScriptedInput> script;
+    if (!launch.input_script.empty()) {
+        std::ifstream input(launch.input_script);
+        auto parsed = graphics::ReadInputScript(input);
+        if (!parsed) {
+            std::cerr << launch.input_script << ": " << parsed.error() << '\n';
+            return 1;
+        }
+        script = std::move(*parsed);
+    }
+    std::ofstream profile;
+    if (!launch.fallback_profile.empty()) {
+        profile.open(launch.fallback_profile, std::ios::noreplace);
+        if (!profile) {
+            std::cerr << "Need a new file for --profile-fallback\n";
+            return 1;
+        }
+        options.fallback_profile = &profile;
+    }
     const auto exefs = data / "exefs";
     std::vector<runtime::BootModule> companions;
     for (std::size_t i = 1; i < workspace->modules.size(); ++i) {
@@ -162,6 +187,7 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     }
     options.companions = companions;
     NvnFrame nvn(launch.mode, kPortPipeline, launch.dump_frames);
+    nvn.SetPlayback(std::move(script), launch.frame_limit);
     if (launch.mode == FrameMode::kWindow) {
         std::stop_source close;
         options.window_close = close.get_token();
@@ -192,7 +218,11 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         return failure->code() == Errc::kNotFound ? 77 : 1;
     }
     if (report->result == BIWA_NSO_WINDOW_CLOSED) {
-        std::cout << std::format("Window closed after {} frames\n", nvn.frames());
+        if (launch.frame_limit && nvn.frames() == launch.frame_limit) {
+            std::cout << std::format("Frame limit reached frames={} interpreted={}\n", nvn.frames(), report->interpreted_instructions);
+        } else {
+            std::cout << std::format("Window closed after {} frames\n", nvn.frames());
+        }
         return 0;
     }
     if (report->result != BIWA_NSO_SUPERVISOR_CALL || report->svc != runtime::kSvcExitProcess) {
@@ -226,7 +256,7 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [--dump-frames <directory>]\n"
+                      << "       [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--profile-fallback <new-file>]\n"
                       << "       [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
@@ -236,13 +266,19 @@ int main(int argc, char** argv) {
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
             {"--shared-fonts", &options.shared_fonts}, {"--dump-frames", &options.dump_frames},
-            {"--save-dir", &options.save_directory},
+            {"--save-dir", &options.save_directory}, {"--input-script", &options.input_script},
+            {"--profile-fallback", &options.fallback_profile},
         };
         for (int i = 1; i < argc; ++i) {
             const std::string_view option = argv[i];
             if (option == "--offscreen" && !offscreen) {
                 offscreen = true;
                 options.mode = biwa::graphics::FrameMode::kOffscreen;
+            } else if (option == "--frame-limit" && !options.frame_limit && i + 1 < argc) {
+                const std::string_view value = argv[++i];
+                const auto end = value.data() + value.size();
+                const auto result = std::from_chars(value.data(), end, options.frame_limit);
+                if (result.ec != std::errc{} || result.ptr != end || !options.frame_limit) return usage();
             } else if (option == "--fastmem" && !options.fastmem) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {

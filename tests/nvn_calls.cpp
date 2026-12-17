@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <span>
+#include <sstream>
 #include <string_view>
 #include <tuple>
 
@@ -660,6 +661,20 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         std::cerr << "Color state should copy entirely in guest memory\n";
         return false;
     }
+    for (const char* invalid : {"", "# comment", "-1 A", "0 A", "2 A\n1 B", "1 A\n1 B",
+                                "1 A+", "1 K", "1 - 0 0", "1 B 0 32768 0 0", "1 - 0 0 0 0 extra"}) {
+        std::istringstream input(invalid);
+        if (biwa::graphics::ReadInputScript(input)) return false;
+    }
+    std::istringstream input("# neutral until present 2\n2 A+Plus -32767 0 0 21000 # hold\n4 -\n");
+    auto script = biwa::graphics::ReadInputScript(input);
+    if (!script) return false;
+    nvn.SetPlayback(std::move(*script), 0);
+    static std::vector<BiwaPadState> pad_samples;
+    context.publish_npad = [](void*, const BiwaPadState* pad) {
+        pad_samples.push_back(*pad);
+        return true;
+    };
     for (std::uint32_t frame = 0; frame < 4; ++frame) {
         const auto i = frame % textures.size();
         std::uint32_t index = UINT32_MAX;
@@ -711,6 +726,16 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
             std::cerr << "The window must rotate textures and present the snapshotted UNORM or sRGB view\n";
             return false;
         }
+    }
+    nvn.SetPlayback({}, 0);
+    context.publish_npad = nullptr;
+    if (pad_samples.size() != 4) return false;
+    for (unsigned i = 0; i < pad_samples.size(); ++i) {
+        const bool held = i == 1 || i == 2;
+        const auto& pad = pad_samples[i];
+        if (pad.buttons != (held ? 1u | (1u << 10) | (1u << 16) | (1u << 21) : 0u) ||
+            pad.sticks[0] != (held ? -32767 : 0) || pad.sticks[1] || pad.sticks[2] ||
+            pad.sticks[3] != (held ? 21000 : 0)) return false;
     }
     constexpr std::uint64_t channels = data + 0x60;
     constexpr std::uint64_t color = data + 0x64;

@@ -249,6 +249,22 @@ bool CheckIpc(const fs::path& root, bool fastmem) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--save-dir") {
+        const fs::path root(argv[2]);
+        const std::string_view command(argv[3]);
+        if (command == "commit") {
+            if (!CheckIpc(root, false)) return 1;
+            auto mounted = SaveMount::Open(root, kTitle, kUid);
+            return mounted && Write((*mounted)->root() / "sub" / "file", "uncommitted") ? 0 : 1;
+        }
+        if (command == "reload") {
+            auto mounted = SaveMount::Open(root, kTitle, kUid);
+            if (!mounted) return 1;
+            const auto bytes = biwa::ReadFileBytes((*mounted)->root() / "sub" / "file");
+            return bytes && *bytes == std::vector<std::byte>(kLength, std::byte{0xa5}) ? 0 : 1;
+        }
+        return 2;
+    }
     if (argc != 2) {
         return 2;
     }

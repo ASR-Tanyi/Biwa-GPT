@@ -122,6 +122,13 @@ add_test(NAME lift_words_validation COMMAND "${CMAKE_COMMAND}"
 add_test(NAME boot_runtime COMMAND biwa_boot_runtime_test "${biwa_boot_fixture}" "${biwa_peer_fixture}"
     "${CMAKE_CURRENT_BINARY_DIR}/boot-invalid-fallback.nso")
 add_test(NAME boot_ipc COMMAND biwa_boot_ipc_test "${biwa_boot_fixture}" "${CMAKE_CURRENT_BINARY_DIR}/romfs-stream.bin")
+set(restart_save "${CMAKE_CURRENT_BINARY_DIR}/save-restart-fixture")
+add_test(NAME save_commit COMMAND biwa_save_data_test --save-dir "${restart_save}" commit)
+add_test(NAME save_reload COMMAND biwa_save_data_test --save-dir "${restart_save}" reload)
+add_test(NAME save_cleanup COMMAND "${CMAKE_COMMAND}" -E rm -rf "${restart_save}")
+set_tests_properties(save_commit PROPERTIES FIXTURES_SETUP restart)
+set_tests_properties(save_reload PROPERTIES FIXTURES_REQUIRED restart)
+set_tests_properties(save_cleanup PROPERTIES FIXTURES_CLEANUP restart)
 add_test(NAME save_data COMMAND biwa_save_data_test "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME audio_renderer COMMAND biwa_audio_renderer_test)
 add_test(NAME fastmem COMMAND biwa_fastmem_test)

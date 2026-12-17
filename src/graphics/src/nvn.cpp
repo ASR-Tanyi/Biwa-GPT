@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <sstream>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "astc_formats.h"
+#include "player.h"
 #include "biwa/runtime/display.h"
 #include "biwa/runtime/mem_access.h"
 
@@ -308,6 +310,58 @@ BiwaNsoResult MemoryFault(BiwaNsoContext& context, std::uint64_t address) {
 }
 
 }  // namespace
+
+Result<std::vector<ScriptedInput>> ReadInputScript(std::istream& input) {
+    constexpr std::array<std::string_view, 16> buttons{
+        "A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down"};
+    std::vector<ScriptedInput> script;
+    std::string line;
+    std::size_t number = 0;
+    while (std::getline(input, line)) {
+        ++number;
+        std::istringstream row(line.substr(0, line.find('#')));
+        row >> std::ws;
+        if (row.eof()) continue;
+        ScriptedInput event{};
+        std::string names;
+        if (row.peek() == '-' || !(row >> event.frame >> names) || !event.frame ||
+            (!script.empty() && event.frame <= script.back().frame)) {
+            return Failf(Errc::kInvalidArgument, "input line {} needs an increasing positive frame and buttons", number);
+        }
+        if (names != "-") {
+            std::string_view remaining = names;
+            for (;;) {
+                const auto end = remaining.find('+');
+                const auto button = remaining.substr(0, end);
+                const auto it = std::ranges::find(buttons, button);
+                if (it == buttons.end()) return Failf(Errc::kInvalidArgument, "input line {} unknown button '{}'", number, button);
+                event.pad.buttons |= 1u << (it - buttons.begin());
+                if (end == std::string_view::npos) break;
+                remaining.remove_prefix(end + 1);
+            }
+        }
+        row >> std::ws;
+        if (!row.eof()) {
+            for (auto& axis : event.pad.sticks) {
+                if (!(row >> axis) || axis < -32767 || axis > 32767) {
+                    return Failf(Errc::kInvalidArgument, "input line {} expects LX LY RX RY in [-32767,32767]", number);
+                }
+            }
+            row >> std::ws;
+            if (!row.eof()) return Failf(Errc::kInvalidArgument, "input line {} has trailing data", number);
+        }
+        AddStickButtons(event.pad);
+        script.push_back(event);
+    }
+    if (input.bad() || script.empty()) return Fail(Errc::kInvalidArgument, "empty or unreadable input script");
+    return script;
+}
+
+void NvnFrame::SetPlayback(std::vector<ScriptedInput> script, std::size_t frame_limit) {
+    script_ = std::move(script);
+    next_input_ = 0;
+    frame_limit_ = frame_limit;
+}
 
 NvnFrame::NvnFrame(FrameMode mode, FramePipeline pipeline, std::filesystem::path dump_frames)
     : mode_(mode), pipeline_(pipeline), dump_frames_(std::move(dump_frames)) {}
@@ -4132,19 +4186,30 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
     window.next_texture = (window.active_texture + 1) % window.textures.size();
     window.acquired = false;
     window.acquiring_queue = 0;
+    std::optional<BiwaPadState> pad;
     if (mode_ == FrameMode::kWindow) {
         if (last_window_retired_) {
             renderer_->ReleaseWindow(last_window_);
             last_window_retired_ = false;
         }
         last_window_ = window.id;
-        const auto pad = renderer_->PollWindow();
+        pad = renderer_->PollWindow();
         if (!pad) return BIWA_NSO_WINDOW_CLOSED;
-        if (context.publish_npad && !context.publish_npad(context.state, &*pad)) {
-            return Stop("nvnQueuePresentTexture", "could not publish controller sample");
-        }
     }
-    return BIWA_NSO_OK;
+    if (!script_.empty()) {
+        if (next_input_ < script_.size() && script_[next_input_].frame == frames_) {
+            ++next_input_;
+            if (context.trace_nvn && context.trace_nvn_calls) {
+                const auto label = std::format("Biwa scripted HID frame {}", frames_);
+                context.trace_nvn(&cpu, &context, label.c_str(), nullptr, false);
+            }
+        }
+        pad = next_input_ ? script_[next_input_ - 1].pad : BiwaPadState{};
+    }
+    if (pad && context.publish_npad && !context.publish_npad(context.state, &*pad)) {
+        return Stop("nvnQueuePresentTexture", "could not publish controller sample");
+    }
+    return frames_ == frame_limit_ ? BIWA_NSO_WINDOW_CLOSED : BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::Stop(std::string_view operation, std::string_view reason) {

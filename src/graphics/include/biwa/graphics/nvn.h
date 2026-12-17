@@ -22,6 +22,12 @@
 
 namespace biwa::graphics {
 
+struct ScriptedInput {
+    std::size_t frame;
+    BiwaPadState pad;
+};
+Result<std::vector<ScriptedInput>> ReadInputScript(std::istream& input);
+
 class NvnFrame {
    public:
     explicit NvnFrame(FrameMode mode, FramePipeline pipeline = FramePipeline::kClearOnly,
@@ -43,6 +49,7 @@ class NvnFrame {
     [[nodiscard]] std::size_t frames() const { return frames_; }
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
     [[nodiscard]] const std::optional<Error>& failure() const { return failure_; }
+    void SetPlayback(std::vector<ScriptedInput> script, std::size_t frame_limit);
     Status StartWindow(bool fastmem, std::stop_source close);
     void WaitForClose();
 
@@ -642,6 +649,9 @@ class NvnFrame {
     std::mutex mutex_;
     OptionalComputeCube optional_compute_cube_ = nullptr;
     bool zero_cube_uploaded_ = false;
+    std::vector<ScriptedInput> script_;
+    std::size_t next_input_ = 0;
+    std::size_t frame_limit_ = 0;
     const FrameMode mode_;
     const FramePipeline pipeline_;
     const std::filesystem::path dump_frames_;

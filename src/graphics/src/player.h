@@ -42,6 +42,15 @@ struct PlayerInput {
     std::array<int, 4> sticks{};
 };
 
+inline void AddStickButtons(BiwaPadState& pad) {
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto value = pad.sticks[i];
+        const unsigned base = i < 2 ? 16 : 20;
+        if (value < -16383) pad.buttons |= 1u << (base + (i % 2 ? 3 : 0));
+        if (value > 16383) pad.buttons |= 1u << (base + (i % 2 ? 1 : 2));
+    }
+}
+
 inline BiwaPadState MapPlayerInput(bool focused, const PlayerInput& input, auto down) {
     BiwaPadState pad{};
     if (!focused) return pad;
@@ -65,10 +74,8 @@ inline BiwaPadState MapPlayerInput(bool focused, const PlayerInput& input, auto 
         const bool low = down(negative[i]), high = down(positive[i]);
         const int value = (low || high) ? (int(high) - int(low)) * 32767 : analog;
         pad.sticks[i] = value;
-        const unsigned base = i < 2 ? 16 : 20;
-        if (value < -16383) pad.buttons |= 1u << (base + (i % 2 ? 3 : 0));
-        if (value > 16383) pad.buttons |= 1u << (base + (i % 2 ? 1 : 2));
     }
+    AddStickButtons(pad);
     return pad;
 }
 
