@@ -8,7 +8,7 @@ The build driver accepts a local base NSP with an optional update, or a prepared
 
 ## Development downloads
 
-The [dev prerelease](https://github.com/ASR-Tanyi/Biwa-GPT/releases/tag/dev) contains Windows x64 and Linux x64 `.tar.zst` archives for the latest published build from `main`. The archive names identify the source commit. Each branch push also keeps its packages in the corresponding [Actions run](https://github.com/ASR-Tanyi/Biwa-GPT/actions/workflows/dev.yml).
+The [dev prerelease](https://github.com/ASR-Tanyi/Biwa-GPT/releases/tag/dev) contains Windows x64 and Linux x64 `.tar.zst` archives for the latest published build from `main`. The archive names identify the source commit. CI runs only on `main`. Each build also keeps its packages in the corresponding [Actions run](https://github.com/ASR-Tanyi/Biwa-GPT/actions/workflows/dev.yml).
 
 Extract the archive for your platform. It contains the Biwa CLI, native build kit, and one first-frame example. From the extracted directory, run the example on Windows with a Vulkan 1.3 driver.
 

@@ -2,7 +2,7 @@ name: Development builds
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   libnx-probe:
+    if: github.ref == 'refs/heads/main'
     name: Compile the stock libnx probes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -231,6 +232,7 @@ jobs:
           done
 
   undefined-sanitizer:
+    if: github.ref == 'refs/heads/main'
     name: UBSan (Linux x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
