@@ -390,6 +390,13 @@ bool CheckSampled(const char* dump) {
     code[13] = 0x48d1038c00070406; // FSET.BF.LT.AND.FTZ R6, |R4|, c3[0], PT
     const auto less = translate();
     if (!less || !HasOpcode(less->spirv, 184)) return false;
+    code[13] = 0x4894038c00070406; // FSET.BF.GT.AND.FTZ
+    const auto greater = translate();
+    if (!greater || !HasOpcode(greater->spirv, 186)) return false;
+    code[13] = 0x5c681e0000570406; // Reserved FMUL scale.
+    if (translate()) return false;
+    code[13] = 0xc0fa0087a0670400; // IPA result is not a constant texel offset.
+    if (translate()) return false;
     code[13] = 0x4ca0040c0017ff05; // SEL R5, RZ, c3[4], !P0
     if (!translate()) return false;
     code[13] = 0x5ca004000047ff05; // SEL R5, RZ, R4, !P0

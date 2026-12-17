@@ -1215,6 +1215,20 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // In the 8x8 mip only the lower right BC1 block is blue. A signed
+    // offset of (+4, -1) moves (.25, .75) into that block.
+    constexpr auto offset_code = std::to_array<std::uint64_t>({
+        0, 0x0103e8000007f004, 0x0103f4000007f005, 0x010000000f47f006,
+        0, 0xc0fa0087a0670400, 0xe30000000007000f, 0,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, offset_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 0, 255, 255} ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data})) {
+        std::cerr << "Fragment constant texel offset mismatch\n";
+        return false;
+    }
     // Switch the same shader and stride from two to three components. The third
     // component must clip the triangle beyond the far plane, then let it through.
     std::array<std::array<float, 3>, 3> xyz{{{-1, -1, 2}, {3, -1, 2}, {-1, 3, 2}}};
@@ -1523,6 +1537,18 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
         !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
         std::cerr << "Fragment shifted integer sum mismatch\n";
+        return false;
+    }
+    // FMUL.M2(.25, 1), FMUL.D4(1, 1), CEIL(.25), RCP(-(-1)).
+    constexpr auto postprocess = std::to_array<std::uint64_t>({
+        0, 0x0103e8000007f004, 0x0103f8000007f005, 0x010bf8000007f006,
+        0, 0x5c681c0000570400, 0x5c68140000570501, 0x5ca8150000470a02,
+        0, 0x5081000000470603, 0xe30000000007000f, 0,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, postprocess) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 64, 255, 255}) {
+        std::cerr << "Fragment scale, ceiling or negated reciprocal mismatch\n";
         return false;
     }
     constexpr auto shadow = kMemory + 0xe900, compare_sampler = kMemory + 0xea00;
