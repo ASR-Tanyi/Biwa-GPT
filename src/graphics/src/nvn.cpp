@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "biwa/graphics/nvn.h"
+#include "biwa/graphics/maxwell.h"
 
 #include <algorithm>
 #include <bit>
@@ -1941,6 +1942,8 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask, std::uint32_t vertex_output_slots) {
     Sha256 key;
     key.Update(std::as_bytes(std::span(source.digest)));
+    const std::array layout{static_cast<unsigned>(source.code_size), unsigned(source.compute.has_value())};
+    key.Update(std::as_bytes(std::span(layout)));
     key.Update(std::as_bytes(std::span(formats)));
     key.Update(std::as_bytes(std::span(inputs)));
     key.Update(std::as_bytes(std::span(&enabled_attrib_mask, 1)));
@@ -1957,13 +1960,20 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     const auto image = std::span(source.image);
     const auto code = image.first(source.code_size);
     const auto constants = image.subspan(source.code_size);
-    auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
-                                     : TranslateMaxwell(code, constants, inputs, selectors,
-                                                        enabled_attrib_mask, vertex_output_slots);
-    if (!translated) {
-        return std::unexpected(std::move(translated).error());
+    std::optional<MaxwellShader> result;
+    if (!cache_root_.empty()) {
+        BIWA_RETURN_IF_ERROR(OpenRenderer());
+        result = renderer_->LoadShader(digest);
     }
-    std::shared_ptr<const MaxwellShader> shader = std::make_shared<MaxwellShader>(std::move(*translated));
+    if (!result) {
+        auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
+                                         : TranslateMaxwell(code, constants, inputs, selectors,
+                                                            enabled_attrib_mask, vertex_output_slots);
+        if (!translated) return std::unexpected(std::move(translated).error());
+        if (!cache_root_.empty()) renderer_->SaveShader(digest, *translated);
+        result = std::move(*translated);
+    }
+    std::shared_ptr<const MaxwellShader> shader = std::make_shared<MaxwellShader>(std::move(*result));
     const auto bytes = shader->spirv.size() * sizeof(std::uint32_t);
     if (bytes <= kShaderCacheBytes) {
         while (shader_cache_bytes_ > kShaderCacheBytes - bytes) {
@@ -2759,6 +2769,7 @@ Status NvnFrame::OpenRenderer() {
             return std::unexpected(std::move(opened).error());
         }
         renderer_.emplace(std::move(*opened));
+        if (!cache_root_.empty()) renderer_->ConfigureCache(cache_root_);
     }
     return {};
 }
@@ -4209,7 +4220,8 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (pad && context.publish_npad && !context.publish_npad(context.state, &*pad)) {
         return Stop("nvnQueuePresentTexture", "could not publish controller sample");
     }
-    return frames_ == frame_limit_ ? BIWA_NSO_WINDOW_CLOSED : BIWA_NSO_OK;
+    matched_frame_ = stop_hash_ && renderer_->LastDumpMatches(*stop_hash_);
+    return matched_frame_ || frames_ == frame_limit_ ? BIWA_NSO_WINDOW_CLOSED : BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::Stop(std::string_view operation, std::string_view reason) {

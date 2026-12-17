@@ -99,6 +99,9 @@ struct VulkanLibrary {
     F(DestroySampler)        \
     F(CreateShaderModule)        \
     F(DestroyShaderModule)       \
+    F(CreatePipelineCache)       \
+    F(GetPipelineCacheData)      \
+    F(DestroyPipelineCache)      \
     F(CreatePipelineLayout)      \
     F(DestroyPipelineLayout)     \
     F(CreateDescriptorSetLayout) \

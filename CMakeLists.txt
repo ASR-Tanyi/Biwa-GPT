@@ -64,7 +64,17 @@ add_library(biwa_lift STATIC
 target_link_libraries(biwa_lift PUBLIC biwa_module biwa_a64 PRIVATE biwa_runtime)
 
 add_library(biwa_graphics STATIC src/graphics/src/maxwell.cpp src/graphics/src/nvn.cpp
-    src/graphics/src/vulkan_frame.cpp)
+    src/graphics/src/vulkan_frame.cpp src/graphics/src/disk_cache.cpp)
+set(cache_version "biwa-${PROJECT_VERSION}-v1")
+foreach(input IN ITEMS src/maxwell.cpp include/biwa/graphics/maxwell.h src/disk_cache.cpp
+                       src/nvn.cpp src/vulkan_frame.cpp src/blit_spirv.h src/position_color_spirv.h)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/${input}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(SHA256 "${path}" digest)
+    string(APPEND cache_version "-${digest}")
+endforeach()
+string(SHA256 cache_id "${cache_version}")
+set_source_files_properties(src/graphics/src/disk_cache.cpp PROPERTIES COMPILE_DEFINITIONS "BIWA_CACHE_VERSION=\"${cache_id}\"")
 target_include_directories(biwa_graphics PUBLIC src/graphics/include)
 target_link_libraries(biwa_graphics PUBLIC biwa_core biwa_runtime PRIVATE Vulkan::Headers astcdec-none-static ${CMAKE_DL_LIBS})
 if(WIN32)

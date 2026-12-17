@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <format>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -14,6 +16,7 @@
 
 #include "biwa/core/file.h"
 #include "../src/graphics/src/player.h"
+#include "../src/graphics/src/disk_cache.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/memory.h"
 #include "support/maxwell_compute.h"
@@ -961,6 +964,70 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     return true;
 }
 
+bool TestCache(const std::filesystem::path& directory) {
+    using namespace biwa::graphics;
+    const auto root = directory / std::format("cache-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const biwa::Sha256Digest key{7};
+    const DiskCache cache(root, {1});
+    MaxwellShader shader{};
+    shader.stage = ShaderStage::kCompute;
+    shader.compute = MaxwellComputeLayout{{2, 1, 1}, 64};
+    shader.spirv = {0x07230203, 0x00010300, 0, 2, 0, 1u << 16}; // Header and OpNop, codec only.
+    shader.images[5].read = true;
+    shader.buffers[30].write = true;
+    shader.uniform_words.push_back({3, 64});
+    shader.indexed_uniform_slot = 2;
+    shader.sampled_2d.set(31);
+    shader.varyings.set(127);
+    shader.folded_inputs.set(64);
+    if (!cache.SaveShader(key, shader) || DiskCache(root, {2}).LoadShader(key) || cache.LoadShader({8})) return false;
+    auto loaded = cache.LoadShader(key);
+    if (!loaded || loaded->spirv != shader.spirv || loaded->uniform_words != shader.uniform_words ||
+        !loaded->compute || loaded->compute->local_size != shader.compute->local_size ||
+        loaded->compute->shared_bytes != 64 || !loaded->images[5].read || !loaded->buffers[30].write ||
+        loaded->varyings != shader.varyings || loaded->folded_inputs != shader.folded_inputs ||
+        loaded->sampled_2d != shader.sampled_2d || loaded->indexed_uniform_slot != 2) return false;
+    const auto corrupt = [&](std::string_view extension) {
+        for (const auto& file : std::filesystem::recursive_directory_iterator(root)) {
+            if (file.path().extension() != extension) continue;
+            auto bytes = biwa::ReadFileBytes(file.path());
+            if (!bytes || bytes->empty()) return false;
+            bytes->back() ^= std::byte{1};
+            return biwa::WriteFileAtomic(file.path(), *bytes).has_value();
+        }
+        return false;
+    };
+    if (!corrupt(".shader") || cache.LoadShader(key)) return false;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 2 && !corrupt(".bin")) return false;
+        auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {32, 32}, FramePipeline::kPositionColor);
+        if (!frame) return frame.error().code() == biwa::Errc::kNotFound;
+        frame->ConfigureCache(root);
+        if (frame->cache_stats().pipeline_loaded != (pass == 1)) return false;
+        std::array<std::byte, 24> cube{};
+        const auto upload = [&] {
+            return frame->UploadCube(10, {1, 1}, FrameColorFormat::kRgba8, 1, 6, 0, 0, 6, cube) &&
+                   frame->UploadVolume(11, {1, 1}, 6, cube);
+        };
+        if (!upload() || !upload() || frame->cache_stats().image_bytes_reused != 48) return false;
+        cube.back() = std::byte{1};
+        if (!upload() || frame->cache_stats().image_bytes_reused != 48) return false;
+        frame->ReleaseTexture(10);
+        frame->ReleaseTexture(11);
+        if (!upload() || frame->cache_stats().image_bytes_reused != 48) return false;
+        DrawTriangle triangle{{{-1, -1, {}}, {3, -1, {}}, {-1, 3, {}}}};
+        for (const auto value : {255, 255, 0}) {
+            const Rgba8 color{static_cast<std::uint8_t>(value), 0, 0, 255};
+            for (auto& vertex : triangle) vertex.color = color;
+            const auto rendered = frame->Render({0, 0, 255, 255}, std::span(&triangle, 1));
+            if (!rendered || !*rendered || (*rendered)->center != color) return false;
+        }
+        if (frame->cache_stats().buffer_bytes_reused != sizeof(triangle)) return false;
+    }
+    std::filesystem::remove_all(root);
+    return true;
+}
+
 bool TestFrameDump(const std::filesystem::path& directory) {
     using namespace biwa::graphics;
     constexpr FrameExtent extent{8, 4};
@@ -993,6 +1060,10 @@ bool TestFrameDump(const std::filesystem::path& directory) {
         std::cerr << "Frame dump must be a full-resolution binary PPM\n";
         return false;
     }
+    // The last clear was black, so a previous nonblack frame cannot match.
+    const auto hash = biwa::Sha256Of(*file);
+    if (frame->LastDumpMatches(hash) || !frame->Clear(color) ||
+        !frame->LastDumpMatches(hash) || frame->LastDumpMatches({})) return false;
     for (std::size_t i = header.size(); i < file->size(); i += 3) {
         if (std::memcmp(file->data() + i, color.data(), 3) != 0) {
             std::cerr << "Frame dump must preserve the presented RGB channels\n";
@@ -2267,6 +2338,6 @@ int main(int argc, char** argv) {
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
-           TestPresentation() && TestDisplayBlit() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || TestFrameDump(argv[1])) &&
+           TestPresentation() && TestDisplayBlit() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || (TestFrameDump(argv[1]) && TestCache(argv[1]))) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

@@ -710,7 +710,7 @@ BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
             ++state.execution.samples[{context->base, pc - context->base}];
         }
         // A fallthrough instruction can become a branch target later.
-        if (new_entry && !entry.covered) {
+        if (new_entry && !entry.covered && state.execution.options.collect_coverage) {
             const std::lock_guard lock(state.execution.state_mutex);
             state.execution.coverage[context->base].insert(pc - context->base);
             entry.covered = true;

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "biwa/core/executable.h"
+#include "biwa/core/hex.h"
 #include "biwa/core/workspace.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/nx/romfs_capture.h"
@@ -46,8 +47,10 @@ struct LaunchOptions {
     std::filesystem::path trace;
     std::filesystem::path dump_frames;
     std::filesystem::path input_script;
+    std::filesystem::path cache_directory;
     std::filesystem::path fallback_profile;
     std::size_t frame_limit = 0;
+    std::optional<Sha256Digest> stop_hash;
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
     std::filesystem::path shared_fonts;
@@ -138,6 +141,8 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         return 1;
     }
     runtime::BootOptions options;
+    // The player does not consume the complete set of interpreted branch targets.
+    options.collect_coverage = false;
     options.contiguous_modules = true;
     options.identity.thread_handle = runtime::kMainThreadHandle;
     ConfigurePortBoot(options);
@@ -187,6 +192,8 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     }
     options.companions = companions;
     NvnFrame nvn(launch.mode, kPortPipeline, launch.dump_frames);
+    nvn.SetCacheDirectory(launch.cache_directory);
+    nvn.StopOnFrame(launch.stop_hash);
     nvn.SetPlayback(std::move(script), launch.frame_limit);
     if (launch.mode == FrameMode::kWindow) {
         std::stop_source close;
@@ -200,6 +207,16 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.thunk_base = UINT64_C(0x7fff100000);
     options.thunks = NvnFrame::Thunks();
     const auto report = runtime::BootNso(exefs / "main", *kGamePrograms.front(), options);
+    if (options.fallback_profile && !profile.flush()) {
+        std::cerr << "Could not finish writing the fallback profile\n";
+    }
+    if (!launch.cache_directory.empty()) {
+        const auto stats = nvn.cache_stats();
+        std::cerr << std::format("Graphics cache  SPIR-V hits={} misses={} write_errors={} pipeline_loaded={} "
+                                 "image_bytes_reused={} buffer_bytes_reused={}\n",
+                                 stats.shader_hits, stats.shader_misses, stats.write_errors, stats.pipeline_loaded,
+                                 stats.image_bytes_reused, stats.buffer_bytes_reused);
+    }
     if (nvn.defaulted_draws()) {
         std::cerr << std::format("NVN disabled vertex defaults  locations={} draws={}\n",
                                  nvn.defaulted_attributes(), nvn.defaulted_draws());
@@ -217,13 +234,19 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
                   << *failure << std::endl;
         return failure->code() == Errc::kNotFound ? 77 : 1;
     }
+    if (launch.stop_hash && (report->result == BIWA_NSO_WINDOW_CLOSED ||
+                            (report->result == BIWA_NSO_SUPERVISOR_CALL && report->svc == runtime::kSvcExitProcess))) {
+        std::cerr << std::format("Frame target {} frames={} interpreted={}\n",
+            nvn.matched_frame() ? "matched" : "missed", nvn.frames(), report->interpreted_instructions);
+        return nvn.matched_frame() && !profile.fail() ? 0 : 1;
+    }
     if (report->result == BIWA_NSO_WINDOW_CLOSED) {
         if (launch.frame_limit && nvn.frames() == launch.frame_limit) {
             std::cout << std::format("Frame limit reached frames={} interpreted={}\n", nvn.frames(), report->interpreted_instructions);
         } else {
             std::cout << std::format("Window closed after {} frames\n", nvn.frames());
         }
-        return 0;
+        return profile.fail() ? 1 : 0;
     }
     if (report->result != BIWA_NSO_SUPERVISOR_CALL || report->svc != runtime::kSvcExitProcess) {
         if (report->result == BIWA_NSO_OK || report->result == BIWA_NSO_THREAD_EXIT) {
@@ -244,7 +267,7 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     if (launch.mode == FrameMode::kWindow) {
         nvn.WaitForClose();
     }
-    return 0;
+    return profile.fail() ? 1 : 0;
 }
 
 }  // namespace
@@ -256,8 +279,8 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--profile-fallback <new-file>]\n"
-                      << "       [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
+                      << "       [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
+                      << "       [--cache-dir <directory>] [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
                       << "         | [--replay-romfs <file>]... ] [--romfs-limit-mib <MiB>]\n";
@@ -267,13 +290,17 @@ int main(int argc, char** argv) {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
             {"--shared-fonts", &options.shared_fonts}, {"--dump-frames", &options.dump_frames},
             {"--save-dir", &options.save_directory}, {"--input-script", &options.input_script},
-            {"--profile-fallback", &options.fallback_profile},
+            {"--profile-fallback", &options.fallback_profile}, {"--cache-dir", &options.cache_directory},
         };
         for (int i = 1; i < argc; ++i) {
             const std::string_view option = argv[i];
             if (option == "--offscreen" && !offscreen) {
                 offscreen = true;
                 options.mode = biwa::graphics::FrameMode::kOffscreen;
+            } else if (option == "--stop-on-frame" && !options.stop_hash && i + 1 < argc) {
+                const auto hash = biwa::ParseHex(argv[++i]);
+                if (!hash || hash->size() != biwa::Sha256Digest{}.size()) return usage();
+                std::ranges::copy(*hash, options.stop_hash.emplace().begin());
             } else if (option == "--frame-limit" && !options.frame_limit && i + 1 < argc) {
                 const std::string_view value = argv[++i];
                 const auto end = value.data() + value.size();
@@ -316,6 +343,7 @@ int main(int argc, char** argv) {
                 *path->second = std::filesystem::path(argv[++i]);
             }
         }
+        if (options.stop_hash && options.dump_frames.empty()) return usage();
         if (!options.replay_romfs.empty() && (!options.romfs.empty() || !options.capture_romfs.empty())) {
             return usage();
         }

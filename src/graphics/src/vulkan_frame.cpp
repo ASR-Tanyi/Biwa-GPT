@@ -23,6 +23,7 @@
 
 #include "biwa/core/file.h"
 #include "blit_spirv.h"
+#include "disk_cache.h"
 #include "position_color_spirv.h"
 #include "vulkan_dispatch.h"
 
@@ -267,6 +268,7 @@ struct ImageAllocation {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::map<ImageViewKey, VkImageView> views;
     std::set<std::pair<std::uint32_t, std::uint32_t>> initialized_slices;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, Sha256Digest> guest_uploads;
     bool initialized = false;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -432,7 +434,8 @@ struct VulkanFrame::Impl {
                     VkAccessFlags before_access, VkAccessFlags after_access,
                     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
                     std::uint32_t levels = 1, std::uint32_t layers = 1) const;
-    void UseImage(ImageAllocation& target, VkImageLayout layout, VkPipelineStageFlags stage, VkAccessFlags access);
+    void UseImage(ImageAllocation& target, VkImageLayout layout, VkPipelineStageFlags stage, VkAccessFlags access,
+                  bool guest_upload = false);
     Status BeginCommands();
     Status EndAndSubmit();
     void CopyVertices(std::size_t vertex_bytes) const;
@@ -476,6 +479,10 @@ struct VulkanFrame::Impl {
     VulkanDispatch vk;
     VkInstance instance = VK_NULL_HANDLE;
     DeviceChoice choice;
+    CacheStats stats;
+    std::optional<DiskCache> cache;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    void SavePipelines();
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -502,6 +509,9 @@ struct VulkanFrame::Impl {
     std::vector<std::byte> previous_dump;
     BufferAllocation vertex_upload;
     BufferAllocation vertex_buffer;
+    // Only shadow read-only GPU buffers. Writable storage always follows the readback path.
+    static constexpr std::size_t kShadowLimit = 16 * 1024 * 1024;
+    std::vector<std::byte> previous_vertices, previous_uniforms;
     BufferAllocation driver_buffer;
     VkDeviceSize driver_stride = 0;
     VkDeviceSize driver_range = 0;
@@ -527,9 +537,88 @@ struct VulkanFrame::Impl {
 #endif
 };
 
+void VulkanFrame::ConfigureCache(const std::filesystem::path& root) {
+    if (!impl_ || impl_->cache || root.empty()) return;
+    auto& self = *impl_;
+    VkPhysicalDeviceIDProperties ids{};
+    ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 details{};
+    details.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    details.pNext = &ids;
+    self.vk.GetPhysicalDeviceProperties2(self.choice.device, &details);
+    const auto& props = details.properties;
+    const std::array versions{props.vendorID, props.deviceID, props.driverVersion, props.apiVersion};
+    Sha256 identity;
+    identity.Update(std::as_bytes(std::span(versions)));
+    identity.Update(std::as_bytes(std::span(ids.deviceUUID)));
+    identity.Update(std::as_bytes(std::span(ids.driverUUID)));
+    identity.Update(std::as_bytes(std::span(props.pipelineCacheUUID)));
+    self.cache.emplace(root, identity.Finish());
+    auto data = self.cache->LoadPipeline();
+    VkPipelineCacheCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCacheHeaderVersionOne header{};
+    if (data.size() >= sizeof(header)) {
+        std::memcpy(&header, data.data(), sizeof(header));
+        if (header.headerSize == sizeof(header) && header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+            header.vendorID == props.vendorID && header.deviceID == props.deviceID &&
+            std::ranges::equal(header.pipelineCacheUUID, props.pipelineCacheUUID)) {
+            info.initialDataSize = data.size();
+            info.pInitialData = data.data();
+            if (self.vk.CreatePipelineCache(self.device, &info, nullptr, &self.pipeline_cache) == VK_SUCCESS) {
+                self.stats.pipeline_loaded = true;
+                return;
+            }
+        }
+    }
+    info.initialDataSize = 0;
+    info.pInitialData = nullptr;
+    if (self.vk.CreatePipelineCache(self.device, &info, nullptr, &self.pipeline_cache) != VK_SUCCESS) {
+        self.pipeline_cache = VK_NULL_HANDLE;
+    }
+}
+
+void VulkanFrame::Impl::SavePipelines() {
+    std::size_t bytes = 0;
+    if (vk.GetPipelineCacheData(device, pipeline_cache, &bytes, nullptr) != VK_SUCCESS ||
+        bytes < sizeof(VkPipelineCacheHeaderVersionOne) || bytes > DiskCache::kPipelineLimit) return;
+    std::vector<std::byte> data(bytes);
+    if (vk.GetPipelineCacheData(device, pipeline_cache, &bytes, data.data()) == VK_SUCCESS) {
+        cache->SavePipeline(std::span(data).first(bytes));
+    }
+}
+
+std::optional<MaxwellShader> VulkanFrame::LoadShader(const Sha256Digest& key) {
+    if (!impl_ || !impl_->cache) return {};
+    auto shader = impl_->cache->LoadShader(key);
+    if (shader) ++impl_->stats.shader_hits;
+    else ++impl_->stats.shader_misses;
+    return shader;
+}
+
+void VulkanFrame::SaveShader(const Sha256Digest& key, const MaxwellShader& shader) {
+    if (impl_ && impl_->cache && !impl_->cache->SaveShader(key, shader)) ++impl_->stats.write_errors;
+}
+
+bool VulkanFrame::LastDumpMatches(const Sha256Digest& hash) const {
+    return impl_ && !impl_->previous_dump.empty() && Sha256Of(impl_->previous_dump) == hash;
+}
+
+CacheStats VulkanFrame::cache_stats() const {
+    return impl_ ? impl_->stats : CacheStats{};
+}
+
 VulkanFrame::Impl::~Impl() {
     if (device) {
         vk.DeviceWaitIdle(device);
+        if (pipeline_cache) {
+            try {
+                SavePipelines();
+            } catch (...) {
+                // Cache I/O and allocation failures must not interrupt teardown.
+            }
+            vk.DestroyPipelineCache(device, pipeline_cache, nullptr);
+        }
         for (const auto& pipeline : pipelines) {
             vk.DestroyPipeline(device, pipeline.handle, nullptr);
         }
@@ -1044,13 +1133,19 @@ Status VulkanFrame::Impl::UploadVolume(std::uint64_t key, FrameExtent extent, st
         image.depth != slices || image.format != format) {
         return Fail(Errc::kInvalidArgument, "Vulkan volume layout changed without releasing its image");
     }
+    const auto digest = Sha256Of(rgba8);
+    const auto prior = image.guest_uploads.find({0, 0});
+    if (prior != image.guest_uploads.end() && prior->second == digest) {
+        stats.image_bytes_reused += rgba8.size();
+        return {};
+    }
     BufferAllocation staging;
     const auto upload = [&]() -> Status {
         BIWA_RETURN_IF_ERROR(CreateBuffer(staging, rgba8.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
         BIWA_RETURN_IF_ERROR(WriteBuffer(staging, rgba8));
         BIWA_RETURN_IF_ERROR(BeginCommands());
-        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, true);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {extent.width, extent.height, slices};
@@ -1058,7 +1153,9 @@ Status VulkanFrame::Impl::UploadVolume(std::uint64_t key, FrameExtent extent, st
         return EndAndSubmit();
     };
     auto result = upload();
-    if (!result) {
+    if (result) {
+        image.guest_uploads[{0, 0}] = digest;
+    } else {
         vk.DeviceWaitIdle(device);
     }
     ReleaseBuffer(staging);
@@ -1082,13 +1179,25 @@ Status VulkanFrame::Impl::UploadCube(std::uint64_t key, FrameExtent extent, Fram
         return std::unexpected(target.error());
     }
     auto& image = *target->image;
+    const auto layer_bytes = rgba8.size() / count;
+    std::vector<Sha256Digest> digests;
+    bool unchanged = true;
+    for (unsigned i = 0; i < count; ++i) {
+        digests.push_back(Sha256Of(rgba8.subspan(i * layer_bytes, layer_bytes)));
+        const auto prior = image.guest_uploads.find({level, first_layer + i});
+        unchanged &= prior != image.guest_uploads.end() && prior->second == digests.back();
+    }
+    if (unchanged) {
+        stats.image_bytes_reused += rgba8.size();
+        return {};
+    }
     BufferAllocation staging;
     const auto upload = [&]() -> Status {
         BIWA_RETURN_IF_ERROR(CreateBuffer(staging, rgba8.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
         BIWA_RETURN_IF_ERROR(WriteBuffer(staging, rgba8));
         BIWA_RETURN_IF_ERROR(BeginCommands());
-        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, true);
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, first_layer, count};
         copy.imageExtent = {width, width, 1};
@@ -1099,6 +1208,7 @@ Status VulkanFrame::Impl::UploadCube(std::uint64_t key, FrameExtent extent, Fram
     if (result) {
         for (unsigned i = 0; i < count; ++i) {
             image.initialized_slices.emplace(level, first_layer + i);
+            image.guest_uploads[{level, first_layer + i}] = digests[i];
         }
     } else {
         vk.DeviceWaitIdle(device);
@@ -1460,7 +1570,7 @@ Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shar
             VK_SHADER_STAGE_COMPUTE_BIT, *module, "main", nullptr};
         const VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
                                                stage, pipeline.layout, VK_NULL_HANDLE, -1};
-        const auto result = vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline.handle);
+        const auto result = vk.CreateComputePipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline.handle);
         vk.DestroyShaderModule(device, *module, nullptr);
         return VkCheck(result, "create Maxwell compute pipeline");
     }();
@@ -1783,6 +1893,7 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
     const bool needs_buffer = driver_buffer.size < bytes;
     if (needs_buffer) {
         ReleaseBuffer(driver_buffer);
+        previous_uniforms.clear();
         BIWA_RETURN_IF_ERROR(CreateBuffer(driver_buffer, std::max<VkDeviceSize>(bytes, 4096),
                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
@@ -1837,7 +1948,14 @@ Status VulkanFrame::Impl::UploadUniforms(std::span<const FrameCommand> work, std
             }
         }
     }
-    return WriteBuffer(driver_buffer, values);
+    if (previous_uniforms == values) {
+        stats.buffer_bytes_reused += values.size();
+        return {};
+    }
+    BIWA_RETURN_IF_ERROR(WriteBuffer(driver_buffer, values));
+    if (values.size() <= kShadowLimit) previous_uniforms = std::move(values);
+    else previous_uniforms.clear();
+    return {};
 }
 
 struct VulkanFrame::Impl::DrawBatch {
@@ -2379,7 +2497,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     info.pDynamicState = &dynamic;
     info.layout = layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    const auto result = vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    const auto result = vk.CreateGraphicsPipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline);
     vk.DestroyShaderModule(device, *frag, nullptr);
     vk.DestroyShaderModule(device, *vert, nullptr);
     BIWA_RETURN_IF_ERROR(VkCheck(result, "vkCreateGraphicsPipelines"));
@@ -2529,7 +2647,11 @@ void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImage
 }
 
 void VulkanFrame::Impl::UseImage(ImageAllocation& target, VkImageLayout layout, VkPipelineStageFlags stage,
-                                 VkAccessFlags access) {
+                                 VkAccessFlags access, bool guest_upload) {
+    constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_MEMORY_WRITE_BIT;
+    if (!guest_upload && (access & writes)) target.guest_uploads.clear();
     Transition(target.image, target.layout, layout, target.stage, stage, target.access, access,
                target.aspect, target.levels, target.layers);
     target.layout = layout;
@@ -3115,7 +3237,7 @@ Result<VkPipeline> VulkanFrame::Impl::BlitPipeline(VkFormat format) {
     info.pDynamicState = &dynamic;
     info.layout = blit_pipeline_layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    auto created = VkCheck(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
+    auto created = VkCheck(vk.CreateGraphicsPipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline),
                            "create shader blit pipeline");
     vk.DestroyShaderModule(device, *fragment, nullptr);
     vk.DestroyShaderModule(device, *vertex, nullptr);
@@ -3379,12 +3501,13 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
     if (prepared.empty()) {
         return {};
     }
-    BIWA_RETURN_IF_ERROR(UploadVertices(vertices));
+    const bool copy_vertices = !draws.empty() && !vertices.empty() &&
+                               !std::ranges::equal(previous_vertices, vertices);
+    if (copy_vertices) BIWA_RETURN_IF_ERROR(UploadVertices(vertices));
+    else if (!draws.empty()) stats.buffer_bytes_reused += vertices.size();
     BIWA_RETURN_IF_ERROR(UploadUniforms(work, draws));
     BIWA_RETURN_IF_ERROR(BeginCommands());
-    if (!draws.empty()) {
-        CopyVertices(vertices.size());
-    }
+    if (copy_vertices) CopyVertices(vertices.size());
     for (std::size_t i = 0; i < prepared.size(); ++i) {
         if (std::holds_alternative<FrameBarrier>(prepared[i])) {
             const VkMemoryBarrier memory_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -3493,6 +3616,10 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
     if (auto submitted = EndAndSubmit(); !submitted) {
         vk.DeviceWaitIdle(device);
         return submitted;
+    }
+    if (copy_vertices) {
+        previous_vertices.clear();
+        if (vertices.size() <= kShadowLimit) previous_vertices.assign(vertices.begin(), vertices.end());
     }
     BIWA_RETURN_IF_ERROR(compute.Readback(writes));
     for (auto* image : written) {

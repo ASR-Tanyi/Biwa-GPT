@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <map>
 #include <tuple>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -49,6 +51,10 @@ class NvnFrame {
     [[nodiscard]] std::size_t frames() const { return frames_; }
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
     [[nodiscard]] const std::optional<Error>& failure() const { return failure_; }
+    void SetCacheDirectory(std::filesystem::path root) { cache_root_ = std::move(root); }
+    CacheStats cache_stats() const { return renderer_ ? renderer_->cache_stats() : CacheStats{}; }
+    void StopOnFrame(std::optional<Sha256Digest> hash) { stop_hash_ = hash; }
+    bool matched_frame() const { return matched_frame_; }
     void SetPlayback(std::vector<ScriptedInput> script, std::size_t frame_limit);
     Status StartWindow(bool fastmem, std::stop_source close);
     void WaitForClose();
@@ -652,6 +658,8 @@ class NvnFrame {
     std::vector<ScriptedInput> script_;
     std::size_t next_input_ = 0;
     std::size_t frame_limit_ = 0;
+    std::optional<Sha256Digest> stop_hash_;
+    bool matched_frame_ = false;
     const FrameMode mode_;
     const FramePipeline pipeline_;
     const std::filesystem::path dump_frames_;
@@ -679,6 +687,7 @@ class NvnFrame {
     std::uint64_t next_window_id_ = 1;
     std::uint64_t last_window_ = 0;
     bool last_window_retired_ = false;
+    std::filesystem::path cache_root_;
     std::optional<VulkanFrame> renderer_;
     std::optional<FramePixels> pixels_;
     std::optional<Error> failure_;

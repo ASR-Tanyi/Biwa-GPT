@@ -14,6 +14,7 @@
 #include <variant>
 
 #include "biwa/core/error.h"
+#include "biwa/core/sha256.h"
 #include "biwa/graphics/maxwell.h"
 #include "biwa/runtime/module.h"
 
@@ -314,6 +315,12 @@ struct FrameDispatch {
 
 using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier, FrameDispatch>;
 
+struct CacheStats {
+    std::uint64_t shader_hits = 0, shader_misses = 0, write_errors = 0;
+    std::uint64_t image_bytes_reused = 0, buffer_bytes_reused = 0;
+    bool pipeline_loaded = false;
+};
+
 class VulkanFrame {
    public:
     static Result<VulkanFrame> Create(FrameMode mode, FrameExtent extent = {},
@@ -325,6 +332,12 @@ class VulkanFrame {
     VulkanFrame(VulkanFrame&&) noexcept;
     VulkanFrame& operator=(VulkanFrame&&) noexcept;
     ~VulkanFrame();
+
+    void ConfigureCache(const std::filesystem::path& root);
+    std::optional<MaxwellShader> LoadShader(const Sha256Digest& key);
+    void SaveShader(const Sha256Digest& key, const MaxwellShader& shader);
+    CacheStats cache_stats() const;
+    bool LastDumpMatches(const Sha256Digest& hash) const;
 
     // Clears the target and waits for the rendering work. Returns a sampled pixel
     // for an offscreen target. A window target presents its swapchain image.
