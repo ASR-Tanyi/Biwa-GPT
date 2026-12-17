@@ -46,6 +46,9 @@ struct FieldSpec {
 struct Table {
     std::array<OpInfo, kOpCount> infos{};
     std::array<std::vector<FieldSpec>, kOpCount> fields{};
+    // One-based index by pattern letter, zero for absent fields. Allocate
+    // outside the stack because some hosts have a small default thread stack.
+    std::vector<std::array<std::uint8_t, 256>> field_index{kOpCount};
     std::array<std::vector<Op>, 4096> buckets{};
 };
 
@@ -73,6 +76,7 @@ Table Build() {
             auto spec = std::ranges::find(fields, c, &FieldSpec::letter);
             if (spec == fields.end()) {
                 fields.push_back({c, {}});
+                table.field_index[i][static_cast<unsigned char>(c)] = static_cast<std::uint8_t>(fields.size());
                 spec = fields.end() - 1;
             }
             // Extend the current run if this bit continues it, or start a new one.
@@ -136,13 +140,13 @@ std::optional<Op> Decode(std::uint32_t word) {
 }
 
 std::uint32_t Field(Op op, std::uint32_t word, char letter) {
-    const std::vector<FieldSpec>& fields = GetTable().fields[static_cast<std::size_t>(op)];
-    const auto spec = std::ranges::find(fields, letter, &FieldSpec::letter);
-    if (spec == fields.end()) {
-        return 0;
-    }
+    const auto& table = GetTable();
+    const auto opcode = static_cast<std::size_t>(op);
+    const auto index = table.field_index[opcode][static_cast<unsigned char>(letter)];
+    if (!index) return 0;
+    const auto& spec = table.fields[opcode][index - 1];
     std::uint32_t value = 0;
-    for (const FieldRun& run : spec->runs) {
+    for (const FieldRun& run : spec.runs) {
         const std::uint32_t bits = (word >> run.shift) & ((1u << run.width) - 1u);
         value = (value << run.width) | bits;
     }

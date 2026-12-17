@@ -4,7 +4,7 @@
 
 #include "biwa/a64/fp.h"
 
-static const BiwaNsoBlock* find_block(const BiwaNsoProgram* program, uint64_t offset) {
+static size_t lower_bound_block(const BiwaNsoProgram* program, uint64_t offset) {
     size_t first = 0;
     size_t end = program->block_count;
     while (first < end) {
@@ -15,6 +15,11 @@ static const BiwaNsoBlock* find_block(const BiwaNsoProgram* program, uint64_t of
             end = mid;
         }
     }
+    return first;
+}
+
+static const BiwaNsoBlock* find_block(const BiwaNsoProgram* program, uint64_t offset) {
+    const size_t first = lower_bound_block(program, offset);
     return first < program->block_count && program->blocks[first].offset == offset ? &program->blocks[first] : NULL;
 }
 
@@ -187,6 +192,9 @@ static BiwaNsoResult run_slice(const BiwaNsoLoadedModule* modules, size_t count,
     const BiwaNsoLoadedModule* active = NULL;
     bool interpreted = false;
     uint64_t fallthrough = 0;
+    // The block table is immutable for the slice. Cache one interval of
+    // absolute guest PCs strictly between compiled sites in a single module.
+    uint64_t gap_begin = 0, gap_end = 0;
     while (cpu->pc != return_pc) {
         if (!biwa_nso_next_block(context)) {
             return BIWA_NSO_BLOCK_LIMIT;
@@ -213,7 +221,19 @@ static BiwaNsoResult run_slice(const BiwaNsoLoadedModule* modules, size_t count,
             interpreted = false;
         }
         context->base = active->base;
-        const BiwaNsoBlock* block = find_block(active->program, cpu->pc - active->base);
+        const BiwaNsoBlock* block = NULL;
+        if (cpu->pc < gap_begin || cpu->pc >= gap_end) {
+            const BiwaNsoProgram* program = active->program;
+            const uint64_t offset = cpu->pc - active->base;
+            const size_t next = lower_bound_block(program, offset);
+            if (next < program->block_count && program->blocks[next].offset == offset) {
+                block = &program->blocks[next];
+            } else {
+                gap_begin = active->base + (next ? program->blocks[next - 1].offset + 1 : 0);
+                const uint64_t end = next < program->block_count ? program->blocks[next].offset : program->text_size;
+                gap_end = active->base + (end < program->text_size ? end : program->text_size);
+            }
+        }
         BiwaNsoResult result;
         if (block && (block->native || block->run)) {
             interpreted = false;

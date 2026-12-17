@@ -46,6 +46,37 @@ bool WriteExclusive(void* state, std::uint64_t address, const void* data, std::s
         address, {static_cast<const std::byte*>(data), size}, *stored);
 }
 
+bool TestFallbackGaps() {
+    // An interpreted loop may branch to either boundary of its gap, to
+    // another module without compiled code, or back to a compiled resume PC.
+    constexpr auto peer = kBase + 0x2000;
+    const BiwaNsoBlock blocks[] = {
+        {0, [](BiwaCpu* cpu, BiwaNsoContext*) {
+            cpu->pc = ++cpu->x[0] == 1 ? kBase + 8 : peer;
+            return BIWA_NSO_OK;
+        }},
+        {16, [](BiwaCpu* cpu, BiwaNsoContext*) {
+            cpu->pc = ++cpu->x[1] == 1 ? kBase + 4 : cpu->x[30];
+            return BIWA_NSO_OK;
+        }, nullptr, true}
+    };
+    const BiwaNsoProgram main{0, 64, blocks, std::size(blocks)}, companion{0, 64};
+    const BiwaNsoLoadedModule modules[]{{&main, kBase}, {&companion, peer}};
+    BiwaCpu cpu{};
+    BiwaNsoContext context{};
+    context.fallback = [](BiwaCpu* cpu, BiwaNsoContext* ctx, bool entry) {
+        ++cpu->x[2];
+        if (entry) ++cpu->x[3];
+        if (cpu->pc == peer && ctx->base == peer) cpu->pc = kBase + 12;
+        else if (cpu->pc == kBase + 4) cpu->pc = kBase;
+        else if (cpu->pc == kBase + 8 || cpu->pc == kBase + 12) cpu->pc += 4;
+        else return BIWA_NSO_MISSING_BLOCK;
+        return BIWA_NSO_OK;
+    };
+    const auto result = biwa_nso_execute_modules(modules, 2, &cpu, &context, UINT64_MAX - 3, 9);
+    return result == BIWA_NSO_OK && cpu.x[0] == 2 && cpu.x[1] == 2 && cpu.x[2] == 5 && cpu.x[3] == 4;
+}
+
 bool TestPermissions() {
     GuestMemory guest;
     const std::array data{std::byte{3}, std::byte{4}};
@@ -290,6 +321,13 @@ bool TestBoot(const std::filesystem::path& path) {
         std::cerr << "Guest GetInfo must resume interpreted code with the same heap capacity as compiled code\n";
         return false;
     }
+    std::ostringstream profile;
+    biwa::runtime::BootOptions options{.base = kBase};
+    options.collect_coverage = false;
+    options.fallback_profile = &profile;
+    const auto sampled = biwa::runtime::BootNso(path, biwa_nso_program, options);
+    if (!sampled || !sampled->coverage.empty() || sampled->interpreted_instructions != 9 ||
+        profile.str() != "# interpreted 9 stride 4093\n") return false;
     const auto limited = biwa::runtime::BootNso(path, biwa_nso_program, {.base = kBase, .max_blocks = 1});
     if (!limited || limited->result != BIWA_NSO_BLOCK_LIMIT || limited->initializers_completed != 1 ||
         limited->cpu.pc != kBase) {
@@ -1201,7 +1239,7 @@ int main(int argc, char** argv) {
     if (argc != 4) {
         return 1;
     }
-    return TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
+    return TestFallbackGaps() && TestPermissions() && TestPairFaults() && TestExclusives() && TestImage(argv[1]) && TestBoot(argv[1]) &&
            TestMemorySvcs(argv[1]) && TestDebugString(argv[1]) &&
            TestInvalidBss(argv[1], argv[3]) && TestImports(argv[1], argv[3]) &&
            TestInterposition(argv[1], argv[2], argv[3]) &&

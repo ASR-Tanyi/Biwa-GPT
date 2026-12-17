@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "biwa/runtime/mem_access.h"
+#include "checked_memory.h"
 
 #include <array>
 #include <cstddef>
@@ -262,12 +263,16 @@ extern "C" BiwaNsoResult biwa_nso_load_store(BiwaCpu* cpu, BiwaNsoContext* conte
     if (!op) {
         return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
     }
+    return biwa::runtime::CheckedLoadStore(cpu, context, word, *op);
+}
+
+BiwaNsoResult biwa::runtime::CheckedLoadStore(BiwaCpu* cpu, BiwaNsoContext* context, std::uint32_t word, a64::Op op) {
     CheckedMemoryBackend backend{{cpu}, *context};
-    const auto ordered = biwa::a64::ClassifyOrderedMemory(*op);
+    const auto ordered = biwa::a64::ClassifyOrderedMemory(op);
     if (ordered != OrderedMemoryForm::kOther) {
         return backend.ExecuteOrdered(ordered, word);
     }
-    if (biwa::a64::LowerMemory(backend, *op, word, cpu->pc) != biwa::a64::Lowered::kDone) {
+    if (biwa::a64::LowerMemory(backend, op, word, cpu->pc) != biwa::a64::Lowered::kDone) {
         return BIWA_NSO_UNSUPPORTED_INSTRUCTION;
     }
     return backend.result;

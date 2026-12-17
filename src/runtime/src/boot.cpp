@@ -24,6 +24,7 @@
 #include "biwa/a64/lowering.h"
 #include "biwa/lift/module.h"
 #include "biwa/nx/storage.h"
+#include "checked_memory.h"
 #include "horizon_result.h"
 #include "ipc.h"
 #include "trace.h"
@@ -662,7 +663,7 @@ BiwaNsoResult StepChecked(BiwaCpu& cpu, BiwaNsoContext& context, std::uint32_t w
         return biwa_nso_svc(&cpu, &context, static_cast<std::uint16_t>(a64::Field(*op, word, 'i')));
     }
     if (a64::IsCheckedMemory(*op)) {
-        const auto result = biwa_nso_load_store(&cpu, &context, word);
+        const auto result = CheckedLoadStore(&cpu, &context, word, *op);
         if (result == BIWA_NSO_OK) {
             cpu.pc += 4;
         }
