@@ -278,3 +278,14 @@ To measure a cold run, add `--cache-dir <new-directory>`. Reuse that directory f
 The cache namespace includes the Biwa version, translator and renderer source hashes, device and driver UUIDs, driver version and Vulkan pipeline cache UUID. Shader records include the stage metadata, linked interface and specialization inputs. Interrupted writes leave existing records intact. Failed reads fall back to translation or an empty pipeline cache. Shader hit and miss counts exclude in-memory hits. A loaded pipeline blob means Vulkan accepted the initial data. Drivers may return only a header and do their own caching. The player also reports skipped buffer and image upload bytes. Upload reuse does not require a disk cache.
 
 With the pinned full RomFS, the first headless Fastmem launch on a fresh save root created and committed `save.meta`. A second process using the same `--save-dir` opened and read the file before the next write and commit. This verifies initial metadata persistence. Testing a gameplay save requires progressing to an actual save point and loading that slot on a later launch.
+
+### Full RomFS benchmark reference
+
+On Linux x64 with Lavapipe, the pinned game at Biwa `b93a2f9` reached the same dungeon fade image in Checked and Fastmem. The PPM SHA-256 was `316b742de6a6989579db0a239f78685a1310c19736673f3ba525483dd9a5c613`. The two isolated Fastmem runs used two Lavapipe workers, an existing Mesa driver cache, the same saved metadata and neutral input through the endpoint. Both enabled frame dumping, strict IPC and fallback sampling.
+
+| Biwa disk cache | Presents | Interpreted instructions | Shader hits / misses | Elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 524 | 259,466,237 | 0 / 72 | 170.0 s |
+| Reused | 527 | 258,705,783 | 72 / 0 | 177.3 s |
+
+These single runs verify cache reuse and matching output. They do not establish a cache speedup. This Lavapipe version returned only the 32-byte Vulkan pipeline header. A desktop driver may store more data. The Checked validation run reached the same image at present 421 under concurrent load.

@@ -1939,10 +1939,11 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
     const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs,
-    std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask, std::uint32_t vertex_output_slots) {
+    std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask, std::uint32_t vertex_output_slots,
+    bool export_color) {
     Sha256 key;
     key.Update(std::as_bytes(std::span(source.digest)));
-    const std::array layout{static_cast<unsigned>(source.code_size), unsigned(source.compute.has_value())};
+    const std::array layout{static_cast<unsigned>(source.code_size), unsigned(source.compute.has_value()), unsigned(export_color)};
     key.Update(std::as_bytes(std::span(layout)));
     key.Update(std::as_bytes(std::span(formats)));
     key.Update(std::as_bytes(std::span(inputs)));
@@ -1968,7 +1969,7 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     if (!result) {
         auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
                                          : TranslateMaxwell(code, constants, inputs, selectors,
-                                                            enabled_attrib_mask, vertex_output_slots);
+                                                            enabled_attrib_mask, vertex_output_slots, export_color);
         if (!translated) return std::unexpected(std::move(translated).error());
         if (!cache_root_.empty()) renderer_->SaveShader(digest, *translated);
         result = std::move(*translated);
@@ -3991,7 +3992,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
                                                    selectors.first(i == 0 ? selected : 0),
                                                    i == 0 ? submitted.layout.EnabledAttribMask() : 0,
-                                                   i == 1 && submitted.shaders[0] ? submitted.shaders[0]->varying_slots : UINT32_MAX);
+                                                   i == 1 && submitted.shaders[0] ? submitted.shaders[0]->varying_slots : UINT32_MAX,
+                                                   i != 1 || color.has_value());
                         if (!shader) {
                             // Fingerprint the code without control data or pool-dependent padding.
                             const auto& source = *draw.shaders[i];

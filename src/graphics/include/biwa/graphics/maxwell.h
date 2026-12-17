@@ -137,7 +137,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        VertexClasses inputs = kPositionInput,
                                        std::span<const MaxwellSelector> selectors = {},
                                        std::optional<std::uint16_t> enabled_attrib_mask = {},
-                                       std::uint32_t vertex_output_slots = UINT32_MAX);
+                                       std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true);
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

@@ -390,6 +390,17 @@ bool CheckSampled(const char* dump) {
         std::cerr << shader.error() << '\n';
         return false;
     }
+    const auto depth = TranslateMaxwell(image, {}, {}, {}, {}, UINT32_MAX, false);
+    const auto has_output = [](std::span<const std::uint32_t> words) {
+        for (std::size_t i = 5; i < words.size(); i += words[i] >> 16) {
+            const auto size = words[i] >> 16;
+            if (!size || size > words.size() - i) return false;
+            if ((words[i] & 0xffff) == 59 && size >= 4 && words[i + 3] == 3) return true; // OpVariable Output
+        }
+        return false;
+    };
+    if (!depth || !has_output(shader->spirv) || has_output(depth->spirv) || !HasOpcode(depth->spirv, 252) ||
+        depth->graphics_storage != shader->graphics_storage || depth->sampled_2d != shader->sampled_2d) return false;
     const auto saved = code;
     code[3] = 0xdf4800840047ff08;  // TXQ levels before the first sample
     code[5] = 0x0103f8000007f006;
