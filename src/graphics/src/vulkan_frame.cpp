@@ -317,6 +317,11 @@ struct DrawTextureLayout {
 };
 
 struct PreparedDraw {
+    struct Snapshot {
+        ImageAllocation* image = nullptr;
+        VkPipelineStageFlags stages = 0;
+    };
+    Snapshot color, depth;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet textures = VK_NULL_HANDLE;
@@ -426,11 +431,12 @@ struct VulkanFrame::Impl {
     Status UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
     struct DrawBatch;
     Result<std::vector<PreparedDraw>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format,
-        DrawBatch& batch, ImageAllocation* target, const std::set<ImageAllocation*>& written,
+        DrawBatch& batch, ImageAllocation* target, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written,
         const ComputeBatch& compute, std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
     Result<const DrawTextureLayout*> DrawLayout(const FrameDraw& draw);
     Result<VkDescriptorSet> PrepareSampled(const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch,
-        ImageAllocation* target, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
+        ImageAllocation* target, ImageAllocation* depth, bool clear, bool prior_draw, PreparedDraw& prepared,
+        const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
         std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
     Status UploadSampled(ImageAllocation& image, const FrameSampledTexture& binding, bool base_written,
                          const std::set<std::pair<std::uint32_t, std::uint32_t>>* slices_written);
@@ -1856,6 +1862,7 @@ struct VulkanFrame::Impl::DrawBatch {
         for (const auto& [key, sampler] : samplers) {
             owner.vk.DestroySampler(owner.device, sampler, nullptr);
         }
+        for (auto& [target, snapshot] : snapshots) owner.ReleaseImage(snapshot);
     }
 
     Status Prepare(std::span<const FrameDraw> draws) {
@@ -1887,6 +1894,7 @@ struct VulkanFrame::Impl::DrawBatch {
     using SamplerKey = std::tuple<std::uint8_t, std::uint8_t, std::array<std::uint8_t, 3>,
                                   float, float, float, float, VkBorderColor>;
     std::map<SamplerKey, VkSampler> samplers;
+    std::map<ImageAllocation*, ImageAllocation> snapshots;
 };
 
 Result<const DrawTextureLayout*> VulkanFrame::Impl::DrawLayout(const FrameDraw& draw) {
@@ -2023,6 +2031,7 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
 
 Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
     const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch, ImageAllocation* target,
+    ImageAllocation* depth, bool clear, bool prior_draw, PreparedDraw& prepared,
     const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
     std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
     constexpr std::array wrap{VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
@@ -2081,8 +2090,9 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 return std::unexpected(allocation.error());
             }
             auto& image = *allocation->image;
-            if (&image == target) {
-                return Fail(Errc::kUnsupported, "graphics draw samples its active color attachment");
+            const bool feedback = &image == target || &image == depth;
+            if (feedback && (cube || bound.layer || bound.first_level || bound.level_count != 1)) {
+                return Fail(Errc::kUnsupported, "attachment feedback requires a 2D view of layer and level zero");
             }
             if (bound.layer >= image.layers || bound.layer_count > image.layers - bound.layer ||
                 bound.first_level >= image.levels || !bound.level_count ||
@@ -2105,7 +2115,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             }
             if (bound.depth) {
                 if (bound.layer || bound.first_level || bound.level_count != 1 ||
-                    (!image.initialized && !written.contains(&image))) {
+                    (!image.initialized && !written.contains(&image) && !(feedback && prior_draw))) {
                     return Fail(Errc::kUnsupported, "depth sample requires initialized depth at level and layer zero");
                 }
             } else {
@@ -2113,12 +2123,26 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 auto source = bound;
                 for (unsigned layer = 0; layer < bound.layer_count; ++layer) {
                     source.layer = bound.layer + layer;
-                    BIWA_RETURN_IF_ERROR(UploadSampled(image, source, written.contains(&image),
+                    BIWA_RETURN_IF_ERROR(UploadSampled(image, source, written.contains(&image) || (feedback && (clear || prior_draw)),
                         prior != compute.written_slices.end() ? &prior->second : nullptr));
                 }
             }
             const auto type = cube ? VK_IMAGE_VIEW_TYPE_CUBE : shadow ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            const auto view = View(image, {format, bound.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+            const auto stages = stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            auto* sampled = &image;
+            if (feedback) {
+                // All descriptors for this draw see the same pre-draw contents.
+                // The next feedback draw reuses the allocation after a read barrier.
+                const auto [it, inserted] = batch.snapshots.try_emplace(&image);
+                sampled = &it->second;
+                if (inserted) BIWA_RETURN_IF_ERROR(CreateTargetImage(*sampled, bound.extent, base));
+                auto& snapshot = bound.depth ? prepared.depth : prepared.color;
+                snapshot.image = sampled;
+                snapshot.stages |= stages;
+            } else {
+                sample_uses[sampled] |= stages;
+            }
+            const auto view = View(*sampled, {format, bound.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
                 bound.first_level, bound.level_count, bound.layer, bound.layer_count, type, bound.swizzle, true});
             if (!view) {
                 return std::unexpected(view.error());
@@ -2168,7 +2192,6 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             descriptors[index] = {cached->second, *view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, index, 0, 1,
                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &descriptors[index], nullptr, nullptr});
-            sample_uses[&image] |= stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         }
     }
     vk.UpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -2177,7 +2200,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
 
 Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
     std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format, DrawBatch& batch,
-    ImageAllocation* target, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
+    ImageAllocation* target, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
     std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
     std::vector<PreparedDraw> prepared;
     if (draws.empty()) {
@@ -2206,7 +2229,8 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         PreparedDraw result{};
         result.layout = *resources ? (*resources)->pipeline : pipeline_layout;
         if (*resources) {
-            const auto set = PrepareSampled(draw, **resources, batch, target, written, compute, sample_uses);
+            const auto set = PrepareSampled(draw, **resources, batch, target, depth, clear, !prepared.empty(),
+                                            result, written, compute, sample_uses);
             if (!set) {
                 return std::unexpected(set.error());
             }
@@ -3302,7 +3326,6 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 return std::unexpected(target.error());
             }
             depth = *target;
-            written.insert(depth->image);
         }
         BIWA_RETURN_IF_ERROR(ValidateDraws(pass.extent, depth.has_value(), vertices, pass_draws));
         FrameAttachment target{nullptr, VK_NULL_HANDLE, {pass.extent.width, pass.extent.height}};
@@ -3315,13 +3338,12 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         }
         std::map<ImageAllocation*, VkPipelineStageFlags> sample_uses;
         auto draw_pipelines = PrepareDraws(pass_draws, view_format, depth ? kDepthFormat : VK_FORMAT_UNDEFINED,
-                                          graphics, target.image, written, compute, sample_uses);
+                                          graphics, target.image, depth ? depth->image : nullptr, pass.clear.has_value(),
+                                          written, compute, sample_uses);
         if (!draw_pipelines) {
             return std::unexpected(draw_pipelines.error());
         }
-        if (depth && sample_uses.contains(depth->image)) {
-            return Fail(Errc::kUnsupported, "graphics draw samples its active depth attachment");
-        }
+        if (depth) written.insert(depth->image);
         const bool preserve_contents = target.image && (target.image->initialized || written.contains(target.image));
         if (target.image) {
             written.insert(target.image);
@@ -3382,18 +3404,46 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             for (const auto& [source, stages] : pass.sample_uses) {
                 UseImage(*source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages, VK_ACCESS_SHADER_READ_BIT);
             }
-            // Load prior output whenever this pass starts without a clear. An untouched image
-            // has undefined contents and uses a discard load instead.
-            if (pass.target.image) {
-                UseImage(*pass.target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-            }
-            const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
-            RecordDraws(pass.target, depth ? &*depth : nullptr, desc.clear, draws.subspan(desc.first_draw, desc.draw_count),
-                        pass.pipelines, desc.first_draw, !pass.preserve_contents);
-            // Make fragment atomics visible to subsequent passes and dispatches.
             const auto pass_draws = draws.subspan(desc.first_draw, desc.draw_count);
+            const auto pipelines = std::span(pass.pipelines);
+            auto clear = desc.clear;
+            bool discard = !pass.preserve_contents;
+            std::size_t first = 0;
+            const auto render_until = [&](std::size_t end) {
+                if (pass.target.image) {
+                    UseImage(*pass.target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+                }
+                const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
+                RecordDraws(pass.target, depth ? &*depth : nullptr, clear, pass_draws.subspan(first, end - first),
+                            pipelines.subspan(first, end - first), desc.first_draw + first, discard);
+                clear.reset();
+                discard = false;
+                first = end;
+            };
+            const auto copy_attachment = [&](ImageAllocation& source, PreparedDraw::Snapshot use, VkImageAspectFlags aspect) {
+                auto& snapshot = *use.image;
+                UseImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_ACCESS_TRANSFER_READ_BIT);
+                UseImage(snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_ACCESS_TRANSFER_WRITE_BIT);
+                const VkImageSubresourceLayers layer{aspect, 0, 0, 1};
+                const VkImageCopy region{layer, {}, layer, {}, {source.extent.width, source.extent.height, 1}};
+                vk.CmdCopyImage(commands, source.image, source.layout, snapshot.image, snapshot.layout, 1, &region);
+                UseImage(snapshot, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, use.stages, VK_ACCESS_SHADER_READ_BIT);
+            };
+            for (std::size_t index = 0; index < pipelines.size(); ++index) {
+                const auto& draw = pipelines[index];
+                if (!draw.color.image && !draw.depth.image) continue;
+                // Complete preceding draws (or just the initial clear) before
+                // reading either attachment. Resume rendering with LOAD afterwards.
+                if (index != first || clear) render_until(index);
+                if (draw.color.image) copy_attachment(*pass.target.image, draw.color, VK_IMAGE_ASPECT_COLOR_BIT);
+                if (draw.depth.image) copy_attachment(*pass.depth->image, draw.depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+            }
+            render_until(pipelines.size());
+            // Make fragment atomics visible to subsequent passes and dispatches.
             if (!compute.dirty_ranges.empty() && std::ranges::any_of(pass_draws, [](const FrameDraw& draw) {
                     return std::ranges::any_of(draw.shaders, [](const auto& s) { return s && s->graphics_storage.any(); });
                 })) {

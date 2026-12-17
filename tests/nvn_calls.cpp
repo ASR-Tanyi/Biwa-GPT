@@ -1144,6 +1144,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool sparse = false;
     unsigned first_vertex = 0;
     bool indexed_draw = false;
+    bool repeat_draw = false;
+    std::uint64_t active_depth = 0;
     unsigned attrib_count = 8;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
@@ -1159,7 +1161,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers}) ||
             (clear_gpu && !call("nvnCommandBufferBindProgram", {kCommand, program, 2})) ||
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
-            !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, 0, 0}) ||
+            !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, active_depth, 0}) ||
             !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
             !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
@@ -1193,6 +1195,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (clear_gpu && !sparse && !(indexed_draw
                 ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
                 : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
+            (repeat_draw && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
             (sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
@@ -1219,6 +1222,21 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // Read the active color target twice in one pass. The first draw sees
+    // the clear (32 red), the second sees the first draw (96 red).
+    auto feedback = biwa::test::kSampledFragment;
+    feedback.code[5] = 0x0883e80000070000; // FADD32I.FTZ R0, R0, 0.25
+    feedback.code[6] = 0xe30000000007000f;
+    repeat_draw = true;
+    if (!call("nvnTexturePoolRegisterTexture", {descriptors, 257, kTexture, 0}) ||
+        !write_stage(fragment, feedback.header, feedback.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{160, 0, 0, 255} ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0})) {
+        std::cerr << "Color attachment feedback missed the clear or preceding draw\n";
+        return false;
+    }
+    repeat_draw = false;
     // In the 8x8 mip only the lower right BC1 block is blue. A signed
     // offset of (+4, -1) moves (.25, .75) into that block.
     constexpr auto offset_code = std::to_array<std::uint64_t>({
@@ -1623,9 +1641,9 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
         !call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
         !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
-        !call("nvnTextureBuilderSetSize2D", {texture_builder, 8, 8}) ||
+        !call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 32}) ||
         !call("nvnTextureBuilderSetFormat", {texture_builder, 0x35}) ||
-        !call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x2000}) ||
+        !call("nvnTextureBuilderSetStorage", {texture_builder, shader_pool, 0x3000}) ||
         !call("nvnTextureInitialize", {shadow, texture_builder}) || !cpu.x[0] ||
         !call("nvnTexturePoolRegisterTexture", {descriptors, 256, shadow, 0}) ||
         !call("nvnSamplerBuilderSetMinMagFilter", {sampler_builder, 0, 0}) ||
@@ -1646,6 +1664,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     const auto recorded = cpu.x[0];
+    active_depth = shadow;
     if (!Write(&memory, data + 0xc0, &recorded, sizeof(recorded)) ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data + 0xc0}) || !run(256, true) ||
         !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
@@ -1661,6 +1680,12 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
         !run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255}) {
         std::cerr << "Fragment depth read mismatch\n";
+        return false;
+    }
+    active_depth = 0;
+    if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255} ||
+        !call("nvnTextureFinalize", {shadow})) {
+        std::cerr << "Depth did not survive attachment feedback\n";
         return false;
     }
     // A shader that ignores location 10 must still reject broken enabled bindings.

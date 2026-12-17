@@ -120,12 +120,16 @@ If the shader pair fails to link, `a[0x9c] (1.w)` identifies the W component of 
 
 #### Full RomFS replay checkpoint
 
-Checked and Fastmem present the animated loading icon. The first recognizable 3D scene remains unverified. Two different shader pairs exercise independent default-value rules.
+Checked and Fastmem both presented the first recognizable 3D dungeon room on Linux x64 with Mesa lavapipe at `36800e1`. Both runs used the pinned ExeFS and full RomFS with `--offscreen --strict-ipc --ephemeral-save --trace <file> --dump-frames <directory>`. Fastmem also used `--fastmem`. Align the captures by the room fade because the animated loading icon can last a different number of frames.
+
+Fastmem frames 904–963 and Checked frames 1002–1061 matched byte for byte across 60 consecutive PPM files. Fastmem 963 and Checked 1061 both had SHA-256 `f42aadf641a5001f7ceeccc973bc3e3dca9eed6c385bbdfb756a9790c8edd66d`. The frame shows a lit doorway, carved wall panels and a foreground pillar. The scene appears vertically inverted, and its nonblack bounds occupy the upper-left 1280 × 720 of the 1920 × 1080 image. Both runs were stopped after verification. Further gameplay and visual accuracy remain unverified.
+
+The following shader pairs exercise independent default-value rules.
 
 - Vertex `f1cae13d7a5b8c4a` with fragment `f164f5cd08cb1346` uses a ten-entry attribute bind inherited via `CallCommands`. Mask `0x0241` enables 0, 6 and 9. The vertex `ALD` at `+0xdf8` defaults slot 10 (`0x0400`), whose XYZ components modulate sampled RGB in the fragment stage.
 - The stage linker pairs vertex `5ede9fcede6e4653` and fragment `b5459c20afd2c29d` (mask `0x02c3`). The vertex program writes `1.xyz` only. Fragment `IPA` at `+0x188` reads `1.w` and feeds matrix multiply-adds. UBO 1 offsets `0x2ac`, `0x2bc`, `0x2cc` and `0x2dc` are all nonzero in both modes. Scanning every instruction bundle before branch specialization finds 51 direct scalar stores. The only stores to location 1 are at `+0x1198`, `+0x11b0` and `+0x11c8` for X, Y and Z respectively. The generic mask at SPH byte offset `0x36` is `0x0fff6b36f773`, matching the stores. Its location 1 nibble is `0x7`. Both pairs use the vertex entry initializer for W.
 
-The next particle draws use vertex programs `6e6b360a079f3913` and `ed018e3452a030e0` from `Common.ptcl`. Both modes reached the following pair after 68 draws with initialized components, zero folded components and three draws with disabled vertex reads. The next vertex program, `c3ebc1b487e064fa`, has generic mask `0x7773ff7f` and stores `5.xyz` at `+0x1e50`, `+0x1e90` and `+0x1ea8`. Fragment `99a0803ef7d4e9b3` reads `5.w` at `+0xf8` from `a[0xdc]`. The pair links with one initialized component.
+The next particle draws use vertex programs `6e6b360a079f3913` and `ed018e3452a030e0` from `Common.ptcl`. Both modes reached the following pair after 68 draws with initialized components, zero folded components and three draws with disabled vertex reads. The next vertex program, `c3ebc1b487e064fa`, has generic mask `0x7773ff7f` and stores `5.xyz` at `+0x1e50`, `+0x1e90` and `+0x1ea8`. Fragment `99a0803ef7d4e9b3` reads `5.w` at `+0xf8` from `a[0xdc]`. The pair links with one initialized component. Both modes reached 74 draws with initialized components, zero folded components and three draws with disabled vertex reads at the attachment feedback checkpoint. Supporting color and depth reads from the active render targets then allowed presentation of the room.
 
 ### Override the shared fonts
 
