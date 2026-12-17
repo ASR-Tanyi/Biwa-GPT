@@ -115,6 +115,43 @@ bool CheckTrig(const char* dump) {
         std::cerr << shader.error() << '\n';
         return false;
     }
+    // An old reduction survives only where the guarded MOV did not execute.
+    auto guarded = std::to_array<std::uint64_t>({
+        0, program[1], program[2], program[3],
+        0, program[5], 0x5c98078000400005, 0x5c98078000470006, // @P0 MOV R5, R4 then independent MOV
+        0, 0xe24000000080000f, 0x5c98078000470005, 0xeedc200000070005, // @P0 BRA to STG, MOV R5, R4, STG
+        0, 0xe30000000007000f, 0, 0,
+    });
+    const auto check_guard = [&] {
+        return TranslateMaxwellCompute(std::as_bytes(std::span(guarded)), biwa::test::kResourcesLayout, {});
+    };
+    if (!check_guard()) return false;
+    guarded[9] ^= 8ull << 16; // Opposite predicate can expose the intermediate.
+    if (check_guard()) return false;
+    guarded[9] ^= 8ull << 16;
+    guarded[7] = 0x5bb283800ff70407; // FSETP redefines P0.
+    if (check_guard()) return false;
+    guarded[7] = program[5]; // A new reduction invalidates the overwrite.
+    if (check_guard()) return false;
+    guarded[7] = 0x5c98078000470006;
+    guarded[6] = 0x7a0400000000ff05; // @P0 overwrites only the low half.
+    if (check_guard()) return false;
+    guarded[6] = 0xe24000000081000f; // @P1 skips the guarded MOV.
+    guarded[7] = 0x5c98078000400005;
+    if (check_guard()) return false;
+    guarded[6] = 0x5c98078000480005; // @!P0 MOV R5, R4
+    guarded[7] = 0x0400000020000405; // @P0 LOP32I.AND R5, R4, 2
+    guarded[9] = 0xeedc200000070005; // Both arms overwrote R5 before this store.
+    if (!check_guard()) return false;
+    guarded[7] |= 8ull << 16; // Both writes now require !P0.
+    if (check_guard()) return false;
+    code[5] &= ~(15ull << 16); // @P0 RRO
+    code[6] &= ~(15ull << 16); // @P0 COS
+    code[7] &= ~(15ull << 16); // @P0 SIN
+    if (!translate()) return false;
+    code[7] |= 8ull << 16; // @!P0 SIN cannot rely on @P0 RRO.
+    if (translate()) return false;
+    code = program;
     code[5] |= 1ull << 39; // RRO.EX2 cannot feed COS.
     if (translate()) return false;
     code = program;

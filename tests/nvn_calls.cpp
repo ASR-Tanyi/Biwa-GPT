@@ -2240,14 +2240,26 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         std::cerr << "Optional cube must sample zero for an omitted descriptor\n";
         return false;
     }
-    cpu = {};
-    cpu.pc = Resolve(memory, context, lookup, "nvnQueueSubmitCommands");
-    const auto submit = Slot(context, cpu.pc);
-    cpu.x[0] = kQueue;
-    cpu.x[1] = 1;
-    cpu.x[2] = data;
-    return submit && submit(&cpu, &context) == BIWA_NSO_HOST_CALLBACK_FAILED && nvn.failure() &&
-           nvn.failure()->message().find("unsupported texture/sampler handle") != std::string::npos;
+    const auto rejected = [&](std::string_view reason) {
+        cpu = {};
+        cpu.pc = Resolve(memory, context, lookup, "nvnQueueSubmitCommands");
+        const auto submit = Slot(context, cpu.pc);
+        cpu.x[0] = kQueue;
+        cpu.x[1] = 1;
+        cpu.x[2] = data;
+        return submit && submit(&cpu, &context) == BIWA_NSO_HOST_CALLBACK_FAILED && nvn.failure() &&
+               nvn.failure()->message().find(reason) != std::string::npos;
+    };
+    if (!rejected("unsupported texture/sampler handle")) return false;
+
+    // A COS with no matching RRO must fail with the code fingerprint, launch layout and PC.
+    constexpr std::array<std::uint64_t, 4> invalid{0, 0x508000000007ff02, 0xe30000000007000f, 0};
+    header[0x704 / 4] = 0x100 + sizeof(invalid);
+    return Write(&memory, kShaderStorage + 0x100, invalid.data(), sizeof(invalid)) &&
+           Write(&memory, control, header.data(), sizeof(header)) &&
+           call("nvnProgramSetShaders", {program, 1, args}) && cpu.x[0] && record(false) &&
+           rejected("compute code 0x20 bytes, SHA-256 7ca8845b84219cc6, local 1x1x1, shared 0 bytes)") &&
+           nvn.failure()->message().find("unmatched range reduction at +0x8") != std::string::npos;
 }
 
 }  // namespace

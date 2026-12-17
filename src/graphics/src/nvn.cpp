@@ -3674,7 +3674,14 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 std::ranges::transform(dispatch->images, formats.begin(), &ComputeImage::format);
                 auto shader = CachedShader(*dispatch->shader, formats);
                 if (!shader) {
-                    failure_ = std::move(shader.error()).WithContext("nvnQueueSubmitCommands");
+                    const auto& source = *dispatch->shader;
+                    const auto hash = Sha256Of(std::span(source.image).first(source.code_size));
+                    auto detail = std::format("nvnQueueSubmitCommands (compute code {:#x} bytes, SHA-256 ", source.code_size);
+                    for (auto byte : std::span(hash).first<8>()) detail += std::format("{:02x}", byte);
+                    const auto& size = source.compute->local_size;
+                    detail += std::format(", local {}x{}x{}, shared {} bytes)", size[0], size[1], size[2],
+                                          source.compute->shared_bytes);
+                    failure_ = std::move(shader.error()).WithContext(detail);
                     return BIWA_NSO_HOST_CALLBACK_FAILED;
                 }
                 FrameDispatch job{.groups = dispatch->groups, .shader = *shader};

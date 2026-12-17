@@ -2024,27 +2024,34 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
         Registers angle, exponent, ordinary, low, high;
         Registers Reduced() const { return angle | exponent | low | high; }
     };
-    std::map<Pc, Ranges> reduced_at;
-    reduced_at[kEntry].ordinary.set();
+    // Track both polarities of each predicate and the unconditional union.
+    // This is bounded even in loops and does not enumerate predicate combinations.
+    using RangeFacts = std::array<Ranges, kNever + 1>;
+    constexpr std::array fields{&Ranges::angle, &Ranges::exponent, &Ranges::ordinary, &Ranges::low, &Ranges::high};
+    std::map<Pc, RangeFacts> reduced_at;
+    for (auto& state : reduced_at[kEntry]) state.ordinary.set();
     std::map<Pc, Origins> incoming{{kEntry, {}}};
     std::vector<Pc> pending{kEntry};
     while (!pending.empty()) {
         const auto entry = pending.back();
         pending.pop_back();
         auto origins = incoming.at(entry);
-        auto reduced = reduced_at[entry];
+        auto facts = reduced_at[entry];
         std::array<GuardedOrigin, 256> guarded{};
-        const auto forward = [&](Pc next) {
+        const auto forward = [&](Pc next, unsigned condition = kAlways) {
             if (next == kExit) {
                 return;
             }
             const auto [it, inserted] = incoming.try_emplace(next, origins);
             auto& possible = reduced_at[next];
             bool changed = inserted;
-            for (auto member : {&Ranges::angle, &Ranges::exponent, &Ranges::ordinary, &Ranges::low, &Ranges::high}) {
-                auto& prior = possible.*member;
-                changed |= ((reduced.*member) & ~prior).any();
-                prior |= reduced.*member;
+            for (unsigned i = 0; i < kNever; ++i) {
+                for (auto field : fields) {
+                    auto& prior = possible[i].*field;
+                    const auto incoming_bits = (facts[i].*field) & (facts[condition].*field);
+                    changed |= (incoming_bits & ~prior).any();
+                    prior |= incoming_bits;
+                }
             }
             if (!inserted) {
                 for (unsigned reg = 0; reg < kZeroRegister; ++reg) {
@@ -2061,6 +2068,7 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
         for (auto pc = entry;;) {
             const auto& node = graph.instructions.at(pc);
             const auto pred = Predicate(node.word);
+            auto& reduced = facts[pred];
             if (node.flow == Flow::kJump || node.flow == Flow::kExit || node.flow == Flow::kIndirect) {
                 if (node.flow == Flow::kExit && stage_ == ShaderStage::kFragment && (reduced.Reduced() & Registers{15}).any()) {
                     return Fail(Errc::kUnsupported, "Maxwell fragment exports an RRO intermediate");
@@ -2073,7 +2081,7 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
                         forward(successor);
                     }
                 } else {
-                    forward(node.taken);
+                    forward(node.taken, pred);
                 }
                 if (pred != kAlways) {
                     forward(node.next);
@@ -2130,16 +2138,23 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
                         if (keep_low) reduced.low.set(reg);
                         if (keep_high) reduced.high.set(reg);
                     }
-                    if (pred == kAlways) {
-                        if (!keep_low) reduced.low.reset(reg);
-                        if (!keep_high) reduced.high.reset(reg);
-                        reduced.ordinary.reset(reg);
-                        reduced.angle.reset(reg);
-                        reduced.exponent.reset(reg);
+                    if (!keep_low) reduced.low.reset(reg);
+                    if (!keep_high) reduced.high.reset(reg);
+                    const bool reduction = IsReduction(word);
+                    reduced.ordinary.set(reg, !reduction);
+                    reduced.angle.set(reg, reduction && !(word & Field(39, 1)));
+                    reduced.exponent.set(reg, reduction && (word & Field(39, 1)));
+                    // Other guards see the new definition plus any older value
+                    // that can survive on the opposite arm. Complementary full
+                    // writes therefore kill a stale RRO even before a join.
+                    for (unsigned i = 0; i < kNever; ++i) {
+                        if (i == pred || i == (pred ^ 8)) continue;
+                        for (auto field : fields) {
+                            auto& possible = facts[i].*field;
+                            const bool survives = pred != kAlways && possible[reg] && (facts[pred ^ 8].*field)[reg];
+                            possible.set(reg, survives || (reduced.*field)[reg]);
+                        }
                     }
-                    if (!IsReduction(word)) reduced.ordinary.set(reg);
-                    else if (word & Field(39, 1)) reduced.exponent.set(reg);
-                    else reduced.angle.set(reg);
                     const std::uint8_t value = reg == Destination(word) ? origin : 0;
                     origins[reg] = pred == kAlways || origins[reg] == value ? value : 0;
                     guarded[reg] = {pred, value};
@@ -2148,6 +2163,12 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
             // A later predicate write invalidates the path-local proof even if
             // the later instruction tests the same predicate register number.
             if (const auto predicates = probe.predicate_writes_.find(pc); predicates != probe.predicate_writes_.end()) {
+                for (unsigned i = 0; i < kAlways; ++i) {
+                    if (predicates->second.test(i)) {
+                        facts[i] = facts[kAlways];
+                        facts[i + 8] = facts[kAlways];
+                    }
+                }
                 for (auto& origin : guarded) {
                     if ((origin.predicate & 7) != kAlways && predicates->second.test(origin.predicate & 7)) {
                         origin = {};
@@ -3057,7 +3078,7 @@ Status Translator::LowerInstruction(std::uint64_t word) {
     if (!compute_ && Matches(word, UINT64_C(0xc038000000000000), ~UINT64_C(0xfc38000000000000))) {
         return Sample2D(word, false);
     }
-    if (!compute_ && Matches(word, UINT64_C(0x0400000000070000), Field(20, 32) | kSourceA | kDestination)) {
+    if (Matches(word, UINT64_C(0x0400000000070000), Field(20, 32) | kSourceA | kDestination)) {
         const auto value = ReadRegister(SourceA(word));
         if (!value) {
             return Fail(Errc::kCorrupt, "Maxwell LOP32I reads an undefined register");
