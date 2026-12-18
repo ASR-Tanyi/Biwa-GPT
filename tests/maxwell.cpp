@@ -466,6 +466,24 @@ bool CheckSampled(const char* dump) {
     const auto cube = translate();
     if (!cube) std::cerr << cube.error() << std::endl;
     if (!cube || !cube->cubes[0] || cube->sampled_2d.any() || !HasOpcode(cube->spirv, 106)) return false;
+    const auto cube_code = code;
+    code[3] = 0x4b6303c00007ff07; // P0 = 0 < signed c16[0]
+    code[7] = 0xd9a2024020600400; // @P0 TEXS.LL cube 14
+    code[9] = 0xd9a2022020680400; // @!P0 TEXS.LL cube 13
+    const auto dynamic = translate();
+    if (!dynamic || !dynamic->cubes[13] || !dynamic->cubes[14] ||
+        FragmentCubeSelectors(image) != std::vector<MaxwellUniformWord>{{13, 0}}) return false;
+    std::array selection{MaxwellSelector{{13, 0}, 0}};
+    for (unsigned value : {0u, 1u, 0xffffffffu}) {
+        selection[0].value = value;
+        auto selected = TranslateMaxwell(image, {}, {}, selection);
+        if (!selected || selected->cubes.count() != 1 || !selected->cubes[value == 1 ? 14 : 13]) return false;
+    }
+    code[6] = 0x50900380e0077007; // PSETP overwrites P0, so neither sample can be pruned.
+    std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+    const auto changed = TranslateMaxwell(image, {}, {}, selection);
+    if (!changed || changed->cubes.count() != 2) return false;
+    code = cube_code;
     code[7] = saved[3];
     const auto flat = translate();
     if (!flat) std::cerr << flat.error() << std::endl;

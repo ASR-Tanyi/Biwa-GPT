@@ -130,6 +130,10 @@ struct MaxwellSelector {
 std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image,
     std::span<const std::byte> constants, VertexClasses inputs, unsigned missing_storage = 0);
 
+// Candidate signed comparisons guarding a fragment cube sample. The translator
+// checks the actual reaching predicate definition before removing an access.
+std::vector<MaxwellUniformWord> FragmentCubeSelectors(std::span<const std::byte> image);
+
 // Accepts a Maxwell Shader Program Header followed by scheduled instructions.
 // Reports unsupported stages, instructions, and resource accesses at translation time.
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,

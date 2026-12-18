@@ -4016,8 +4016,28 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
                 for (std::size_t i = 0; i < submitted.shaders.size(); ++i) {
                     if (draw.shaders[i]) {
+                        std::array<MaxwellSelector, kMaxwellSelectorLimit> fragment_selection{};
+                        std::size_t count = 0;
+                        if (i == 1) {
+                            const auto& source = *draw.shaders[i];
+                            const auto key = std::tuple{source.digest, VertexClasses{}, 0u};
+                            if (selector_plans_.size() >= 256 && !selector_plans_.contains(key)) selector_plans_.clear();
+                            auto [plan, fresh] = selector_plans_.try_emplace(key);
+                            if (fresh) plan->second = FragmentCubeSelectors(std::span(source.image).first(source.code_size));
+                            for (auto word : plan->second) {
+                                const auto& range = draw.uniforms[i][word.slot];
+                                if (word.offset + 4 > range.size) continue;
+                                std::int32_t value;
+                                const auto address = range.address + word.offset;
+                                if (!snapshot(address, std::as_writable_bytes(std::span(&value, 1)))) {
+                                    return MemoryFault(context, address);
+                                }
+                                // Key only on the sign test. The shader still sees the original word.
+                                fragment_selection[count++] = {word, unsigned(value > 0)};
+                            }
+                        }
                         auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
-                                                   selectors.first(i == 0 ? selected : 0),
+                                                   i == 0 ? selectors.first(selected) : std::span(fragment_selection).first(count),
                                                    i == 0 ? submitted.layout.EnabledAttribMask() : 0,
                                                    i == 1 && submitted.shaders[0] ? submitted.shaders[0]->varying_slots : UINT32_MAX,
                                                    i != 1 || color.has_value());
@@ -4146,8 +4166,14 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 ? binding.texture->target : binding.view.target;
                             if ((*shader)->depth_compare_2d_array[slot] != bool(sampled->compare_func) ||
                                 (*shader)->cubes[slot] != (target == kTextureCube)) {
-                                return Stop("nvnQueueSubmitCommands", std::format(
-                                    "graphics stage {} slot {} sampler type disagrees with shader", i, slot));
+                                auto detail = std::format("graphics stage {} slot {} sampler type disagrees with shader "
+                                                          "(handle {:#x}, target {}, compare {}, cube {}, shadow {})",
+                                    i, slot, binding.handle, target, bool(sampled->compare_func),
+                                    (*shader)->cubes.test(slot), (*shader)->depth_compare_2d_array.test(slot));
+                                for (const auto& sel : std::span(fragment_selection).first(count)) {
+                                    detail += std::format(", UBO {}+{:#x} positive={}", sel.word.slot, sel.word.offset, sel.value);
+                                }
+                                return Stop("nvnQueueSubmitCommands", detail);
                             }
                             submitted.sampled[i].push_back(std::move(*sampled));
                         }
