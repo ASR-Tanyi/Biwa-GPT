@@ -323,6 +323,11 @@ class NvnFrame {
         std::uint32_t size = 0;
     };
     using StageStorage = std::array<StorageRange, kMaxwellStorageSlots>;
+    using QueueStorage = std::array<StageStorage, kNvnShaderStages>;
+    struct StorageBind {
+        unsigned stage, slot;
+        StorageRange range;
+    };
     struct VertexRange {
         std::uint64_t buffer = 0;
         std::uint64_t address = 0;
@@ -344,7 +349,6 @@ class NvnFrame {
         ProgramStages shaders;
         std::array<StageUniforms, kComputeStage> uniforms{};
         std::array<std::vector<SampledBinding>, 2> sampled{};
-        std::array<StageStorage, 2> storage{};
     };
 
     struct UniformUpdate {
@@ -381,14 +385,13 @@ class NvnFrame {
         std::shared_ptr<const ShaderSource> shader;
         std::array<ComputeImage, kMaxwellImageSlots> images;
         StageUniforms uniforms;
-        StageStorage storage;
         std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots> texture_handles;
         std::array<std::optional<SampledCube>, kMaxwellSampledSlots> cubes{};
         std::array<std::optional<FrameDepthSample>, kMaxwellSampledSlots> depth_samples{};
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
-                                 CopyTextures, FrameBarrier, DispatchRange, DescriptorPoolBind, TextureBind>;
+                                 CopyTextures, FrameBarrier, DispatchRange, DescriptorPoolBind, TextureBind, StorageBind>;
 
     struct Recording {
         std::uint64_t device;
@@ -401,8 +404,6 @@ class NvnFrame {
         std::array<VertexStreamState, 16> streams{};
         ProgramStages shaders{};
         std::array<StageUniforms, kNvnShaderStages> uniforms{};
-        std::array<StageStorage, kNvnShaderStages> storage{};
-        std::array<std::array<bool, kMaxwellStorageSlots>, kNvnShaderStages> storage_writes{};
         AttribBind attrib_bind{};
         bool has_streams = false;
         std::array<bool, kComputeStage + 1> shader_writes{};
@@ -490,6 +491,13 @@ class NvnFrame {
         std::array<TextureHandles, kNvnShaderStages> sampled_textures{};
     };
 
+    struct QueueBindings {
+        QueueStorage storage{};
+        std::array<CommandBuffer::TextureHandles, 2> graphics_textures{};
+        std::uint64_t texture_pool = 0;
+        std::uint64_t sampler_pool = 0;
+    };
+
     struct Device {
         bool upper_left = false;
         bool zero_to_one_depth = false;
@@ -499,7 +507,7 @@ class NvnFrame {
         Object kind;
         Builder builder;
         std::variant<std::monostate, Device, std::shared_ptr<Texture>, Window, CommandBuffer, ProgramStages, Sync,
-                     TextureDescriptorPool, SamplerDescriptorPool, SamplerState> state;
+                     TextureDescriptorPool, SamplerDescriptorPool, SamplerState, std::shared_ptr<QueueBindings>> state;
         std::string debug_label{};
     };
 

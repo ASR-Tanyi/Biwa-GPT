@@ -1354,14 +1354,14 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool indexed_banks = false;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
-    const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false) {
+    const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false, bool reuse_queue = false) {
         // Exercise both a complete secondary draw and a setup-only secondary.
         // In the latter case the fragment stage and render target belong to the caller.
         const auto draw_command = clear_gpu ? kCommand : secondary;
         if (!call("nvnCommandBufferBeginRecording", {kCommand}) ||
             (clear_gpu && !call("nvnCommandBufferClearTexture", {kCommand, gpu, 0, data + 0x80, data + 0x60, 15})) ||
-            !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors}) ||
-            !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers}) ||
+            (!reuse_queue && !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors})) ||
+            (!reuse_queue && !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers})) ||
             (clear_gpu && !call("nvnCommandBufferBindProgram", {kCommand, program, 2})) ||
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
             !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, active_depth, 0}) ||
@@ -1370,7 +1370,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
             !call("nvnCommandBufferBindVertexStreamState", {secondary, sparse ? 2u : 1u, sparse ? bindings : stream}) ||
             (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle) + first_vertex * sizeof(triangle[0])})) ||
-            (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
+            (sparse && (!call("nvnCommandBufferBindVertexBuffers", {draw_command, 0, 2, ranges}) ||
                         !call("nvnCommandBufferBindVertexBuffer", {secondary, 1, vertices + 24, 8}))) ||
             (permutation && (!Write(&memory, data + 0xd8, &permutation, 4) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 9, vertices + 256, 4}) ||
@@ -1379,7 +1379,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 1, vertices + 256, 4}) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 12, vertices + 512, 4}) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 0, vertices + 768, 4}))) ||
-            (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {secondary, 1, 0, storage_address, 32})) ||
+            (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {clear_gpu ? secondary : kCommand, 1, 0, storage_address, 32})) ||
             (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
                               !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
@@ -1390,7 +1390,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         const auto bind_command = inherit ? (clear_gpu ? secondary : kCommand) : draw_command;
         if ((inherit && clear_gpu && !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, 0x100000ff})) ||
             !Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
-            !call("nvnCommandBufferBindTextures", {bind_command, 1, 0, 1, data + 0xc0}) ||
+            (!reuse_queue && !call("nvnCommandBufferBindTextures", {bind_command, 1, 0, 1, data + 0xc0})) ||
             (!clear_gpu && !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3})) ||
             !call("nvnCommandBufferEndRecording", {secondary})) {
             return false;
@@ -1403,7 +1403,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
                 ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
                 : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
             (repeat_draw && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
-            (sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
+            (clear_gpu && sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
         }
@@ -1429,6 +1429,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // The previous queue submission installed descriptor 257. Merely
+    // obtaining handle 256 cannot override it or clear the descriptor pools.
+    if (!run(256, false, false, true) || !nvn.pixels() ||
+        nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) return false;
     // Read the active color target twice in one pass. The first draw sees
     // the clear (32 red), the second sees the first draw (96 red).
     auto feedback = biwa::test::kSampledFragment;
@@ -1803,6 +1807,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment SSBO mask or aliasing mismatch\n";
         return false;
     }
+    // Reverse direction: the caller supplies the fragment storage for a secondary draw.
+    mask[2] = 0x4000;
+    if (!Write(&memory, storage_address, mask.data(), sizeof(mask)) || !run(257, false, true) ||
+        !Read(&memory, storage_address, mask.data(), sizeof(mask)) || mask != expected) return false;
     fragment_mask = false;
     // ((0xffffffff + 1) >> 16) + 2 = 0x10002. LEA.HI adds 8 >> 1, SHR yields 0x4001.
     constexpr auto integer_code = std::to_array<std::uint64_t>({
@@ -2134,7 +2142,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnDeviceGetTextureHandle", {kDevice, cube_id, sampler_id}) ||
         !call("nvnCommandBufferBindTexture", {child, 5, 0, cpu.x[0]}) ||
         !call("nvnCommandBufferBindStorageBuffer", {child, 5, 0, kResourceStorage, 64}) ||
-        !call("nvnCommandBufferBindStorageBuffer", {child, 5, 1, kResourceStorage + 32, 32}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) ||
         !call("nvnCommandBufferDispatchCompute", {child, 1, 1, 1}) ||
         !call("nvnCommandBufferDispatchCompute", {child, 1, 1, 1}) ||
         !call("nvnCommandBufferEndRecording", {child})) {
@@ -2225,12 +2233,15 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
     nvn.SetOptionalComputeCube([](const biwa::Sha256Digest&, unsigned slot,
                                   std::span<const biwa::graphics::MaxwellUniformWord> words,
                                   std::span<const std::uint32_t>) { return slot == 0 && words.empty(); });
-    const auto record = [&](bool invalid_handle) {
+    enum class StorageAction { kSet, kInherit, kClear };
+    const auto record = [&](bool invalid_handle, StorageAction storage = StorageAction::kSet) {
         return call("nvnCommandBufferBeginRecording", {command}) &&
             call("nvnCommandBufferBindProgram", {command, program, 0x20}) &&
             (!invalid_handle || call("nvnCommandBufferBindTexture", {command, 5, 0, 0x100000ff})) &&
             call("nvnCommandBufferBindStorageBuffer", {command, 5, 0, kResourceStorage, 64}) &&
-            call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) &&
+            (storage == StorageAction::kInherit ||
+             call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32,
+                                                         storage == StorageAction::kClear ? 0u : 32u})) &&
             call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) &&
             call("nvnCommandBufferEndRecording", {command}) &&
             Write(&memory, data, &cpu.x[0], sizeof(cpu.x[0]));
@@ -2251,6 +2262,10 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
                nvn.failure()->message().find(reason) != std::string::npos;
     };
     if (!rejected("unsupported texture/sampler handle")) return false;
+    // Omitting a binding preserves the last successful submission. Explicitly
+    // clearing it must still reject an access to that slot.
+    if (!record(false, StorageAction::kInherit) || !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !record(false, StorageAction::kClear) || !rejected("compute SSBO slot 1 is unbound")) return false;
 
     // A COS with no matching RRO must fail with the code fingerprint, launch layout and PC.
     constexpr std::array<std::uint64_t, 4> invalid{0, 0x508000000007ff02, 0xe30000000007000f, 0};
