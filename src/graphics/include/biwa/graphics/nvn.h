@@ -491,6 +491,13 @@ class NvnFrame {
         std::array<TextureHandles, kNvnShaderStages> sampled_textures{};
     };
 
+    struct QueueBindings {
+        QueueStorage storage{};
+        std::array<CommandBuffer::TextureHandles, 2> graphics_textures{};
+        std::uint64_t texture_pool = 0;
+        std::uint64_t sampler_pool = 0;
+    };
+
     struct Device {
         bool upper_left = false;
         bool zero_to_one_depth = false;
@@ -500,7 +507,7 @@ class NvnFrame {
         Object kind;
         Builder builder;
         std::variant<std::monostate, Device, std::shared_ptr<Texture>, Window, CommandBuffer, ProgramStages, Sync,
-                     TextureDescriptorPool, SamplerDescriptorPool, SamplerState, std::shared_ptr<QueueStorage>> state;
+                     TextureDescriptorPool, SamplerDescriptorPool, SamplerState, std::shared_ptr<QueueBindings>> state;
         std::string debug_label{};
     };
 

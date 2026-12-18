@@ -1354,14 +1354,14 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool indexed_banks = false;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
-    const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false) {
+    const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false, bool reuse_queue = false) {
         // Exercise both a complete secondary draw and a setup-only secondary.
         // In the latter case the fragment stage and render target belong to the caller.
         const auto draw_command = clear_gpu ? kCommand : secondary;
         if (!call("nvnCommandBufferBeginRecording", {kCommand}) ||
             (clear_gpu && !call("nvnCommandBufferClearTexture", {kCommand, gpu, 0, data + 0x80, data + 0x60, 15})) ||
-            !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors}) ||
-            !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers}) ||
+            (!reuse_queue && !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors})) ||
+            (!reuse_queue && !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers})) ||
             (clear_gpu && !call("nvnCommandBufferBindProgram", {kCommand, program, 2})) ||
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
             !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, active_depth, 0}) ||
@@ -1390,7 +1390,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         const auto bind_command = inherit ? (clear_gpu ? secondary : kCommand) : draw_command;
         if ((inherit && clear_gpu && !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, 0x100000ff})) ||
             !Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
-            !call("nvnCommandBufferBindTextures", {bind_command, 1, 0, 1, data + 0xc0}) ||
+            (!reuse_queue && !call("nvnCommandBufferBindTextures", {bind_command, 1, 0, 1, data + 0xc0})) ||
             (!clear_gpu && !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3})) ||
             !call("nvnCommandBufferEndRecording", {secondary})) {
             return false;
@@ -1429,6 +1429,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
     }
+    // The previous queue submission installed descriptor 257. Merely
+    // obtaining handle 256 cannot override it or clear the descriptor pools.
+    if (!run(256, false, false, true) || !nvn.pixels() ||
+        nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) return false;
     // Read the active color target twice in one pass. The first draw sees
     // the clear (32 red), the second sees the first draw (96 red).
     auto feedback = biwa::test::kSampledFragment;
