@@ -1352,6 +1352,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
     bool indexed_banks = false;
+    bool expect_cube_mismatch = false;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
     const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false, bool reuse_queue = false) {
@@ -1408,8 +1409,19 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             return false;
         }
         const auto handle = cpu.x[0];
-        return Write(&memory, data + 0xc0, &handle, sizeof(handle)) &&
-               call("nvnQueueSubmitCommands", {kQueue, 1, data + 0xc0}) &&
+        if (!Write(&memory, data + 0xc0, &handle, sizeof(handle))) return false;
+        if (expect_cube_mismatch) {
+            cpu = {};
+            cpu.pc = Resolve(memory, context, lookup, "nvnQueueSubmitCommands");
+            const auto submit = Slot(context, cpu.pc);
+            cpu.x[0] = kQueue;
+            cpu.x[1] = 1;
+            cpu.x[2] = data + 0xc0;
+            return submit && submit(&cpu, &context) == BIWA_NSO_HOST_CALLBACK_FAILED && nvn.failure() &&
+                   nvn.failure()->message().find("slot 0 sampler type disagrees") != std::string::npos &&
+                   call("nvnDeviceFinalizeCommandHandle", {kDevice, handle});
+        }
+        return call("nvnQueueSubmitCommands", {kQueue, 1, data + 0xc0}) &&
                call("nvnQueuePresentTexture", {kQueue, kWindow, 0}) &&
                call("nvnQueueAcquireTexture", {kQueue, kWindow, data + 0xd0}) && cpu.x[0] == 0 &&
                call("nvnDeviceFinalizeCommandHandle", {kDevice, handle});
@@ -1644,6 +1656,22 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             std::cerr << "Indexed bank, U16 rounding or ISET readback mismatch for " << input << '\n';
             return false;
         }
+    }
+    // The draw binds a 2D texture. Only the inactive cube path can run
+    // with this binding. Change the selector without rebinding the program.
+    constexpr std::array<std::uint64_t, 16> guarded_cube{
+        0, 0x0103f8000007f004, 0x5c9807800ff70005, 0x4b63038c0007ff07,
+        0, 0x5c9807800ff70006, 0x5c9807800ff70007, 0x5c9807800ff70000,
+        0, 0x0103f8000007f001, 0x5c9807800ff70002, 0x0103f8000007f003,
+        0, 0xd9a2008020600400, 0xe30000000007000f, 0};
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, guarded_cube) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) ||
+        !call("nvnProgramSetShaders", {program, 2, data})) return false;
+    for (int selector : {0, 1, -1}) {
+        expect_cube_mismatch = selector > 0;
+        if (!Write(&memory, vertices + 768, &selector, 4) || !run(257, true) ||
+            (!expect_cube_mismatch && (!nvn.pixels() ||
+             nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}))) return false;
     }
     indexed_banks = false;
     // Reuse the same fragment program across partial, absent and conditional outputs.
