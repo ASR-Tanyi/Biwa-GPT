@@ -1370,7 +1370,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
             !call("nvnCommandBufferBindVertexStreamState", {secondary, sparse ? 2u : 1u, sparse ? bindings : stream}) ||
             (!sparse && !call("nvnCommandBufferBindVertexBuffer", {secondary, 0, vertices, sizeof(triangle) + first_vertex * sizeof(triangle[0])})) ||
-            (sparse && (!call("nvnCommandBufferBindVertexBuffers", {kCommand, 0, 2, ranges}) ||
+            (sparse && (!call("nvnCommandBufferBindVertexBuffers", {draw_command, 0, 2, ranges}) ||
                         !call("nvnCommandBufferBindVertexBuffer", {secondary, 1, vertices + 24, 8}))) ||
             (permutation && (!Write(&memory, data + 0xd8, &permutation, 4) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 9, vertices + 256, 4}) ||
@@ -1403,7 +1403,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
                 ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
                 : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
             (repeat_draw && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
-            (sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
+            (clear_gpu && sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
         }
@@ -2229,12 +2229,15 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
     nvn.SetOptionalComputeCube([](const biwa::Sha256Digest&, unsigned slot,
                                   std::span<const biwa::graphics::MaxwellUniformWord> words,
                                   std::span<const std::uint32_t>) { return slot == 0 && words.empty(); });
-    const auto record = [&](bool invalid_handle) {
+    enum class StorageAction { kSet, kInherit, kClear };
+    const auto record = [&](bool invalid_handle, StorageAction storage = StorageAction::kSet) {
         return call("nvnCommandBufferBeginRecording", {command}) &&
             call("nvnCommandBufferBindProgram", {command, program, 0x20}) &&
             (!invalid_handle || call("nvnCommandBufferBindTexture", {command, 5, 0, 0x100000ff})) &&
             call("nvnCommandBufferBindStorageBuffer", {command, 5, 0, kResourceStorage, 64}) &&
-            call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) &&
+            (storage == StorageAction::kInherit ||
+             call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32,
+                                                         storage == StorageAction::kClear ? 0u : 32u})) &&
             call("nvnCommandBufferDispatchCompute", {command, 1, 1, 1}) &&
             call("nvnCommandBufferEndRecording", {command}) &&
             Write(&memory, data, &cpu.x[0], sizeof(cpu.x[0]));
@@ -2255,6 +2258,10 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
                nvn.failure()->message().find(reason) != std::string::npos;
     };
     if (!rejected("unsupported texture/sampler handle")) return false;
+    // Omitting a binding preserves the last successful submission. Explicitly
+    // clearing it must still reject an access to that slot.
+    if (!record(false, StorageAction::kInherit) || !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !record(false, StorageAction::kClear) || !rejected("compute SSBO slot 1 is unbound")) return false;
 
     // A COS with no matching RRO must fail with the code fingerprint, launch layout and PC.
     constexpr std::array<std::uint64_t, 4> invalid{0, 0x508000000007ff02, 0xe30000000007000f, 0};
