@@ -405,6 +405,19 @@ bool IsMufu(std::uint64_t word, unsigned op) {
                    kPredicate | kDestination | kSourceA | Field(46, 1) | Field(48, 1) | Field(50, 1));
 }
 
+bool IsCubeSample(std::uint64_t word) {
+    return (word & 0xf7e0000000000000ull) == 0xd1a0000000000000ull;
+}
+
+// ISETP.LT.AND Pn, PT, RZ, c[bank][offset], PT
+std::optional<MaxwellUniformWord> PositiveUniform(std::uint64_t word) {
+    if (!Matches(word, 0x4b6303800007ff07ull, kCbufOperand | Field(3, 3)) ||
+        ((word >> 3) & 7) == kAlways) return {};
+    const auto slot = unsigned((word >> 34) & 31) - kFirstApplicationBank;
+    if (slot >= kMaxwellUniformSlots) return {};
+    return MaxwellUniformWord{slot, unsigned(word >> 20 & 0x3fff) * 4};
+}
+
 enum class HalfForm {
     kAddConstant, kAddImmediate, kAddRegister, kMulRegister, kMulImmediate,
     kFmaRegister, kFmaImmediate, kFmaConstantAddend, kFmaConstantFactor, kMulConstant
@@ -567,6 +580,8 @@ class Translator {
     std::array<Id, kZeroRegister> registers_{};
     std::array<Id, 4> position_{};
     std::array<Id, 7> predicate_registers_{};
+    std::span<const MaxwellSelector> fragment_selectors_;
+    std::array<std::optional<bool>, 7> known_predicates_{};
     std::array<Id, kMaxwellVaryingComponents / 4> varying_ids_{};
     std::array<Interpolation, kMaxwellVaryingComponents / 4> interpolation_{};
     VaryingMask varyings_, flat_inputs_, folded_inputs_;
@@ -707,6 +722,7 @@ void Translator::WritePredicate(unsigned predicate, Id condition) {
         if (provenance_probe_) {
             predicate_writes_[current_pc_].set(predicate);
         }
+        known_predicates_[predicate].reset();
         auto& variable = predicate_registers_[predicate];
         if (!variable) {
             variable = FunctionWord(Constant(0));
@@ -2020,6 +2036,7 @@ Status Translator::AnalyzeRegisterFlow(const Graph& graph) {
     probe.fragment_input_map_ = fragment_input_map_;
     probe.vertex_output_slots_ = vertex_output_slots_;
     probe.cube_hints_ = cube_hints_;
+    probe.fragment_selectors_ = fragment_selectors_;
     BIWA_RETURN_IF_ERROR(probe.LowerFlow(graph));
     using Origins = std::array<std::uint8_t, 256>;
     struct GuardedOrigin {
@@ -3107,6 +3124,10 @@ Status Translator::LowerAt(Pc pc, std::uint64_t word) {
     if (pred == kNever) {
         return {};
     }
+    if (!fragment_selectors_.empty() && pred != kAlways && IsCubeSample(word)) {
+        const auto known = known_predicates_[pred & 7];
+        if (known && *known == bool(pred & 8)) return {};
+    }
     current_pc_ = pc;
     predicated_ = pred != kAlways;
     const auto merge = pred != kAlways ? BeginIf(PredicateValue(pred)) : 0;
@@ -3122,10 +3143,19 @@ Status Translator::LowerAt(Pc pc, std::uint64_t word) {
     if (merge) {
         EndIf(merge);
     }
+    if (!fragment_selectors_.empty()) {
+        if (const auto key = PositiveUniform(word)) {
+            const auto it = std::ranges::find(fragment_selectors_, *key, &MaxwellSelector::word);
+            if (it != fragment_selectors_.end()) {
+                known_predicates_[(word >> 3) & 7] = std::bit_cast<std::int32_t>(it->value) > 0;
+            }
+        }
+    }
     return {};
 }
 
 Status Translator::LowerBlock(const Graph& graph, Pc pc, Id dispatch_pc) {
+    known_predicates_ = {};
     image_handles_ = {};
     literals_ = {};
     nonzero_cc_ = 0;
@@ -3327,10 +3357,11 @@ Result<MaxwellShader> Translator::Run(std::span<const std::byte> code, std::span
         if (size[0] * size[1] * size[2] < 32) SpecializePartialWarp(*graph);
     }
     if (!selectors.empty()) {
-        if (stage_ != ShaderStage::kVertex || selectors.size() > kMaxwellSelectorLimit) {
-            return Fail(Errc::kInvalidArgument, "invalid Maxwell vertex specialization");
+        if (compute_ || selectors.size() > kMaxwellSelectorLimit) {
+            return Fail(Errc::kInvalidArgument, "invalid Maxwell graphics specialization");
         }
-        Specialize(*graph, selectors);
+        if (stage_ == ShaderStage::kVertex) Specialize(*graph, selectors);
+        else fragment_selectors_ = selectors;
     }
     // TXQ does not encode dimensionality and may precede the first cube sample.
     if (stage_ == ShaderStage::kFragment) {
@@ -3513,6 +3544,24 @@ std::vector<MaxwellUniformWord> VertexSelectors(std::span<const std::byte> image
         add(edge.word);
         if (edge.zero_test) add(*edge.zero_test);
         if (result.size() > kMaxwellSelectorLimit) return {};
+    }
+    return result;
+}
+
+std::vector<MaxwellUniformWord> FragmentCubeSelectors(std::span<const std::byte> image) {
+    if (ReadMaxwellStage(image) != ShaderStage::kFragment) return {};
+    const auto code = image.subspan(kMaxwellHeaderSize);
+    std::array<std::optional<MaxwellUniformWord>, 7> candidates{};
+    std::vector<MaxwellUniformWord> result;
+    for (std::size_t pc = 8; pc + 8 <= code.size(); pc += 8) {
+        if (pc % 32 == 0) continue;
+        const auto word = Read<std::uint64_t>(code, pc);
+        if (const auto key = PositiveUniform(word)) candidates[(word >> 3) & 7] = *key;
+        const auto flag = Predicate(word) & 7;
+        if (flag == kAlways || !IsCubeSample(word) || !candidates[flag]) continue;
+        const auto key = *candidates[flag];
+        if (std::ranges::find(result, key) == result.end()) result.push_back(key);
+        if (result.size() == kMaxwellSelectorLimit) break;
     }
     return result;
 }
