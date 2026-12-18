@@ -1379,7 +1379,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 1, vertices + 256, 4}) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 12, vertices + 512, 4}) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 0, vertices + 768, 4}))) ||
-            (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {secondary, 1, 0, storage_address, 32})) ||
+            (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {clear_gpu ? secondary : kCommand, 1, 0, storage_address, 32})) ||
             (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
                               !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
             !call("nvnDeviceGetTextureHandle", {kDevice, texture_id, 256})) {
@@ -1803,6 +1803,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment SSBO mask or aliasing mismatch\n";
         return false;
     }
+    // Reverse direction: the caller supplies the fragment storage for a secondary draw.
+    mask[2] = 0x4000;
+    if (!Write(&memory, storage_address, mask.data(), sizeof(mask)) || !run(257, false, true) ||
+        !Read(&memory, storage_address, mask.data(), sizeof(mask)) || mask != expected) return false;
     fragment_mask = false;
     // ((0xffffffff + 1) >> 16) + 2 = 0x10002. LEA.HI adds 8 >> 1, SHR yields 0x4001.
     constexpr auto integer_code = std::to_array<std::uint64_t>({
@@ -2134,7 +2138,7 @@ bool TestCompute(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lo
         !call("nvnDeviceGetTextureHandle", {kDevice, cube_id, sampler_id}) ||
         !call("nvnCommandBufferBindTexture", {child, 5, 0, cpu.x[0]}) ||
         !call("nvnCommandBufferBindStorageBuffer", {child, 5, 0, kResourceStorage, 64}) ||
-        !call("nvnCommandBufferBindStorageBuffer", {child, 5, 1, kResourceStorage + 32, 32}) ||
+        !call("nvnCommandBufferBindStorageBuffer", {command, 5, 1, kResourceStorage + 32, 32}) ||
         !call("nvnCommandBufferDispatchCompute", {child, 1, 1, 1}) ||
         !call("nvnCommandBufferDispatchCompute", {child, 1, 1, 1}) ||
         !call("nvnCommandBufferEndRecording", {child})) {
