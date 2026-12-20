@@ -277,7 +277,11 @@ To measure a cold run, add `--cache-dir <new-directory>`. Reuse that directory f
 
 The cache namespace includes the Biwa version, translator and renderer source hashes, device and driver UUIDs, driver version and Vulkan pipeline cache UUID. Shader records include the stage metadata, linked interface and specialization inputs. Interrupted writes leave existing records intact. Failed reads fall back to translation or an empty pipeline cache. Shader hit and miss counts exclude in-memory hits. A loaded pipeline blob means Vulkan accepted the initial data. Drivers may return only a header and do their own caching. The player also reports skipped buffer and image upload bytes. Upload reuse does not require a disk cache.
 
-With the pinned full RomFS, the first headless Fastmem launch on a fresh save root created and committed `save.meta`. A second process using the same `--save-dir` opened and read the file before the next write and commit. This verifies initial metadata persistence. Testing a gameplay save requires progressing to an actual save point and loading that slot on a later launch.
+### Checking the opening save across restarts
+
+The pinned full RomFS replay at `c4f1a0b` reached the overhead dungeon room and committed an opening save in both Checked and Fastmem. Each run used a separate save root. In each root, the committed and working copies matched byte for byte. In addition to `save.meta` (2,656 bytes), `slot00/file01` contained `main.bin` (44,416 bytes), `maps.bin` (28,016 bytes) and `thumb.bin` (110,608 bytes).
+
+Restart with the same save root in the same memory mode. The guest read the slot thumbnail on restart in both modes. The runtime also copies committed files into its working directory when mounting the save. Those host-side reads alone cannot confirm that the guest loaded the player's progress. Check for guest reads of the working slot data after selecting the slot and compare the resumed scene with the saved location.
 
 ### Full RomFS benchmark reference
 

@@ -1030,6 +1030,7 @@ bool TestCache(const std::filesystem::path& directory) {
     shader.uniform_words.push_back({3, 64});
     shader.indexed_uniform_slots = {2};
     shader.sampled_2d.set(31);
+    shader.sampled_2d_array.set(7);
     shader.varyings.set(127);
     shader.folded_inputs.set(64);
     if (!cache.SaveShader(key, shader) || DiskCache(root, {2}).LoadShader(key) || cache.LoadShader({8})) return false;
@@ -1038,7 +1039,8 @@ bool TestCache(const std::filesystem::path& directory) {
         !loaded->compute || loaded->compute->local_size != shader.compute->local_size ||
         loaded->compute->shared_bytes != 64 || !loaded->images[5].read || !loaded->buffers[30].write ||
         loaded->varyings != shader.varyings || loaded->folded_inputs != shader.folded_inputs ||
-        loaded->sampled_2d != shader.sampled_2d || loaded->indexed_uniform_slots != shader.indexed_uniform_slots) return false;
+        loaded->sampled_2d != shader.sampled_2d || loaded->sampled_2d_array != shader.sampled_2d_array ||
+        loaded->indexed_uniform_slots != shader.indexed_uniform_slots) return false;
     const auto corrupt = [&](std::string_view extension) {
         for (const auto& file : std::filesystem::recursive_directory_iterator(root)) {
             if (file.path().extension() != extension) continue;
@@ -1067,6 +1069,18 @@ bool TestCache(const std::filesystem::path& directory) {
         frame->ReleaseTexture(10);
         frame->ReleaseTexture(11);
         if (!upload() || frame->cache_stats().image_bytes_reused != 48) return false;
+        // An intervening subregion write invalidates the previous full upload's digest.
+        const FrameCopyRegion full{12, {2, 1}, FrameColorFormat::kRgba8Srgb, 0, 0, {2, 1}};
+        const FrameCopyRegion pixel{12, {2, 1}, FrameColorFormat::kRgba8Srgb, 1, 0, {1, 1}};
+        const std::vector<std::byte> pair{std::byte{19}, {}, {}, std::byte{255},
+                                          std::byte{95}, {}, {}, std::byte{255}};
+        if (!frame->UploadTexture(full, pair) || !frame->UploadTexture(full, pair) ||
+            frame->cache_stats().image_bytes_reused != 56 ||
+            !frame->UploadTexture(pixel, std::span(pair).first(4))) return false;
+        auto changed = frame->ReadTexture(full);
+        if (!changed || changed->size() != pair.size() || changed->at(0) != pair[0] || changed->at(4) != pair[0] ||
+            !frame->UploadTexture(full, pair) || frame->cache_stats().image_bytes_reused != 56 ||
+            frame->ReadTexture(full) != pair) return false;
         DrawTriangle triangle{{{-1, -1, {}}, {3, -1, {}}, {-1, 3, {}}}};
         for (const auto value : {255, 255, 0}) {
             const Rgba8 color{static_cast<std::uint8_t>(value), 0, 0, 255};
@@ -1599,6 +1613,34 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "RGBA16F vertex W was not preserved\n";
         return false;
     }
+    // TEXS.2D_ARRAY reads layer 1 at (.75, .25). Only that mip's top-right BC1 block is green.
+    constexpr auto array_code = std::to_array<std::uint64_t>({
+        0, 0x010000000017f004, 0x0103f4000007f005, 0x0103e8000007f006,
+        0, 0xd8f2008020670400, 0xe30000000007000f, 0,
+    });
+    constexpr auto bc_green = UINT64_C(0x07e007e0);
+    auto single_layer = array_code;
+    single_layer[1] = 0x010000000007f004; // layer zero
+    single_layer[3] = 0x0103f4000007f006; // (.75, .75) is the blue block on the ordinary 2D view
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, single_layer) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 0, 255, 255} ||
+        !call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 1024 + 512 + 8, &bc_green, sizeof(bc_green)) ||
+        !call("nvnTextureBuilderSetTarget", {texture_builder, 4}) ||
+        !call("nvnTextureBuilderSetDepth", {texture_builder, 2}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, array_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255} ||
+        !call("nvnTextureBuilderSetTarget", {texture_builder, 1}) ||
+        !call("nvnTextureBuilderSetDepth", {texture_builder, 1}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data})) {
+        std::cerr << "Array texture layer or coordinate mismatch\n";
+        return false;
+    }
     // BC3 uses 16 bytes per block and stores alpha before the RGB565 endpoints.
     constexpr std::array bc3_green{UINT64_C(0x8080), UINT64_C(0x07e007e0)};
     if (!call("nvnTextureFinalize", {packaged}) ||
@@ -1931,6 +1973,28 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
         !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
         std::cerr << "Fragment shifted integer sum mismatch\n";
+        return false;
+    }
+    // ISCADD uses the five-bit shift and a signed 20-bit addend. (2 << 6) +/- 16 yields 144 and 112.
+    constexpr auto scaled_immediate = std::to_array<std::uint64_t>({
+        0, 0x010000000027f004, 0x3818030001070405, 0x3918037fff070406,
+        0, 0x3655138009070500, 0x3655138007070601, 0x5c1a010000570407, // 144 - (2 << 2)
+        0, 0x3655138008870702, 0x0103f8000007f003, 0xe30000000007000f,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, scaled_immediate) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 255, 255, 255}) {
+        std::cerr << "Signed immediate or negated ISCADD mismatch\n";
+        return false;
+    }
+    constexpr auto byte_channels = std::to_array<std::uint64_t>({
+        0, 0x010010001007f004, 0x5cb8000000470200, 0x5cb8020000470201,
+        0, 0x5cb8040000470202, 0x5cb8060000470203, 0xe30000000007000f,
+    });
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, byte_channels) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "Packed byte to float mismatch\n";
         return false;
     }
     // Truncating UINT_MAX to float and back gives 0xffffff00. The sign

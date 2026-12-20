@@ -2216,10 +2216,12 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 return Failf(Errc::kInvalidArgument, "graphics stage {} texture slot {} is unbound", stage, slot);
             }
             const auto& bound = *it;
+            const bool arrayed = draw.shaders[stage]->sampled_2d_array[slot];
             const bool shadow = draw.shaders[stage]->depth_compare_2d_array[slot];
             const bool cube = draw.shaders[stage]->cubes[slot];
             if (shadow != bool(bound.compare_func) || bound.compare_func > 8 || (shadow && !bound.depth) ||
-                (cube && bound.depth) || bound.layer_count != (cube ? 6u : 1u)) {
+                ((cube || arrayed) && bound.depth) || !bound.layer_count ||
+                (!arrayed && bound.layer_count != (cube ? 6u : 1u))) {
                 return Fail(Errc::kUnsupported, "unsupported texture layer count or comparison mode");
             }
             auto format = bound.depth ? kDepthFormat : ColorFormat(bound.view_format);
@@ -2237,7 +2239,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             }
             auto& image = *allocation->image;
             const bool feedback = &image == target || &image == depth;
-            if (feedback && (cube || bound.layer || bound.first_level || bound.level_count != 1)) {
+            if (feedback && (cube || arrayed || bound.layer || bound.first_level || bound.level_count != 1)) {
                 return Fail(Errc::kUnsupported, "attachment feedback requires a 2D view of layer and level zero");
             }
             if (bound.layer >= image.layers || bound.layer_count > image.layers - bound.layer ||
@@ -2273,7 +2275,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                         prior != compute.written_slices.end() ? &prior->second : nullptr));
                 }
             }
-            const auto type = cube ? VK_IMAGE_VIEW_TYPE_CUBE : shadow ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+            const auto type = cube ? VK_IMAGE_VIEW_TYPE_CUBE :
+                              (shadow || arrayed) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
             const auto stages = stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             auto* sampled = &image;
             if (feedback) {

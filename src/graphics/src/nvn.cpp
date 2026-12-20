@@ -2744,7 +2744,7 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
         (target == kTexture2DArray || target == kTexture2D) && view.swizzle == TextureView::kIdentitySwizzle &&
         sampler.compare_mode == 1 && sampler.compare_func >= 1 && sampler.compare_func <= 8;
     const bool cube = target == kTextureCube && view.layers == 6 && texture.extent.width == texture.extent.height;
-    const bool color = (cube || (target == kTexture2D && view.layers == 1)) && !sampler.compare_mode &&
+    const bool color = (cube || target == kTexture2DArray || (target == kTexture2D && view.layers == 1)) && !sampler.compare_mode &&
         (CompatibleColorView(texture.format, format) || (format == texture.format && CompressedBytes(format)) ||
          (bc1(texture.format) && bc1(format)) || (bc7(texture.format) && bc7(format)));
     if ((!raw_depth && !shadow && !color) || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
@@ -4326,12 +4326,20 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             }
                             const auto target = binding.view.target == TextureView::kInheritTarget
                                 ? binding.texture->target : binding.view.target;
+                            // A color TEXS array instruction may use a plain 2D descriptor.
+                            // Vulkan exposes that descriptor as a one-layer 2D array view.
+                            const bool single_layer = target == kTexture2D && sampled->layer_count == 1 && !sampled->depth;
+                            const bool array_match = (*shader)->sampled_2d_array[slot]
+                                ? (single_layer || (target == kTexture2DArray && !sampled->depth))
+                                : (target != kTexture2DArray || sampled->compare_func);
                             if ((*shader)->depth_compare_2d_array[slot] != bool(sampled->compare_func) ||
+                                !array_match ||
                                 (*shader)->cubes[slot] != (target == kTextureCube)) {
                                 auto detail = std::format("graphics stage {} slot {} sampler type disagrees with shader "
-                                                          "(handle {:#x}, target {}, compare {}, cube {}, shadow {})",
+                                                          "(handle {:#x}, target {}, compare {}, cube {}, shadow {}, array {})",
                                     i, slot, binding.handle, target, bool(sampled->compare_func),
-                                    (*shader)->cubes.test(slot), (*shader)->depth_compare_2d_array.test(slot));
+                                    (*shader)->cubes.test(slot), (*shader)->depth_compare_2d_array.test(slot),
+                                    (*shader)->sampled_2d_array.test(slot));
                                 if (i == 1) {
                                     const auto& source = *draw.shaders[i];
                                     const auto code = std::span(source.image).first(source.code_size);

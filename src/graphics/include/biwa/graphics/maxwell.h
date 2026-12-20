@@ -100,7 +100,9 @@ struct MaxwellShader {
     bool reads_vertex_index = false;
     VaryingMask folded_inputs{};       // Completely absent float locations.
 
-    auto GraphicsTextures() const { return sampled_2d | cubes | depth_compare_2d_array; }
+    std::bitset<kMaxwellSampledSlots> sampled_2d_array{};
+
+    auto GraphicsTextures() const { return sampled_2d | sampled_2d_array | cubes | depth_compare_2d_array; }
 };
 
 // Vertex fetch defaults do not apply to the interface between programmable stages.

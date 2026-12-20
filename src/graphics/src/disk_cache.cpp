@@ -81,6 +81,7 @@ void Metadata(auto& io, MaxwellShader& shader) {
     mask(shader.folded_inputs);
     mask(shader.cubes);
     mask(shader.sampled_2d);
+    mask(shader.sampled_2d_array);
     mask(shader.graphics_storage);
     mask(shader.depth_compare_2d_array);
     auto count = static_cast<unsigned>(shader.uniform_words.size());
