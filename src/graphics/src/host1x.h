@@ -10,6 +10,20 @@
 
 namespace biwa::graphics {
 
+// Check the VP9 uncompressed keyframe prefix. Profiles 0-2 put the
+// 24-bit sync code on a byte boundary. Profile 3 has one extra reserved bit.
+constexpr bool HasVp9KeyframePrefix(std::span<const std::uint8_t> data) {
+    if (data.size() < 4 || (data[0] >> 6) != 2) return false;
+    if ((data[0] & 0x30) == 0x30) {
+        // Reserved bit, show_existing_frame and frame_type must all be zero.
+        if (data.size() < 5 || (data[0] & 0x0e)) return false;
+        const auto bits = (std::uint32_t{data[1]} << 24) | (std::uint32_t{data[2]} << 16) |
+                          (std::uint32_t{data[3]} << 8) | data[4];
+        return ((bits >> 7) & 0xffffff) == 0x498342;
+    }
+    return !(data[0] & 0x0c) && data[1] == 0x49 && data[2] == 0x83 && data[3] == 0x42;
+}
+
 // Walk inline host1x writes without executing them. Retain parser state across
 // reads of one command buffer, and engine state across buffers in a submission.
 struct Host1xInspection {
@@ -17,6 +31,11 @@ struct Host1xInspection {
     std::uint32_t nvdec_methods = 0;
     std::uint32_t executes = 0;
     std::optional<std::uint32_t> codec;
+    struct Picture {
+        std::uint32_t setup;
+        std::uint32_t input;
+    };
+    std::optional<Picture> first_vp9;
 
     std::string_view Feed(std::span<const std::uint32_t> words) {
         for (const auto word : words) {
@@ -77,10 +96,16 @@ private:
             ++nvdec_methods;
             // THI method offsets are expressed in 32-bit words.
             if (*method_ == 0x200 / 4) codec = value;
-            if (*method_ == 0x300 / 4) ++executes;
+            if (*method_ == 0x404 / 4) setup_ = value;
+            if (*method_ == 0x408 / 4) input_ = value;
+            if (*method_ == 0x300 / 4) {
+                if (executes == 0 && codec == 9) first_vp9 = Picture{setup_, input_};
+                ++executes;
+            }
         }
     }
     std::optional<std::uint32_t> method_;
+    std::uint32_t setup_ = 0, input_ = 0;
     std::uint32_t offset_ = 0, remaining_ = 0, mask_ = 0;
     bool increment_ = false;
 };

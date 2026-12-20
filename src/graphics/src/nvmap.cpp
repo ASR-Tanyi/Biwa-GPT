@@ -121,13 +121,54 @@ BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context
         if (!stream.Complete()) return Stop(name, "truncated host1x packet");
         total += count;
     }
+    std::string picture;
+    if (stream.first_vp9 && channel.device == DriverDevice::kNvdec) {
+        // NVDEC buffer methods carry DMA addresses in units of 256 bytes.
+        // Require the entire requested range to lie inside one live mapping.
+        const auto resolve = [&](std::uint32_t units, std::uint32_t length) -> std::uint64_t {
+            if (!length || units > (UINT32_MAX >> 8)) return 0;
+            const auto address = units << 8;
+            auto entry = channel.mappings.upper_bound(address);
+            if (entry == channel.mappings.begin()) return 0;
+            --entry;
+            const auto offset = address - entry->first;
+            const auto& mapping = entry->second;
+            if (offset >= mapping.size || length > mapping.size - offset) return 0;
+            const auto object = nvmap_objects_.find(mapping.handle);
+            if (object == nvmap_objects_.end() || !object->second.address) return 0;
+            return object->second.address + offset;
+        };
+        // The Tegra layout starts the three reference pictures at 0x48.
+        // The current picture follows three 8-byte dimension/stride records.
+        constexpr auto current = 0x48 + 3 * 8;
+        const auto setup = resolve(stream.first_vp9->setup, current + 9);
+        if (!setup) return Stop(name, "unmapped NVDEC VP9 picture setup");
+        std::uint32_t length = 0;
+        std::array<std::uint16_t, 4> dimensions{};
+        std::uint8_t flags = 0;
+        if (!biwa_checked_read(&context, setup + 0x30, &length, sizeof(length)) ||
+            !biwa_checked_read(&context, setup + current, dimensions.data(), sizeof(dimensions)) ||
+            !biwa_checked_read(&context, setup + current + 8, &flags, sizeof(flags))) return Fault(context, setup);
+        if (!dimensions[0] || !dimensions[1]) return Stop(name, "invalid NVDEC VP9 dimensions");
+        const auto input = resolve(stream.first_vp9->input, length);
+        if (!input) return Stop(name, std::format("invalid NVDEC VP9 input range, bytes={}", length));
+        if (!context.probe || !context.probe(context.state, input, length, false)) return Fault(context, input);
+        picture = std::format(" vp9={}x{} strides={}/{} key_frame={} input_bytes={}", dimensions[0],
+                              dimensions[1], dimensions[2], dimensions[3], (flags & 1) != 0, length);
+        if (flags & 1) {
+            std::array<std::uint8_t, 5> prefix{};
+            const auto n = std::min<std::size_t>(length, prefix.size());
+            if (!biwa_checked_read(&context, input, prefix.data(), n)) return Fault(context, input);
+            picture += std::format(" vp9_keyframe_prefix={}", HasVp9KeyframePrefix(std::span(prefix).first(n)));
+        }
+    }
     return Stop(name, std::format("unsupported {} submit {:#x}: buffers={} words={} relocations={} "
                                   "syncpoint_increments={} fences={} mapped_buffers={} timeout_ms={} "
-                                  "last_class={:#x} nvdec_methods={} codec_id={} executes={}",
+                                  "last_class={:#x} nvdec_methods={} codec_id={} executes={}{}",
                                   path, request, buffers, total, relocs, increments, fences,
                                   channel.mappings.size(), channel.submit_timeout_ms, stream.class_id,
                                   stream.nvdec_methods, stream.CodecLabel(),
-                                  stream.executes));
+                                  stream.executes, picture));
 }
 
 BiwaNsoResult NvnFrame::MapMediaBuffers(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel, bool unmap) {

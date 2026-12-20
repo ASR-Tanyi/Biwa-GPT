@@ -149,6 +149,28 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     words[11] = 8;
     words[8] = UINT32_MAX - 3;
     if (!media(0xc0300001, failed) || !frame.failure()->message().contains("invalid nvhost relocation")) return false;
+    // Use distinct offsets in one backing object. Input must end exactly
+    // at the allocation boundary. A later method must not alter the snapshot.
+    const std::array<std::uint32_t, 15> vp9{
+        0xf0u << 6, 0x10100002u, 0x80, 9, 0x10100002u, 0x101, (dma + 256) >> 8,
+        0x10100002u, 0x102, (dma + 4096) >> 8, 0x10100002u, 0xc0, 1, 0x40100102u, 0x40110000u};
+    const std::array<std::uint16_t, 4> dimensions{1280, 720, 1280, 1280};
+    std::uint32_t length = 4096;
+    const std::uint8_t flags = 1;
+    words = {1, 0, 0, 0, handle, 0, static_cast<std::uint32_t>(vp9.size())};
+    if (!Write(&memory, kResourceStorage, vp9.data(), sizeof(vp9)) ||
+        !Write(&memory, kResourceStorage + 256 + 0x30, &length, sizeof(length)) ||
+        !Write(&memory, kResourceStorage + 256 + 0x60, dimensions.data(), sizeof(dimensions)) ||
+        !Write(&memory, kResourceStorage + 256 + 0x68, &flags, sizeof(flags)) ||
+        !media(0xc01c0001, failed) ||
+        !frame.failure()->message().contains("vp9=1280x720 strides=1280/1280 key_frame=true input_bytes=4096 vp9_keyframe_prefix=false")) return false;
+    const std::uint16_t zero_width = 0;
+    if (!Write(&memory, kResourceStorage + 256 + 0x60, &zero_width, sizeof(zero_width)) ||
+        !media(0xc01c0001, failed) || !frame.failure()->message().contains("invalid NVDEC VP9 dimensions") ||
+        !Write(&memory, kResourceStorage + 256 + 0x60, dimensions.data(), sizeof(dimensions))) return false;
+    ++length;
+    if (!Write(&memory, kResourceStorage + 256 + 0x30, &length, sizeof(length)) ||
+        !media(0xc01c0001, failed) || !frame.failure()->message().contains("invalid NVDEC VP9 input range")) return false;
     words = {UINT32_MAX, 0, 0, 0, handle, 0, 1};
     if (!media(0xc01c0001, failed) || !frame.failure()->message().contains("submit counts")) return false;
     words = {1, 0, 0, 0, handle, 8192, 1};
@@ -181,6 +203,16 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
 }
 
 bool TestHost1xInspection() {
+    using biwa::graphics::HasVp9KeyframePrefix;
+    constexpr std::array<std::uint8_t, 4> key{0x82, 0x49, 0x83, 0x42};
+    constexpr std::array<std::uint8_t, 5> high{0xb1, 0x24, 0xc1, 0xa1, 0x00};
+    static_assert(HasVp9KeyframePrefix(key) && HasVp9KeyframePrefix(high));
+    static_assert(!HasVp9KeyframePrefix(std::span(key).first(3)) && !HasVp9KeyframePrefix(std::span(high).first(4)));
+    for (const auto first : {0x02u, 0x86u, 0x8au, 0x8eu}) {
+        auto invalid = key;
+        invalid[0] = static_cast<std::uint8_t>(first);
+        if (HasVp9KeyframePrefix(invalid)) return false;
+    }
     biwa::graphics::Host1xInspection stream;
     // SETCLASS, split INCR, a masked execute, IMM and two NONINCR writes.
     constexpr std::array first{0xf0u << 6, 0x10100002u, 0x80u};
