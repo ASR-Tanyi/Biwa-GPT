@@ -83,6 +83,50 @@ BiwaGuestThunk Find(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk
     return Slot(context, Resolve(memory, context, lookup, name));
 }
 
+bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
+    using Call = NvnFrame::DriverCall;
+    NvnFrame frame(biwa::graphics::FrameMode::kOffscreen);
+    context.port_data = &frame;
+    BiwaCpu cpu{};
+    constexpr auto arg = kMemory + 128;
+    constexpr char path[] = "/dev/nvmap";
+    cpu.x[0] = kMemory;
+    if (!Write(&memory, kMemory, path, sizeof(path)) ||
+        NvnFrame::Driver(&cpu, &context, Call::kOpen) != BIWA_NSO_OK || !cpu.x[0]) return false;
+    const auto descriptor = cpu.x[0];
+    std::array<std::uint32_t, 8> words{4097};
+    const auto issue = [&](unsigned request, BiwaNsoResult expected = BIWA_NSO_OK) {
+        cpu.x[0] = descriptor;
+        cpu.x[1] = request;
+        cpu.x[2] = arg;
+        return Write(&memory, arg, words.data(), sizeof(words)) &&
+               NvnFrame::Driver(&cpu, &context, Call::kIoctl) == expected &&
+               (expected != BIWA_NSO_OK || cpu.x[0] == 0) && Read(&memory, arg, words.data(), sizeof(words));
+    };
+    if (!issue(0xc0080101) || !words[1]) return false;
+    const auto handle = words[1];
+    words = {handle, 0, 1, 4096, 0, 0, kReadOnly, 0};
+    if (!issue(0xc0200104, BIWA_NSO_MEMORY_FAULT) || context.fault_address != kReadOnly) return false;
+    words[6] = static_cast<std::uint32_t>(kResourceStorage);
+    words[7] = kResourceStorage >> 32;
+    if (!issue(0xc0200104) || !issue(0xc0200104, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
+    words = {0, handle};
+    if (!issue(0xc008010e) || !words[0]) return false;
+    words = {handle};
+    if (!issue(0xc0180105) || words[4] != 8192 || words[5] ||
+        ((std::uint64_t{words[3]} << 32) | words[2]) != kResourceStorage ||
+        !issue(0xc0180105, BIWA_NSO_HOST_CALLBACK_FAILED) ||
+        !issue(0xffffffff, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
+    cpu.x[0] = descriptor;
+    if (NvnFrame::Driver(&cpu, &context, Call::kClose) != BIWA_NSO_OK ||
+        !issue(0xc0080101, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
+    constexpr char other[] = "/dev/unsupported";
+    cpu.x[0] = kMemory;
+    return Write(&memory, kMemory, other, sizeof(other)) &&
+           NvnFrame::Driver(&cpu, &context, Call::kOpen) == BIWA_NSO_HOST_CALLBACK_FAILED &&
+           frame.failure() && frame.failure()->message().contains(other);
+}
+
 bool TestUnimplementedCalls(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
     constexpr std::string_view first = "nvnUnimplementedOne";
     constexpr std::string_view second = "nvnUnimplementedTwo";
@@ -2502,6 +2546,10 @@ int main(int argc, char** argv) {
         .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
+    if (!TestNvMap(memory, context)) {
+        std::cerr << "NvMap driver lifecycle or guest memory validation failed\n";
+        return 1;
+    }
     BiwaCpu cpu{};
     cpu.x[0] = kMemory - 1;
     if (NvnFrame::Bootstrap(&cpu, &context) != BIWA_NSO_MEMORY_FAULT || context.fault_address != kMemory - 1) {

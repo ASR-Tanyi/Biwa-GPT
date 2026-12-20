@@ -1088,13 +1088,30 @@ BiwaNsoResult ExercisePhysicalMemory(BiwaCpu* cpu, BiwaNsoContext* context) {
         cpu->x[2] = 2 * page;
         return biwa_nso_svc(cpu, context, svc) == BIWA_NSO_OK && cpu->x[0] == result;
     };
+    const auto cache = [&](std::uint64_t address, std::size_t size, unsigned attrs, std::uint32_t result = 0) {
+        cpu->x[0] = address;
+        cpu->x[1] = size;
+        cpu->x[2] = 8;
+        cpu->x[3] = attrs;
+        return biwa_nso_svc(cpu, context, 3) == BIWA_NSO_OK && cpu->x[0] == result;
+    };
+    if (!cache(base + page, 3 * page, 8) || !query(base, {5, 0, 3, 0, 0, 0}) ||
+        !query(base + 3 * page, {5, 8, 3, 0, 0, 0}) || !cache(base + 2 * page, page, 0) ||
+        !query(base + page, {5, 8, 3, 0, 0, 0}) || !query(base + 2 * page, {5, 0, 3, 0, 0, 0}) ||
+        !cache(base + 3 * page, 2 * page, 0, 0xd401) || !query(base + 3 * page, {5, 8, 3, 0, 0, 0}) ||
+        !BIWA_MEM_STORE(context, crossing, &value, sizeof(value)) || !load(crossing, value) ||
+        !loan(4, stack, base + 2 * page, 0xd401) || !cache(base + 3 * page, page, 0)) {
+        std::cerr << "Uncached ranges must preserve permissions, content and neighboring pages\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
     constexpr auto changed = ~value;
     if (!BIWA_MEM_STORE(context, crossing, &value, sizeof(value)) ||
         !loan(4, stack, base + 3 * page, 0xd401) || !load(crossing, value) ||
         !loan(4, stack, base + 2 * page, 0) || !load(stack + page - 4, value) ||
         !query(base + 3 * page, {5, 1, 0, 0, 0, 0}) || info(22) != initial + 4 * page ||
         BIWA_MEM_LOAD(context, crossing, &loaded, sizeof(loaded)) ||
-        !loan(4, stack + 2 * page, base + page, 0xd401) ||
+        !cache(base + 3 * page, page, 8, 0xd401) || !cache(base + page, page, 0) ||
+        !loan(4, stack + 2 * page, base + page, 0xd401) || !cache(base + page, page, 8) ||
         !physical(unmap, base + 3 * page, page, 0xd401) ||
         !BIWA_MEM_STORE(context, stack + page - 4, &changed, sizeof(changed)) ||
         !loan(5, stack, base + 2 * page, 0) || !load(crossing, changed) || !query(stack, {})) {
@@ -1109,7 +1126,8 @@ BiwaNsoResult ExercisePhysicalMemory(BiwaCpu* cpu, BiwaNsoContext* context) {
         !physical(unmap, base + page, page) || !physical(unmap, base + page, page) ||
         !query(base + page, {}) || info(22) != initial + 3 * page ||
         BIWA_MEM_LOAD(context, base + page, &loaded, sizeof(loaded)) ||
-        !physical(map, base + page, page) || !load(base + page, 0) || !load(crossing, value) ||
+        !physical(map, base + page, page) || !query(base + page, {5, 0, 3, 0, 0, 0}) ||
+        !load(base + page, 0) || !load(crossing, value) ||
         !context->write_exclusive(context->state, base + page, &value, sizeof(value), &stored) || stored ||
         !physical(unmap, base, 4 * page) || info(22) != initial || !query(base, {})) {
         std::cerr << "Physical unmapping must retain neighboring bytes, invalidate access and zero remapped pages\n";
@@ -1120,7 +1138,9 @@ BiwaNsoResult ExercisePhysicalMemory(BiwaCpu* cpu, BiwaNsoContext* context) {
         return biwa_nso_svc(cpu, context, 1) == BIWA_NSO_OK && cpu->x[0] == result &&
                cpu->x[1] == (result == 0 ? kTestHeap : 0);
     };
-    if (!resize(kHeapChunk) || !physical(map, base, page) ||
+    if (!resize(kHeapChunk) || !cache(kTestHeap, page, 8) || !query(kTestHeap, {5, 8, 3, 0, 0, 0}) ||
+        !resize(0) || !resize(kHeapChunk) || !query(kTestHeap, {5, 0, 3, 0, 0, 0}) ||
+        !physical(map, base, page) ||
         !BIWA_MEM_STORE(context, kTestHeap, &value, sizeof(value)) ||
         !resize(2 * kHeapChunk) || !load(kTestHeap, value) || !load(kTestHeap + kHeapChunk, 0) ||
         !resize(heap_capacity, 0xd001) || !query(kTestHeap + 2 * kHeapChunk, {}) ||

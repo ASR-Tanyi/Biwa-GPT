@@ -58,3 +58,18 @@ extern "C" BiwaNsoResult biwa_port_initialize_graphics(BiwaCpu* cpu, BiwaNsoCont
     }
     return BIWA_NSO_OK;
 }
+
+extern "C" BiwaNsoResult biwa_port_nv_open(BiwaCpu* cpu, BiwaNsoContext* context) {
+    using Frame = biwa::graphics::NvnFrame;
+    return Frame::Driver(cpu, context, Frame::DriverCall::kOpen);
+}
+
+extern "C" BiwaNsoResult biwa_port_nv_close(BiwaCpu* cpu, BiwaNsoContext* context) {
+    using Frame = biwa::graphics::NvnFrame;
+    return Frame::Driver(cpu, context, Frame::DriverCall::kClose);
+}
+
+extern "C" BiwaNsoResult biwa_port_nv_ioctl(BiwaCpu* cpu, BiwaNsoContext* context) {
+    using Frame = biwa::graphics::NvnFrame;
+    return Frame::Driver(cpu, context, Frame::DriverCall::kIoctl);
+}

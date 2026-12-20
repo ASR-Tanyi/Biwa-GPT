@@ -64,7 +64,7 @@ add_library(biwa_lift STATIC
 target_link_libraries(biwa_lift PUBLIC biwa_module biwa_a64 PRIVATE biwa_runtime)
 
 add_library(biwa_graphics STATIC src/graphics/src/maxwell.cpp src/graphics/src/nvn.cpp
-    src/graphics/src/vulkan_frame.cpp src/graphics/src/disk_cache.cpp)
+    src/graphics/src/vulkan_frame.cpp src/graphics/src/disk_cache.cpp src/graphics/src/nvmap.cpp)
 set(cache_version "biwa-${PROJECT_VERSION}-v1")
 foreach(input IN ITEMS src/maxwell.cpp include/biwa/graphics/maxwell.h src/disk_cache.cpp
                        src/nvn.cpp src/vulkan_frame.cpp src/blit_spirv.h src/position_color_spirv.h)

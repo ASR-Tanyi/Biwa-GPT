@@ -42,6 +42,8 @@ class NvnFrame {
 
     static std::span<const BiwaGuestThunk> Thunks();
     static BiwaNsoResult Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context);
+    enum class DriverCall { kOpen, kClose, kIoctl };
+    static BiwaNsoResult Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall call);
 
     [[nodiscard]] std::size_t defaulted_attributes() const { return defaulted_attributes_; }
     [[nodiscard]] std::size_t initialized_varyings() const { return initialized_varyings_; }
@@ -679,6 +681,13 @@ class NvnFrame {
     BiwaNsoResult Stop(std::string_view operation, std::string_view reason);
     void TraceCall(const BiwaCpu& cpu, BiwaNsoContext& context, const char* name, BiwaNsoResult result) const;
 
+    struct NvMapObject {
+        std::uint32_t size;
+        std::uint64_t address = 0;
+    };
+    BiwaNsoResult NvMapCall(BiwaCpu& cpu, BiwaNsoContext& context, DriverCall call, const char* name);
+    std::uint32_t nvmap_fd_ = 0, next_nvmap_fd_ = 1, next_nvmap_handle_ = 1;
+    std::map<std::uint32_t, NvMapObject> nvmap_objects_;
     std::mutex mutex_;
     OptionalComputeCube optional_compute_cube_ = nullptr;
     bool zero_cube_uploaded_ = false;

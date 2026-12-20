@@ -517,6 +517,24 @@
         },
         {
           "module": "sdk",
+          "symbol": "NvOsDrvOpen",
+          "callback": "biwa_port_nv_open",
+          "with_context": true
+        },
+        {
+          "module": "sdk",
+          "symbol": "NvOsDrvClose",
+          "callback": "biwa_port_nv_close",
+          "with_context": true
+        },
+        {
+          "module": "sdk",
+          "symbol": "NvOsDrvIoctl",
+          "callback": "biwa_port_nv_ioctl",
+          "with_context": true
+        },
+        {
+          "module": "sdk",
           "offset": "0x468550",
           "callback": "biwa_port_initialize_graphics",
           "with_context": true

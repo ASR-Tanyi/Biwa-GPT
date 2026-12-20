@@ -49,6 +49,7 @@ struct GuestMapping {
 };
 
 inline constexpr std::uint32_t kIsBorrowed = 1;
+inline constexpr std::uint32_t kUncached = 8;
 inline constexpr std::uint32_t kPermissionLocked = 0x10;
 enum class GuestProtectionResult { kOk, kInvalidRange, kOutOfMemory };
 enum class GuestPhysicalResult { kOk, kInvalidRange, kLimitReached, kOutOfMemory };
@@ -74,6 +75,7 @@ class GuestMemory {
     Status ReserveAlias(std::uint64_t address, std::uint64_t capacity);
     [[nodiscard]] GuestPhysicalResult MapPhysical(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] GuestPhysicalResult UnmapPhysical(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] GuestProtectionResult SetHeapUncached(std::uint64_t address, std::size_t size, bool enabled);
     [[nodiscard]] GuestProtectionResult UpdateCodeDataProtection(
         std::uint64_t address, std::size_t size, std::optional<GuestAccess> access, bool lock);
     [[nodiscard]] GuestProtectionResult MapStack(std::uint64_t destination, std::uint64_t source, std::size_t size);
@@ -137,6 +139,9 @@ class GuestMemory {
         std::uint64_t end;
     };
 
+    // Sorted, disjoint guest cache-policy ranges. Both memory backends are coherent.
+    std::vector<Range> uncached_;
+    [[nodiscard]] bool ChangeCachePolicy(std::uint64_t start, std::uint64_t end, bool uncached);
     Regions regions_;
     struct StackAlias {
         std::uint64_t source_end;

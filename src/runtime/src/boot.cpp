@@ -287,6 +287,15 @@ std::uint32_t SetMemoryProtection(const BiwaCpu& cpu, GuestMemory& memory, bool 
     }
     std::optional<GuestAccess> access;
     bool lock = false;
+    if (attribute && value == kUncached) {
+        const auto attrs = static_cast<std::uint32_t>(cpu.x[3]);
+        if (attrs & ~kUncached) return kResultInvalidCombination;
+        switch (memory.SetHeapUncached(address, static_cast<std::size_t>(size), attrs != 0)) {
+            case GuestProtectionResult::kOk: return 0;
+            case GuestProtectionResult::kInvalidRange: return kResultInvalidCurrentMemory;
+            case GuestProtectionResult::kOutOfMemory: return kResultOutOfMemory;
+        }
+    }
     if (attribute) {
         const auto mask = value;
         const auto attrs = static_cast<std::uint32_t>(cpu.x[3]);

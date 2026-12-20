@@ -194,6 +194,7 @@ bool GuestMemory::Unmap(std::uint64_t address, std::uint64_t size, GuestMemoryTy
         region->second.stack_alias || region->second.physical || Find(address, size, GuestAccess::kNone) == regions_.end()) {
         return false;
     }
+    if (type == GuestMemoryType::kHeap && !ChangeCachePolicy(address, address + size, false)) return false;
     UnmapLocked(region);
     return true;
 }
@@ -268,6 +269,13 @@ std::optional<std::uint64_t> GuestMemory::ResizeHeap(std::uint64_t size) {
             regions_.erase(region);
         }
         return std::nullopt;
+    }
+    // Trimming a heap tail cannot split a cache-policy range.
+    if (new_end < old_end) {
+        for (auto& range : uncached_) {
+            if (range.address < old_end && range.end > new_end) range.end = new_end;
+        }
+        std::erase_if(uncached_, [](const Range& range) { return range.address >= range.end; });
     }
     if (size == 0) {
         regions_.erase(region);
@@ -390,6 +398,7 @@ GuestPhysicalResult GuestMemory::UnmapPhysical(std::uint64_t address, std::uint6
     } catch (const std::bad_alloc&) {
         return GuestPhysicalResult::kOutOfMemory;
     }
+    if (!ChangeCachePolicy(address, end, false)) return GuestPhysicalResult::kOutOfMemory;
     for (auto region = first; region != after; ++region) {
         const auto begin = std::max(address, region->first);
         const auto last = std::min(end, region->second.end);
@@ -403,6 +412,53 @@ GuestPhysicalResult GuestMemory::UnmapPhysical(std::uint64_t address, std::uint6
     InvalidateReservations(address, size);
     ClearFastmemCache();
     return GuestPhysicalResult::kOk;
+}
+
+bool GuestMemory::ChangeCachePolicy(std::uint64_t start, std::uint64_t end, bool uncached) {
+    if (!uncached && uncached_.empty()) return true;
+    // Do not split the heap allocation or change host pointers. Preserve the
+    // parts outside the request and merge adjacent uncached spans.
+    std::vector<Range> replacement;
+    try {
+        replacement.reserve(uncached_.size() + 1);
+        for (const auto& range : uncached_) {
+            if (uncached && range.address <= end && range.end >= start) {
+                start = std::min(start, range.address);
+                end = std::max(end, range.end);
+                continue;
+            }
+            if (uncached && range.address > end) {
+                replacement.push_back({start, end});
+                uncached = false;
+            }
+            if (range.end <= start || range.address >= end) {
+                replacement.push_back(range);
+            } else {
+                if (range.address < start) replacement.push_back({range.address, start});
+                if (range.end > end) replacement.push_back({end, range.end});
+            }
+        }
+        if (uncached) replacement.push_back({start, end});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    uncached_.swap(replacement);
+    return true;
+}
+
+GuestProtectionResult GuestMemory::SetHeapUncached(std::uint64_t address, std::size_t size, bool enabled) {
+    const auto lock = Lock();
+    if (!size || (address | size) % kPageSize || !ContainsRange(address, size)) {
+        return GuestProtectionResult::kInvalidRange;
+    }
+    const auto first = Find(address, 1, kReadWrite);
+    if (first == regions_.end() || first->second.type != GuestMemoryType::kHeap ||
+        (Find(address, size, kReadWrite) == regions_.end() &&
+         FindPhysicalEnd(first, address, size, kReadWrite) == regions_.end())) {
+        return GuestProtectionResult::kInvalidRange;
+    }
+    return ChangeCachePolicy(address, address + size, enabled)
+        ? GuestProtectionResult::kOk : GuestProtectionResult::kOutOfMemory;
 }
 
 GuestProtectionResult GuestMemory::UpdateCodeDataProtection(
@@ -465,7 +521,23 @@ GuestMapping GuestMemory::Query(std::uint64_t address) const {
         const auto region = std::prev(next);
         const auto& info = region->second;
         if (address < info.end) {
-            return VisibleMapping(region, address);
+            auto view = VisibleMapping(region, address);
+            if (info.type != GuestMemoryType::kHeap || uncached_.empty()) return view;
+            auto end = view.address + view.size;
+            const auto next_range = std::ranges::upper_bound(uncached_, address, {}, &Range::address);
+            if (next_range != uncached_.begin()) {
+                const auto& prior = *std::prev(next_range);
+                if (address < prior.end) {
+                    view.attributes |= kUncached;
+                    view.address = std::max(view.address, prior.address);
+                    end = std::min(end, prior.end);
+                } else {
+                    view.address = std::max(view.address, prior.end);
+                }
+            }
+            if (next_range != uncached_.end()) end = std::min(end, next_range->address);
+            view.size = end - view.address;
+            return view;
         }
         start = info.end;
     }
@@ -481,6 +553,9 @@ GuestProtectionResult GuestMemory::MapStack(std::uint64_t destination, std::uint
     }
     // The SDK can borrow a single stack across adjacent MapPhysicalMemory commits.
     // Check every page before hiding any source bytes, including overlapping loans.
+    if (!ContainsRange(source, size) || std::ranges::any_of(uncached_, [&](const Range& range) {
+            return range.address < source + size && source < range.end;
+        })) return GuestProtectionResult::kInvalidRange;
     auto origin = Find(source, 1, kReadWrite);
     if (origin == regions_.end() || origin->second.attributes != 0 ||
         (origin->second.type != GuestMemoryType::kHeap && origin->second.type != GuestMemoryType::kCodeData) ||
