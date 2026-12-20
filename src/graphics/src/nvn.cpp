@@ -577,7 +577,8 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferClearTexture", Invoke<&NvnFrame::ClearTexture>},
         {"nvnCommandBufferSetCopyRowStride", Invoke<&NvnFrame::SetCopyStride<true>>},
         {"nvnCommandBufferSetCopyImageStride", Invoke<&NvnFrame::SetCopyStride<false>>},
-        {"nvnCommandBufferCopyTextureToBuffer", Invoke<&NvnFrame::CopyTextureToBuffer>},
+        {"nvnCommandBufferCopyTextureToBuffer", Invoke<&NvnFrame::CopyTextureBuffer<false>>},
+        {"nvnCommandBufferCopyBufferToTexture", Invoke<&NvnFrame::CopyTextureBuffer<true>>},
         {"nvnCommandBufferCopyTextureToTexture", Invoke<&NvnFrame::CopyTextureToTexture>},
         {"nvnCommandBufferSetViewport", Invoke<&NvnFrame::SetViewport<false>>},
         {"nvnCommandBufferSetViewports", Invoke<&NvnFrame::SetViewport<true>>},
@@ -3032,28 +3033,30 @@ BiwaNsoResult NvnFrame::SetCopyStride(BiwaCpu& cpu, BiwaNsoContext&) {
     return BIWA_NSO_OK;
 }
 
-BiwaNsoResult NvnFrame::CopyTextureToBuffer(BiwaCpu& cpu, BiwaNsoContext& context) {
-    constexpr std::string_view name = "nvnCommandBufferCopyTextureToBuffer";
+template<bool upload>
+BiwaNsoResult NvnFrame::CopyTextureBuffer(BiwaCpu& cpu, BiwaNsoContext& context) {
+    constexpr std::string_view name = upload ? "nvnCommandBufferCopyBufferToTexture" : "nvnCommandBufferCopyTextureToBuffer";
+    constexpr unsigned index = upload ? 2 : 1;
     auto* commands = ActiveCommands(cpu.x[0]);
-    const auto* object = FindObject(Object::kTexture, cpu.x[1]);
+    const auto* object = FindObject(Object::kTexture, cpu.x[index]);
     if (!commands || !object || object->builder.device != commands->recording->device || W(cpu, 5)) {
-        return Stop(name, "invalid recording, source texture, device or copy flags");
+        return Stop(name, "invalid recording, texture, device or copy flags");
     }
     auto view = TextureView::Defaults();
-    if (cpu.x[2] && !ReadGuest(context, cpu.x[2], view)) return MemoryFault(context, cpu.x[2]);
+    if (cpu.x[index + 1] && !ReadGuest(context, cpu.x[index + 1], view)) return MemoryFault(context, cpu.x[index + 1]);
     std::array<std::uint32_t, 6> region;
-    if (!ReadGuest(context, cpu.x[3], region)) return MemoryFault(context, cpu.x[3]);
+    if (!ReadGuest(context, cpu.x[index + 2], region)) return MemoryFault(context, cpu.x[index + 2]);
     const auto& texture = std::get<std::shared_ptr<Texture>>(object->state);
     const auto [x, y, z, width, height, depth] = region;
-    if (texture->target != kTexture2D || !IsColorTarget(texture->format) ||
+    if (texture->target != kTexture2D || (upload && texture->levels != 1) || !IsColorTarget(texture->format) ||
         (view.format && !CompatibleColorView(texture->format, view.format)) ||
         view.first_level || view.levels > 1 || view.first_layer || view.layers > 1 ||
         view.swizzle != TextureView::kIdentitySwizzle || view.depth_stencil_mode ||
         (view.target != TextureView::kInheritTarget && view.target != kTexture2D) ||
         z || depth != 1 || !width || !height || x >= texture->extent.width || width > texture->extent.width - x ||
         y >= texture->extent.height || height > texture->extent.height - y) {
-        return Stop(name, std::format("unsupported texture readback format {:#x}, target {}, mip {}, layer {}, "
-                                      "({}, {}, {}) {} x {} x {}", texture->format, texture->target, view.first_level,
+        return Stop(name, std::format("unsupported texture transfer format {:#x}, target {}, mip {}/{}, layer {}, "
+                                      "({}, {}, {}) {} x {} x {}", texture->format, texture->target, view.first_level, texture->levels,
                                       view.first_layer, x, y, z, width, height, depth));
     }
     const auto row_bytes = std::uint64_t{width} * TexelBytes(texture->format);
@@ -3063,7 +3066,7 @@ BiwaNsoResult NvnFrame::CopyTextureToBuffer(BiwaCpu& cpu, BiwaNsoContext& contex
     if (commands->copy_image_stride && commands->copy_image_stride < bytes) {
         return Stop(name, "image stride is smaller than the copy region");
     }
-    const auto address = cpu.x[4];
+    const auto address = cpu.x[upload ? 1 : 4];
     const auto pool = std::ranges::find_if(objects_, [&](const auto& item) {
         const auto& resource = item.second;
         const auto& builder = resource.builder;
@@ -3072,9 +3075,10 @@ BiwaNsoResult NvnFrame::CopyTextureToBuffer(BiwaCpu& cpu, BiwaNsoContext& contex
                address - builder.storage <= builder.byte_count_or_offset &&
                bytes <= builder.byte_count_or_offset - (address - builder.storage);
     });
-    if (pool == objects_.end()) return Stop(name, "destination is outside the device's GPU-accessible pools");
-    FrameCopyRegion source{texture->id, texture->extent, ColorFormat(texture->format), x, y, {width, height}};
-    commands->recording->commands.emplace_back(TextureReadback{texture, source, pool->first, address, pitch, row_bytes});
+    if (pool == objects_.end()) return Stop(name, "buffer is outside the device's GPU-accessible pools");
+    FrameCopyRegion area{texture->id, texture->extent, ColorFormat(texture->format), x, y, {width, height}};
+    commands->recording->commands.emplace_back(
+        TextureTransfer{texture, area, pool->first, address, pitch, row_bytes, upload});
     return BIWA_NSO_OK;
 }
 
@@ -3776,27 +3780,48 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 if (!work.empty()) {
                     work.emplace_back(FrameBarrier{});
                 }
-            } else if (const auto* read = std::get_if<TextureReadback>(&command)) {
-                if (!read->texture->has_contents && !staged.contains(read->texture.get())) {
+            } else if (const auto* transfer = std::get_if<TextureTransfer>(&command)) {
+                if (!transfer->upload && !transfer->texture->has_contents && !staged.contains(transfer->texture.get())) {
                     return Stop("nvnQueueSubmitCommands", "texture readback source has no rendered contents");
                 }
-                const auto rows = read->source.size.height;
-                const auto bytes = (rows - 1) * read->pitch + read->row_bytes;
-                if (!Probe(context, read->address, bytes, true)) return MemoryFault(context, read->address);
-                // Finish preceding GPU writes here. Later commands in this list
-                // can immediately use the newly copied guest buffer.
+                const auto rows = transfer->region.size.height;
+                const auto bytes = (rows - 1) * transfer->pitch + transfer->row_bytes;
+                if (!Probe(context, transfer->address, bytes, !transfer->upload)) {
+                    return MemoryFault(context, transfer->address);
+                }
+                // Make earlier GPU writes and buffer updates visible before reading either source.
                 if (auto done = submit(); done != BIWA_NSO_OK) return done;
-                auto data = renderer_->ReadTexture(read->source);
+                if (transfer->upload) {
+                    std::vector<std::byte> data(rows * transfer->row_bytes);
+                    for (unsigned row = 0; row < rows; ++row) {
+                        const auto address = transfer->address + row * transfer->pitch;
+                        if (!biwa_checked_read(&context, address, data.data() + row * transfer->row_bytes,
+                                               transfer->row_bytes)) {
+                            return MemoryFault(context, address);
+                        }
+                    }
+                    auto uploaded = OpenRenderer().and_then([&] {
+                        return renderer_->UploadTexture(transfer->region, data);
+                    });
+                    if (!uploaded) {
+                        failure_ = std::move(uploaded.error()).WithContext("nvnCommandBufferCopyBufferToTexture");
+                        return BIWA_NSO_HOST_CALLBACK_FAILED;
+                    }
+                    transfer->texture->has_contents = true;
+                    transfer->texture->uniform_color.reset();
+                    continue;
+                }
+                auto data = renderer_->ReadTexture(transfer->region);
                 if (!data) {
                     failure_ = std::move(data.error()).WithContext("nvnCommandBufferCopyTextureToBuffer");
                     return BIWA_NSO_HOST_CALLBACK_FAILED;
                 }
-                if (data->size() != rows * read->row_bytes) {
+                if (data->size() != rows * transfer->row_bytes) {
                     return Stop("nvnQueueSubmitCommands", "unexpected texture readback size");
                 }
                 for (unsigned row = 0; row < rows; ++row) {
-                    const auto address = read->address + row * read->pitch;
-                    if (!biwa_checked_write(&context, address, data->data() + row * read->row_bytes, read->row_bytes)) {
+                    const auto address = transfer->address + row * transfer->pitch;
+                    if (!biwa_checked_write(&context, address, data->data() + row * transfer->row_bytes, transfer->row_bytes)) {
                         return MemoryFault(context, address);
                     }
                 }

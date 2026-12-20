@@ -372,10 +372,11 @@ class NvnFrame {
         FrameCopy copy;
     };
 
-    struct TextureReadback {
+    struct TextureTransfer {
         std::shared_ptr<Texture> texture;
-        FrameCopyRegion source;
+        FrameCopyRegion region;
         std::uint64_t pool, address, pitch, row_bytes;
+        bool upload;
     };
 
     struct ComputeImage {
@@ -401,7 +402,7 @@ class NvnFrame {
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
-                                 CopyTextures, TextureReadback, FrameBarrier, DispatchRange, DescriptorPoolBind,
+                                 CopyTextures, TextureTransfer, FrameBarrier, DispatchRange, DescriptorPoolBind,
                                  TextureBind, StorageBind>;
 
     struct Recording {
@@ -660,7 +661,8 @@ class NvnFrame {
     Status OpenRenderer();
     Result<FrameCube> ZeroCube();
     template <bool row> BiwaNsoResult SetCopyStride(BiwaCpu& cpu, BiwaNsoContext& context);
-    BiwaNsoResult CopyTextureToBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
+    template<bool upload>
+    BiwaNsoResult CopyTextureBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RecordColorClear(BiwaNsoContext& context, Recording& recording, std::shared_ptr<Texture> texture,
                                    FrameColorFormat format, std::uint64_t values, std::uint32_t mask,

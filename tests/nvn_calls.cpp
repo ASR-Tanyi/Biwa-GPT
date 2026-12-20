@@ -802,6 +802,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr std::array<std::byte, 16> overwritten{};
     constexpr auto readback = kSecondStorage + 0x4800;
     constexpr std::array<std::uint32_t, 6> read_region{0, 0, 0, 2, 2, 1};
+    constexpr std::array<std::uint32_t, 6> upload_region{7, 8, 0, 2, 2, 1};
     constexpr biwa::graphics::Rgba8 row_guard{13, 42, 100, 254};
     std::array<biwa::graphics::Rgba8, 7> rows;
     rows.fill(row_guard);
@@ -866,6 +867,11 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferSetCopyImageStride", {command, 24}) ||
         call("nvnCommandBufferCopyTextureToBuffer", {command, textures[0], 0, raster_data, end - 19, 0}) ||
         !call("nvnCommandBufferCopyTextureToBuffer", {command, textures[0], 0, raster_data, readback + 4, 0}) ||
+        !Write(&memory, readback + 64, rows.data(), sizeof(rows)) ||
+        !Write(&memory, raster_data, upload_region.data(), sizeof(upload_region)) ||
+        call("nvnCommandBufferCopyBufferToTexture", {command, end - 19, textures[0], 0, raster_data, 0}) ||
+        !call("nvnCommandBufferCopyBufferToTexture", {command, readback + 4, textures[0], 0, raster_data, 0}) ||
+        !call("nvnCommandBufferCopyTextureToBuffer", {command, textures[0], 0, raster_data, readback + 68, 0}) ||
         !call("nvnCommandBufferSetCopyRowStride", {command, 0}) ||
         !call("nvnCommandBufferSetCopyImageStride", {command, 0}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
@@ -960,7 +966,9 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         return false;
     }
     // Texture copies preserve raw row order regardless of presentation origin.
-    if (!Read(&memory, readback, rows.data(), sizeof(rows)) || rows[0] != row_guard || rows[3] != row_guard ||
+    decltype(rows) roundtrip{};
+    if (!Read(&memory, readback + 64, roundtrip.data(), sizeof(roundtrip)) ||
+        !Read(&memory, readback, rows.data(), sizeof(rows)) || roundtrip != rows || rows[0] != row_guard || rows[3] != row_guard ||
         rows[6] != row_guard || rows[1] != biwa::graphics::Rgba8{255, 0, 0, 255} ||
         rows[2] != rows[4] || rows[4] != rows[5] || rows[2][2] < 187 || rows[2][2] > 188 ||
         rows[2] != biwa::graphics::Rgba8{0, 0, rows[2][2], 255}) {

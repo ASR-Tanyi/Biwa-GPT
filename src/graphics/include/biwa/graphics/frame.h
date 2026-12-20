@@ -352,6 +352,7 @@ class VulkanFrame {
     Status SubmitCommands(std::span<const FrameCommand> commands, std::span<const std::byte> vertices,
                            std::span<const FrameDraw> draws, std::vector<FrameBufferData>* writes = nullptr);
     // Raw GPU rows in texture order, independent of presentation or frame dumping.
+    Status UploadTexture(const FrameCopyRegion& destination, std::span<const std::byte> bytes);
     Result<std::vector<std::byte>> ReadTexture(const FrameCopyRegion& source);
     Status UploadCube(std::uint64_t texture, FrameExtent extent, FrameColorFormat format, std::uint32_t levels,
                       std::uint32_t layers, std::uint32_t level, std::uint32_t first_layer,

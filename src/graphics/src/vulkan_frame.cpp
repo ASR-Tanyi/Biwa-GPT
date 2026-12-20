@@ -401,6 +401,7 @@ struct VulkanFrame::Impl {
     void ReleaseBuffer(BufferAllocation& allocation);
     Status WriteBuffer(const BufferAllocation& buffer, std::span<const std::byte> data);
     Status UploadVertices(std::span<const std::byte> vertices);
+    Status UploadRegion(ImageAllocation& image, const VkBufferImageCopy& copy, std::span<const std::byte> bytes);
     Status UploadCube(std::uint64_t key, FrameExtent extent, FrameColorFormat format, std::uint32_t levels,
                       std::uint32_t layers, std::uint32_t level, std::uint32_t first_layer,
                       std::uint32_t count, std::span<const std::byte> rgba8);
@@ -469,6 +470,7 @@ struct VulkanFrame::Impl {
     Status EnsureReadback(VkDeviceSize size);
     void CopyToReadback(const ImageAllocation& image, std::span<const VkBufferImageCopy> copies) const;
     Result<const void*> MapReadback();
+    Status UploadTexture(const FrameCopyRegion& destination, std::span<const std::byte> bytes);
     Result<std::vector<std::byte>> ReadTexture(const FrameCopyRegion& source);
     Result<FramePixels> ReadPixels(VkExtent2D extent);
     Status DumpFrame(VkExtent2D extent, std::span<const Rgba8> pixels);
@@ -1151,27 +1153,69 @@ Status VulkanFrame::Impl::UploadVolume(std::uint64_t key, FrameExtent extent, st
         stats.image_bytes_reused += rgba8.size();
         return {};
     }
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {extent.width, extent.height, slices};
+    BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, rgba8));
+    image.guest_uploads[{0, 0}] = digest;
+    return {};
+}
+
+Status VulkanFrame::Impl::UploadRegion(ImageAllocation& image, const VkBufferImageCopy& copy,
+                                      std::span<const std::byte> bytes) {
     BufferAllocation staging;
     const auto upload = [&]() -> Status {
-        BIWA_RETURN_IF_ERROR(CreateBuffer(staging, rgba8.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        BIWA_RETURN_IF_ERROR(CreateBuffer(staging, bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
-        BIWA_RETURN_IF_ERROR(WriteBuffer(staging, rgba8));
+        BIWA_RETURN_IF_ERROR(WriteBuffer(staging, bytes));
         BIWA_RETURN_IF_ERROR(BeginCommands());
         UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, true);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {extent.width, extent.height, slices};
         vk.CmdCopyBufferToImage(commands, staging.buffer, image.image, image.layout, 1, &copy);
         return EndAndSubmit();
     };
     auto result = upload();
-    if (result) {
-        image.guest_uploads[{0, 0}] = digest;
-    } else {
-        vk.DeviceWaitIdle(device);
-    }
+    if (!result) vk.DeviceWaitIdle(device);
     ReleaseBuffer(staging);
     return result;
+}
+
+Status VulkanFrame::Impl::UploadTexture(const FrameCopyRegion& destination, std::span<const std::byte> bytes) {
+    const auto [w, h] = destination.size;
+    const auto [width, height] = destination.extent;
+    if (!destination.color_format || !w || !h || destination.x >= width || w > width - destination.x ||
+        destination.y >= height || h > height - destination.y) {
+        return Fail(Errc::kInvalidArgument, "invalid Vulkan texture upload region");
+    }
+    const auto format = ColorFormat(*destination.color_format);
+    if (CompressedBytes(format) || bytes.size() != std::uint64_t{w} * h * ColorTexelBytes(format)) {
+        return Fail(Errc::kInvalidArgument, "expected uncompressed texture data matching the upload region");
+    }
+    const auto target = TargetImage(destination.texture, destination.extent, format, format, false);
+    if (!target) return std::unexpected(target.error());
+    auto& image = *target->image;
+    const bool full = w == width && h == height;
+    if (!full && !image.initialized) {
+        return Fail(Errc::kInvalidArgument, "partial upload requires initialized texture contents");
+    }
+    Sha256Digest digest{};
+    if (full) {
+        digest = Sha256Of(bytes);
+        const auto prior = image.guest_uploads.find({0, 0});
+        if (prior != image.guest_uploads.end() && prior->second == digest) {
+            stats.image_bytes_reused += bytes.size();
+            return {};
+        }
+    }
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {static_cast<std::int32_t>(destination.x), static_cast<std::int32_t>(destination.y), 0};
+    copy.imageExtent = {w, h, 1};
+    BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, bytes));
+    image.initialized = true;
+    image.initialized_slices.emplace(0, 0);
+    if (full) image.guest_uploads[{0, 0}] = digest;
+    else image.guest_uploads.erase({0, 0});
+    return {};
 }
 
 Status VulkanFrame::Impl::UploadCube(std::uint64_t key, FrameExtent extent, FrameColorFormat format,
@@ -1203,30 +1247,15 @@ Status VulkanFrame::Impl::UploadCube(std::uint64_t key, FrameExtent extent, Fram
         stats.image_bytes_reused += rgba8.size();
         return {};
     }
-    BufferAllocation staging;
-    const auto upload = [&]() -> Status {
-        BIWA_RETURN_IF_ERROR(CreateBuffer(staging, rgba8.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
-        BIWA_RETURN_IF_ERROR(WriteBuffer(staging, rgba8));
-        BIWA_RETURN_IF_ERROR(BeginCommands());
-        UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, true);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, first_layer, count};
-        copy.imageExtent = {width, width, 1};
-        vk.CmdCopyBufferToImage(commands, staging.buffer, image.image, image.layout, 1, &copy);
-        return EndAndSubmit();
-    };
-    auto result = upload();
-    if (result) {
-        for (unsigned i = 0; i < count; ++i) {
-            image.initialized_slices.emplace(level, first_layer + i);
-            image.guest_uploads[{level, first_layer + i}] = digests[i];
-        }
-    } else {
-        vk.DeviceWaitIdle(device);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, first_layer, count};
+    copy.imageExtent = {width, width, 1};
+    BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, rgba8));
+    for (unsigned i = 0; i < count; ++i) {
+        image.initialized_slices.emplace(level, first_layer + i);
+        image.guest_uploads[{level, first_layer + i}] = digests[i];
     }
-    ReleaseBuffer(staging);
-    return result;
+    return {};
 }
 
 Result<VkImageView> VulkanFrame::Impl::View(ImageAllocation& image, ImageViewKey key) {
@@ -3946,6 +3975,13 @@ Status VulkanFrame::SubmitCommands(std::span<const FrameCommand> commands, std::
 Result<std::vector<std::byte>> VulkanFrame::ReadTexture(const FrameCopyRegion& source) {
     if (!impl_) return Fail(Errc::kInvalidArgument, "the Vulkan renderer is closed");
     auto result = impl_->ReadTexture(source);
+    if (!result) impl_.reset();
+    return result;
+}
+
+Status VulkanFrame::UploadTexture(const FrameCopyRegion& destination, std::span<const std::byte> bytes) {
+    if (!impl_) return Fail(Errc::kInvalidArgument, "the Vulkan renderer is closed");
+    auto result = impl_->UploadTexture(destination, bytes);
     if (!result) impl_.reset();
     return result;
 }
