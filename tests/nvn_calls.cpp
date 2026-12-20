@@ -112,6 +112,44 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     if (!issue(0xc0200104) || !issue(0xc0200104, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
     words = {0, handle};
     if (!issue(0xc008010e) || !words[0]) return false;
+    constexpr char decoder_path[] = "/dev/nvhost-nvdec";
+    cpu.x[0] = kMemory;
+    if (!Write(&memory, kMemory, decoder_path, sizeof(decoder_path)) ||
+        NvnFrame::Driver(&cpu, &context, Call::kOpen) != BIWA_NSO_OK) return false;
+    const auto channel = cpu.x[0];
+    const auto media = [&](unsigned request, BiwaNsoResult expected = BIWA_NSO_OK) {
+        cpu.x[0] = channel;
+        cpu.x[1] = request;
+        cpu.x[2] = arg;
+        cpu.x[3] = request == 0x40044801 ? 4 : 8;
+        return Write(&memory, arg, words.data(), sizeof(words)) &&
+               NvnFrame::Driver(&cpu, &context, Call::kIoctl) == expected &&
+               Read(&memory, arg, words.data(), sizeof(words));
+    };
+    words = {static_cast<std::uint32_t>(descriptor)};
+    if (!media(0x40044801)) return false;
+    constexpr auto failed = BIWA_NSO_HOST_CALLBACK_FAILED;
+    words = {2, 0, 0, handle, 0, 0xffffffff, 0};
+    if (!media(0xc01c0009, failed) || words[4] || !media(0xc0140009, failed)) return false;
+    words = {1, 0, 0, handle};
+    if (!media(0xc014000a, failed) || !media(0xc0140009) || !words[4] || words[4] % 4096) return false;
+    const auto dma = words[4];
+    words = {UINT32_MAX, 0, 0, 0, handle, 0, 1};
+    if (!media(0xc01c0001, failed) || !frame.failure()->message().contains("submit counts")) return false;
+    words = {1, 0, 0, 0, handle, 8192, 1};
+    if (!media(0xc01c0001, failed) || !frame.failure()->message().contains("command buffer 0")) return false;
+    words[5] = 8188;
+    const auto original = words;
+    if (!media(0xc01c0001, failed) || words != original ||
+        !frame.failure()->message().contains("/dev/nvhost-nvdec submit 0xc01c0001: buffers=1 words=1")) return false;
+    words = {1, 0, 0, handle};
+    if (!media(0xc0140009) || words[4] != dma || !media(0xc014000a)) return false;
+    words = {handle};
+    if (!issue(0xc0180105, failed)) return false;
+    words = {1, 0, 0, handle};
+    if (!media(0xc014000a) || !media(0xc014000a, failed)) return false;
+    cpu.x[0] = channel;
+    if (NvnFrame::Driver(&cpu, &context, Call::kClose) != BIWA_NSO_OK) return false;
     words = {handle};
     if (!issue(0xc0180105) || words[4] != 8192 || words[5] ||
         ((std::uint64_t{words[3]} << 32) | words[2]) != kResourceStorage ||

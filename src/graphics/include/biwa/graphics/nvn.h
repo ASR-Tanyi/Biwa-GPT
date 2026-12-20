@@ -686,14 +686,23 @@ class NvnFrame {
         std::uint64_t address = 0;
     };
     enum class DriverDevice { kNvMap, kControl, kNvdec, kVic };
+    struct MediaMapping {
+        std::uint32_t handle;
+        std::uint32_t size;
+        std::uint32_t references;
+    };
     struct DriverFile {
         DriverDevice device;
         std::uint32_t bound_nvmap = 0;
         std::uint32_t submit_timeout_ms = 0;
         std::uint32_t syncpoint_id = 0;
         std::uint32_t syncpoint_value = 0;
+        std::map<std::uint32_t, MediaMapping> mappings{};  // Channel-local DMA address to NvMap object.
     };
     std::map<std::uint32_t, DriverFile> driver_files_;
+    BiwaNsoResult InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context, const DriverFile& channel,
+                                     std::string_view path);
+    BiwaNsoResult MapMediaBuffers(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel, bool unmap);
     BiwaNsoResult DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, DriverCall call, const char* name);
     std::uint32_t nvmap_fd_ = 0, next_driver_fd_ = 1, next_nvmap_handle_ = 1;
     std::map<std::uint32_t, NvMapObject> nvmap_objects_;

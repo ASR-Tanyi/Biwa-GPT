@@ -14,6 +14,9 @@ namespace {
 constexpr std::uint32_t kGetSyncpoint = 0xc0080002;
 constexpr std::uint32_t kReadSyncpoint = 0xc0080014;
 constexpr std::uint32_t kSetSubmitTimeout = 0x40040007;
+constexpr std::uint32_t kSubmit = 0xc0000001;
+constexpr std::uint32_t kMapBuffer = 0xc0000009;
+constexpr std::uint32_t kUnmapBuffer = 0xc000000a;
 constexpr std::uint32_t kSetNvMapFd = 0x40044801;
 constexpr std::uint32_t kCreate = 0xc0080101;
 constexpr std::uint32_t kAlloc = 0xc0200104;
@@ -48,6 +51,101 @@ BiwaNsoResult NvnFrame::Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall
     return result;
 }
 
+// Decode only the submission envelope. No fence writes, counter increments
+// or command buffer changes are permitted before a real engine executes it.
+BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context, const DriverFile& channel,
+                                           std::string_view path) {
+    constexpr auto name = "NvOsDrvIoctl";
+    const auto request = static_cast<std::uint32_t>(cpu.x[1]);
+    const auto bytes = (request >> 16) & 0x3fff;
+    if (!channel.bound_nvmap || static_cast<std::uint32_t>(cpu.x[3]) != 8 || bytes < 16 || bytes % 4) {
+        return Stop(name, "invalid nvhost submit layout or unbound channel");
+    }
+    std::vector<std::uint32_t> words(bytes / 4);
+    if (!biwa_checked_read(&context, cpu.x[2], words.data(), bytes)) return Fault(context, cpu.x[2]);
+    // Header, command buffers, relocations with a shift per entry, syncpoint
+    // increments and optional output fences. Check all counts before indexing.
+    const std::uint64_t buffers = words[0], relocs = words[1], increments = words[2], fences = words[3];
+    if (4 + 3 * buffers + 5 * relocs + 5 * increments + fences != words.size()) {
+        return Stop(name, "invalid nvhost submit counts");
+    }
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < buffers; ++i) {
+        const auto index = 4 + i * 3;
+        const auto object = nvmap_objects_.find(words[index]);
+        const auto offset = words[index + 1], count = words[index + 2];
+        const auto length = std::uint64_t{count} * 4;
+        if (object == nvmap_objects_.end() || !object->second.address || offset % 4 || !count ||
+            offset + length > object->second.size) {
+            return Stop(name, std::format("invalid nvhost command buffer {} (offset {:#x}, words {})", i, offset, count));
+        }
+        const auto address = object->second.address + offset;
+        if (!context.probe || !context.probe(context.state, address, static_cast<std::size_t>(length), false)) {
+            return Fault(context, address);
+        }
+        total += count;
+    }
+    return Stop(name, std::format("unsupported {} submit {:#x}: buffers={} words={} relocations={} "
+                                  "syncpoint_increments={} fences={} mapped_buffers={} timeout_ms={}",
+                                  path, request, buffers, total, relocs, increments, fences,
+                                  channel.mappings.size(), channel.submit_timeout_ms));
+}
+
+BiwaNsoResult NvnFrame::MapMediaBuffers(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel, bool unmap) {
+    constexpr auto name = "NvOsDrvIoctl";
+    // NvOs passes the entry stride in W3. The ioctl encodes the whole inline
+    // array following a 12-byte header (count, reserved word, cache flag).
+    const auto bytes = (static_cast<std::uint32_t>(cpu.x[1]) >> 16) & 0x3fff;
+    if (!channel.bound_nvmap || static_cast<std::uint32_t>(cpu.x[3]) != 8 || bytes < 12 || (bytes - 12) % 8) {
+        return Stop(name, "invalid nvhost buffer mapping layout or unbound channel");
+    }
+    const auto arg = cpu.x[2];
+    std::vector<std::uint32_t> words(bytes / 4);
+    if (!context.probe || !context.probe(context.state, arg, bytes, true) ||
+        !biwa_checked_read(&context, arg, words.data(), bytes)) return Fault(context, arg);
+    if (words[0] != (bytes - 12) / 8 || (words[2] & 0xff) != 0) {
+        return Stop(name, "invalid nvhost mapping count or unsupported cache flag");
+    }
+
+    // Stage the whole batch. A bad later handle or a failed reply must leave
+    // both the guest array and the live mapping reference counts unchanged.
+    auto mappings = channel.mappings;
+    for (std::size_t i = 3; i < words.size(); i += 2) {
+        const auto handle = words[i];
+        const auto object = nvmap_objects_.find(handle);
+        if (object == nvmap_objects_.end() || !object->second.address) {
+            return Stop(name, std::format("unallocated nvhost buffer handle {:#x}", handle));
+        }
+        const auto found = std::ranges::find_if(mappings, [handle](const auto& item) {
+            return item.second.handle == handle;
+        });
+        if (unmap) {
+            if (found == mappings.end()) return Stop(name, "nvhost buffer is not mapped on this channel");
+            if (--found->second.references == 0) mappings.erase(found);
+            words[i + 1] = 0;
+        } else if (found != mappings.end()) {
+            if (found->second.references == UINT32_MAX) return Stop(name, "nvhost mapping references exhausted");
+            ++found->second.references;
+            words[i + 1] = found->first;
+        } else {
+            // Reserve page zero and reuse holes in the 32-bit device address space.
+            const auto size = object->second.size;
+            std::uint64_t base = kPage;
+            for (const auto& [address, mapping] : mappings) {
+                if (base + size <= address) break;
+                base = std::uint64_t{address} + mapping.size;
+            }
+            if (base + size > (UINT64_C(1) << 32)) return Stop(name, "nvhost address space exhausted");
+            words[i + 1] = static_cast<std::uint32_t>(base);
+            mappings.emplace(words[i + 1], MediaMapping{handle, size, 1});
+        }
+    }
+    if (!biwa_checked_write(&context, arg, words.data(), bytes)) return Fault(context, arg);
+    channel.mappings.swap(mappings);
+    cpu.x[0] = 0;
+    return BIWA_NSO_OK;
+}
+
 BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, DriverCall call, const char* name) {
     static constexpr std::array<std::string_view, 4> paths{
         "/dev/nvmap", "/dev/nvhost-ctrl", "/dev/nvhost-nvdec", "/dev/nvhost-vic"};
@@ -80,7 +178,10 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
         if (fd == nvmap_fd_) {
             nvmap_objects_.clear();
             nvmap_fd_ = 0;
-            for (auto& entry : driver_files_) entry.second.bound_nvmap = 0;
+            for (auto& entry : driver_files_) {
+                entry.second.bound_nvmap = 0;
+                entry.second.mappings.clear();
+            }
         }
         driver_files_.erase(file);
         cpu.x[0] = 0;
@@ -93,6 +194,11 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
         const bool control = channel.device == DriverDevice::kControl;
         const auto size = static_cast<std::uint32_t>(cpu.x[3]);
         const auto arg = cpu.x[2];
+        const auto operation = request & 0xc000ffffu;
+        if (!control && operation == kSubmit) return InspectMediaSubmit(cpu, context, channel, path);
+        if (!control && (operation == kMapBuffer || operation == kUnmapBuffer)) {
+            return MapMediaBuffers(cpu, context, channel, operation == kUnmapBuffer);
+        }
         if ((!control && request == kGetSyncpoint) || (control && request == kReadSyncpoint)) {
             std::array<std::uint32_t, 2> values{};
             if (size != sizeof(values)) return Stop(name, "invalid syncpoint query size");
@@ -181,6 +287,11 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
             words[0] = handle;
             if (!reply()) return Fault(context, arg);
         } else {
+            for (const auto& entry : driver_files_) {
+                if (std::ranges::any_of(entry.second.mappings, [handle](const auto& mapping) {
+                        return mapping.second.handle == handle;
+                    })) return Stop(name, "cannot free an active nvhost mapping");
+            }
             words[2] = static_cast<std::uint32_t>(object.address);
             words[3] = static_cast<std::uint32_t>(object.address >> 32);
             words[4] = object.size;
