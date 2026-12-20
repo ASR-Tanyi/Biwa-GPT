@@ -298,3 +298,12 @@ The next AOT pass used paired Checked and Fastmem profiles through the opening s
 | Reused | 476 | 204,348,030 | 74 / 0 | 181.3 s |
 
 Both Fastmem runs matched the reference PPM. Checked matched at present 398 with synchronization validation enabled and a reused cache. Startup scheduling changed the number of presents. Interpreted work fell by about 21% compared with the first pair, with little change in elapsed time. The Vulkan driver accepted the warm pipeline cache. Neither pair demonstrates a wall-clock gain from disk caching.
+
+For the next pass, samples from both memory modes through the overhead dungeon room were mapped to function boundaries in the pinned modules' unwind tables. Biwa accepted another 64 main and 48 SDK entries at recovery commit `0257140`. The isolated Fastmem runs on a resumed Linux cloud host used the same reference image, two Lavapipe workers and separate copies of the same save metadata.
+
+| Biwa disk cache | Presents | Interpreted instructions | Shader hits / misses | Elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 386 | 165,044,290 | 0 / 74 | 295.1 s |
+| Reused | 384 | 164,843,493 | 74 / 0 | 295.4 s |
+
+Both PPM hashes matched the reference. Vulkan accepted the pipeline cache on the second run. The runs skipped about 5.6 MB and 3.9 MB of buffer uploads respectively. Neither skipped image uploads before this endpoint. The instruction counts fell by about 19% from the preceding pair. Host conditions and present counts varied between pairs, so the elapsed times cannot isolate the effect of the new AOT entries. Within the new pair the warm cache provided no measurable timing benefit.
