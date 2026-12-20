@@ -738,6 +738,36 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("The applet message event must start signaled and clear after the launch focus message");
     }
 
+    auto get_media = kGetSet;
+    get_media[8] = 0x753a6d6d;
+    if (!send(manager, get_media) || !moved()) return Failure("SM must open mm:u");
+    const auto media = reply[3];
+    std::array<std::uint32_t, 13> initialize{6, 11, 0, 0, kSfci, 1, 4, 0, 5, 8, 0, 0, 0};
+    if (!send(media, initialize) || !response(0, 7) || !reply[8]) return Failure("NVDEC needs a clock request ID");
+    const auto clock_id = reply[8];
+    auto get_rate = kMakeLanguage;
+    get_rate[6] = 7;
+    get_rate[8] = clock_id;
+    auto set_rate = initialize;
+    set_rate[6] = 6;
+    set_rate[8] = clock_id;
+    set_rate[9] = 307200000;
+    set_rate[10] = 0;
+    auto finalize = get_rate;
+    finalize[6] = 5;
+    auto short_set = get_rate;
+    short_set[6] = 6;
+    if (!send(media, get_rate) || !response(0, 7) || reply[8] ||
+        !send(media, set_rate) || !response(0) || !rejected(media, short_set, 0x1c01) ||
+        !send(media, get_rate) || !response(0, 7) || reply[8] != set_rate[9] ||
+        !send(manager, get_media) || !moved()) return Failure("mm:u must retain each validated clock rate");
+    const auto other_media = reply[3];
+    if (!rejected(other_media, get_rate, 0x1c01) || !with_handle(kCloseHandle, other_media, 0) ||
+        !send(media, finalize) || !response(0) || !rejected(media, get_rate, 0x1c01) ||
+        !rejected(media, finalize, 0x1c01) || !with_handle(kCloseHandle, media, 0)) {
+        return Failure("NVDEC clock request IDs must be live and owned by the calling session");
+    }
+
     auto get_hid = kGetSet;
     get_hid[8] = 0x00646968;
     if (!send(manager, get_hid) || !moved()) {
@@ -802,9 +832,24 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !rejected(hid, unreadable_ids, 0xd401) || !send(hid, set_npad_ids) || !response(0) ||
         !send(hid, set_npad_styles) || !response(0) || !send(hid, get_npad_styles) || !response(0, 7) ||
         reply[8] != 0x1f ||
-        !send(hid, get_style_event) || !response(0, 0x80000004) || reply[2] != 2 ||
-        !with_handle(kCloseHandle, reply[3], 0)) {
+        !send(hid, get_style_event) || !response(0, 0x80000004) || reply[2] != 2 || !reply[3]) {
         return Failure("HID Npad initialization must validate the applet and controller list and return a copied event");
+    }
+    const auto handheld_event = reply[3];
+    const auto poll_style = [&](std::uint32_t handle, bool ready) {
+        return context->write(context->state, cpu->sp - 16, &handle, sizeof(handle)) &&
+               poll_event(ready ? 0 : 0xea01);
+    };
+    auto player_request = get_style_event;
+    player_request[12] = 0;
+    if (!poll_style(handheld_event, true) || !with_handle(0x17, handheld_event, 0) ||
+        !send(hid, player_request) || !response(0, 0x80000004) || !reply[3]) {
+        return Failure("HID style events must report the initial state and support ResetSignal");
+    }
+    const auto player_event = reply[3];
+    if (!poll_style(player_event, true) || !with_handle(0x17, player_event, 0) ||
+        !send(hid, set_npad_styles) || !response(0) || !poll_style(handheld_event, false)) {
+        return Failure("An unchanged style must leave its update event cleared");
     }
     constexpr std::array<std::uint32_t, 2> devices{0x2004, 0x12004};
     constexpr std::array<float, 8> vibration{0.5f, 160, 0.25f, 320, 0, 160, 0, 320};
@@ -873,6 +918,7 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!map_shared(0x13, shared, 0x40000, 3, 0xd801) || !map_shared(0x13, shared, 0x40000, 1, 0) ||
         !context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) || hid_byte != 0 ||
         !check_word(player_one, 0) || !check_word(handheld, 2) ||
+        !check_word(handheld + 0x378 + 0x20, 2) || !check_word(handheld + 0x1408 + 0x20, 2) ||
         !check_word(handheld + 0x378 + 0x18, 1) || !check_word(handheld + 0x378 + 0x28, 1) ||
         !check_word(handheld + 0x378 + 0x30, 0) || !check_word(handheld + 0x378 + 0x48, 0x15) ||
         !check_word(handheld + 0x1408 + 0x48, 0x15) ||
@@ -887,7 +933,7 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     const BiwaPadState pressed{0x401, {-32767, 123, 456, 32767}}, released{};
     if (!context->publish_npad || !context->publish_npad(context->state, &pressed) ||
         !check_word(handheld + 0x378 + 0x10, 1) || !check_word(handheld + 0x378 + 0x18, 2) ||
-        !check_word(handheld + 0x378 + 0x50, 2) || !check_word(handheld + 0x378 + 0x58, 2) ||
+        !check_word(handheld + 0x378 + 0x50, 4) || !check_word(handheld + 0x378 + 0x58, 2) ||
         !check_word(handheld + 0x378 + 0x60, 0x401) || !check_word(handheld + 0x378 + 0x68, 0xffff8001) ||
         !check_word(handheld + 0x1408 + 0x74, 32767) ||
         !map_shared(0x14, shared, 0x40000, 0, 0) || !map_shared(0x13, shared, 0x40000, 1, 0) ||
@@ -901,6 +947,25 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !check_word(handheld + 0x378 + 0x28, 18) || !check_word(handheld + 0x378 + 0x30, 0) ||
         !check_word(handheld + 0x1408 + 0x38, 0) || !check_word(handheld + 0x1408 + 0x60, 0x401)) {
         return Failure("HID history must wrap, release the stick and retain the previous press");
+    }
+    auto disconnect = activate_npad;
+    disconnect[10] = 107;
+    for (const auto id : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 0x20u}) {
+        disconnect[12] = id;
+        if (!send(hid, disconnect) || !response(0) || !check_word(handheld, 2) ||
+            !poll_style(handheld_event, false)) return Failure("DisconnectNpad must preserve the rail controllers");
+    }
+    disconnect[12] = 8;
+    if (!rejected(hid, disconnect, 0x1c01)) return Failure("DisconnectNpad must reject invalid IDs");
+    // Walk the same 17 records the SDK can inspect, including the wrapped tail.
+    for (unsigned i = 0; i < 17; ++i) {
+        const auto number = i == 0 ? 18u : i + 1;
+        for (const auto ring : {0x378u, 0x1408u}) {
+            const auto record = handheld + ring + 0x20 + i * 0x30;
+            if (!check_word(record, number * 2) || !check_word(record + 8, number)) {
+                return Failure("Each published Npad record needs an even guard and a consecutive sample number");
+            }
+        }
     }
     open_controller[10] = 11;  // GetLibraryAppletCreator.
     if (!send(applet, open_controller) || reply[4] != 1 || reply[10] != 0 || !reply[12]) {
@@ -1003,13 +1068,19 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!exercise_controller(0x20, true, true) || !exercise_controller(0, false, false)) {
         return Failure("Controller support must select handheld only in single mode and signal completion once");
     }
+    if (!poll_style(handheld_event, false) || !poll_style(player_event, false)) {
+        return Failure("Button and stick samples must not signal a controller style change");
+    }
     set_npad_styles[12] = 1;
     if (!send(hid, set_npad_styles) || !response(0) ||
+        !poll_style(handheld_event, true) || !poll_style(player_event, true) ||
+        !with_handle(0x17, handheld_event, 0) || !with_handle(0x17, player_event, 0) ||
         !check_word(handheld, 0) || !check_word(handheld + 0x378 + 0x18, 0) ||
         !check_word(player_one, 1) || !check_word(player_one + 0x28 + 0x48, 1)) {
         return Failure("HID must update existing mappings when the supported style changes to FullKey");
     }
     if (!context->publish_npad(context->state, &pressed) || !check_word(player_one + 0x28 + 0x60, 0x401) ||
+        !check_word(player_one + 0x28 + 0x20, 38) || !check_word(player_one + 0x1408 + 0x50, 40) ||
         !check_word(player_one + 0x28 + 0x28, 19) || !check_word(player_one + 0x1408 + 0x58, 20) ||
         !check_word(player_one + 0x1408 + 0x78, 1) || !check_word(handheld + 0x378 + 0x60, 0)) {
         return Failure("HID must restart input history on FullKey without updating the retired slot");
@@ -1017,8 +1088,18 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!exercise_controller(0, false, true) || !with_handle(kCloseHandle, applet, 0)) {
         return Failure("Controller support must return Player 1 for a compatible FullKey pad");
     }
+    disconnect[12] = 0;
+    if (!send(hid, disconnect) || !response(0) || !check_word(player_one, 0) ||
+        !poll_style(player_event, true) || !with_handle(0x17, player_event, 0) ||
+        !send(hid, set_npad_styles) || !response(0) || !check_word(player_one, 0) ||
+        !poll_style(player_event, false) || !send(hid, activate_npad) || !response(0) ||
+        !check_word(player_one, 1) || !poll_style(player_event, true) || !with_handle(0x17, player_event, 0)) {
+        return Failure("The virtual FullKey pad must remain detached until Npad reactivation");
+    }
     set_npad_styles[12] = 4;
     if (!send(hid, set_npad_styles) || !response(0) || !check_word(player_one, 0) ||
+        !poll_style(handheld_event, false) || !poll_style(player_event, true) ||
+        !with_handle(kCloseHandle, handheld_event, 0) || !with_handle(kCloseHandle, player_event, 0) ||
         !map_shared(0x14, shared, 0x40000, 0, 0) || context->read(context->state, mapped_address, &hid_byte, sizeof(hid_byte)) ||
         !with_handle(kCloseHandle, shared, 0) || !with_handle(kCloseHandle, resource, 0) || !with_handle(kCloseHandle, hid, 0)) {
         return Failure("HID must disconnect the pad when its style is excluded and allow explicit unmapping");

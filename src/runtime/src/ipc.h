@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,7 +51,7 @@ enum class IpcService {
     kManager, kSettings, kFilesystem, kStorage, kTime, kSystemClock, kSteadyClock, kTimeZone, kApm, kApmSession,
     kAppletRoot, kAppletProxy, kAppletFunctions, kAppletLibrary, kAppletCommon, kAppletSelf, kAppletWindow,
     kAppletAudio, kAppletDisplay, kAppletDebug, kIdleEvent, kAppletMessageEvent, kAppletLaunchableEvent,
-    kLibraryApplet, kAppletStateEvent,
+    kLibraryApplet, kManualResetEvent,
     kHid, kHidResource, kHidSharedMemory, kVibrationList,
     kViRoot, kViApplication, kBinder,
     kLogService, kLogger, kAddOnContent, kErrorContext, kParentalControlFactory, kParentalControl, kTimeSharedMemory,
@@ -58,12 +59,13 @@ enum class IpcService {
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
     kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory, kAudioRendererManager,
     kAudioRenderer, kAudioRendererEvent, kTransferMemory, kAudioDevice, kSaveFilesystem, kSaveFile, kSaveDirectory,
+    kMultimedia,
 };
 
 struct IpcEvent {
     IpcService kind;
     std::weak_ptr<HeadlessAudioRenderer> renderer;
-    std::shared_ptr<bool> applet_signal{};
+    std::shared_ptr<bool> event_signal{};
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -120,7 +122,8 @@ class Ipc {
         bool domain = false;
         std::shared_ptr<HeadlessAudioRenderer> renderer;
         std::weak_ptr<HeadlessAudioRenderer> renderer_event;
-        std::shared_ptr<bool> applet_signal{};
+        std::shared_ptr<bool> event_signal{};
+        std::map<std::uint32_t, std::uint32_t> decoder_rates{};
         std::uint64_t transfer_address = 0;
         std::uint64_t transfer_size = 0;
         SaveObject save{};
@@ -203,11 +206,15 @@ class Ipc {
     std::uint32_t bootstrap_thread_handle_;
     std::uint32_t next_handle_ = 0x10000;
     std::uint32_t next_domain_id_ = 1;
+    std::uint32_t next_media_request_ = 1;
     std::array<std::uint32_t, 2> performance_configurations_{0x20003, 0x20003};
     std::uint32_t npad_styles_ = 0;
     std::uint32_t npad_ids_ = 0;
     bool npad_active_ = false;
+    bool npad_full_key_detached_ = false;
     std::uint32_t npad_published_style_ = 0;
+    // Player 1-8, handheld and the system controller, in shared memory order.
+    std::array<std::weak_ptr<bool>, 10> npad_style_events_{};
     NpadLifo npad_lifo_;
     std::uint64_t npad_sample_number_ = 0;
     std::uint32_t npad_hold_type_ = 0;

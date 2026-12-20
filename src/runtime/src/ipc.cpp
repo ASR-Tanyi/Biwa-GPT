@@ -191,7 +191,10 @@ void AppendNpad(NpadLifo& lifo, std::uint32_t style, std::uint64_t number, std::
     if (lifo.count) lifo.tail = (lifo.tail + 1) % lifo.capacity;
     lifo.timestamp = ticks;
     lifo.count = std::min(lifo.count + 1, lifo.capacity);
-    lifo.records[lifo.tail] = {number, number, pad, style == kNpadHandheld ? connected | rails : connected, 0};
+    // The SDK retries reads while the guard is odd. PublishShared copies the
+    // completed record under the memory lock, so expose the even sequence only.
+    const auto guard = number << 1;
+    lifo.records[lifo.tail] = {guard, number, pad, style == kNpadHandheld ? connected | rails : connected, 0};
 }
 
 void WriteNpad(std::span<std::byte> entry, std::uint32_t style, const NpadLifo& lifo) {
@@ -263,7 +266,7 @@ std::string_view ServiceName(IpcService service) {
         "appletOE/IApplicationFunctions", "appletOE/ILibraryAppletCreator", "appletOE/ICommonStateGetter",
         "appletOE/ISelfController", "appletOE/IWindowController", "appletOE/IAudioController",
         "appletOE/IDisplayController", "appletOE/IDebugFunctions", "KReadableEvent", "KAppletMessageEvent",
-        "KLibraryAppletLaunchableEvent", "appletOE/ILibraryAppletAccessor", "KAppletStateChangedEvent",
+        "KLibraryAppletLaunchableEvent", "appletOE/ILibraryAppletAccessor", "KManualResetEvent",
         "hid", "hid/IAppletResource", "KSharedMemory", "hid/IActiveVibrationDeviceList",
         "vi:u", "vi:u/IApplicationDisplayService", "vi:u/IHOSBinderDriver",
         "lm", "lm/ILogger", "aoc:u", "ectx:aw", "pctl", "pctl/IParentalControlService", "time:u/KSharedMemory",
@@ -273,9 +276,9 @@ std::string_view ServiceName(IpcService service) {
         "vi/KDisplayVsyncEvent",
         "pl:u", "pl:u/KSharedMemory",
         "audren:u", "audren:u/IAudioRenderer", "audren:u/KReadableEvent", "KTransferMemory", "audren:u/IAudioDevice",
-        "fsp-srv/IFileSystem", "fsp-srv/IFile", "fsp-srv/IDirectory",
+        "fsp-srv/IFileSystem", "fsp-srv/IFile", "fsp-srv/IDirectory", "mm:u",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kSaveDirectory) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kMultimedia) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -753,8 +756,8 @@ std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
         session->object->service == IpcService::kAudioRendererEvent) {
         return IpcEvent{IpcService::kAudioRendererEvent, session->object->renderer_event};
     }
-    if (handle && session != sessions_.end() && session->object && session->object->applet_signal) {
-        return IpcEvent{IpcService::kAppletStateEvent, {}, session->object->applet_signal};
+    if (handle && session != sessions_.end() && session->object && session->object->event_signal) {
+        return IpcEvent{IpcService::kManualResetEvent, {}, session->object->event_signal};
     }
     return std::nullopt;
 }
@@ -768,7 +771,7 @@ std::chrono::steady_clock::time_point Ipc::EventDeadline(const IpcEvent& event) 
     if (const auto audio = event.renderer.lock()) {
         return audio->EventDeadline();
     }
-    const bool ready = (event.applet_signal && *event.applet_signal) || event.kind == IpcService::kAppletLaunchableEvent ||
+    const bool ready = (event.event_signal && *event.event_signal) || event.kind == IpcService::kAppletLaunchableEvent ||
                        (event.kind == IpcService::kAppletMessageEvent && initial_focus_pending_);
     return ready ? Clock::time_point::min() : Clock::time_point::max();
 }
@@ -779,7 +782,7 @@ std::uint32_t Ipc::ClearEvent(std::uint32_t handle, bool reset) {
     if (!session || !session->object) {
         return kResultInvalidHandle;
     }
-    if (auto& signal = session->object->applet_signal) {
+    if (auto& signal = session->object->event_signal) {
         return std::exchange(*signal, false) || !reset ? 0 : kInvalidState;
     }
     if (session->object->service == IpcService::kAppletLaunchableEvent) {
@@ -1510,9 +1513,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControllerApplet(
     }
     switch (request.command) {
         case 0: {  // GetAppletStateChangedEvent
-            const auto event = Open(IpcService::kAppletStateEvent);
+            const auto event = Open(IpcService::kManualResetEvent);
             if (event.handle) {
-                Find(event.handle)->object->applet_signal = applet.signal;
+                Find(event.handle)->object->event_signal = applet.signal;
             }
             return IpcReply{.result = event.result, .copy_handle = event.handle};
         }
@@ -1986,7 +1989,7 @@ bool Ipc::SampleNpad(GuestMemory& memory, std::uint64_t ticks, const BiwaPadStat
 bool Ipc::PublishNpad(GuestMemory& memory) {
     // Expose one controller, preferring the built-in pad in handheld mode.
     const bool handheld = (npad_styles_ & kNpadHandheld) && (npad_ids_ & kNpadHandheldIdBit);
-    const bool full_key = (npad_styles_ & kNpadFullKey) && (npad_ids_ & 1);
+    const bool full_key = !npad_full_key_detached_ && (npad_styles_ & kNpadFullKey) && (npad_ids_ & 1);
     const auto style = !npad_active_ ? 0u : handheld ? kNpadHandheld : full_key ? kNpadFullKey : 0u;
     if (style == npad_published_style_) {
         return true;
@@ -2006,6 +2009,12 @@ bool Ipc::PublishNpad(GuestMemory& memory) {
                 return false;
             }
         }
+    }
+    // Signal only after every mapping reflects the connection change. Ordinary
+    // samples and repeated style configuration must leave cleared events alone.
+    for (const auto changed : {npad_published_style_, style}) {
+        if (!changed) continue;
+        if (auto signal = npad_style_events_[changed == kNpadHandheld ? 8 : 0].lock()) *signal = true;
     }
     npad_published_style_ = style;
     return true;
@@ -2341,6 +2350,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
         }
         case 100:  // SetSupportedNpadStyleSet
         case 106:  // AcquireNpadStyleSetUpdateEventHandle
+        case 107:  // DisconnectNpad
         case 109:  // ActivateNpadWithRevision
         case 124:  // SetNpadJoyAssignmentModeDual
             if (!request.sends_pid || request.payload_bytes != (request.command == 106 ? 24 : 16)) {
@@ -2419,10 +2429,27 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
             if (!IsNpadId(request.payload[0])) {
                 return std::unexpected(kInvalidArgument);
             }
-            const auto event = Open(IpcService::kIdleEvent);
+            const auto id = request.payload[0];
+            auto& slot = npad_style_events_[id == kNpadHandheldId ? 8 : id == 0x10 ? 9 : id];
+            auto signal = slot.lock();
+            if (!signal) signal = std::make_shared<bool>(true);  // Report the initial style once.
+            const auto event = Open(IpcService::kManualResetEvent);
+            if (event.handle) {
+                slot = signal;
+                Find(event.handle)->object->event_signal = std::move(signal);
+            }
             return IpcReply{.result = event.result, .copy_handle = event.handle};
         }
+        case 107: {
+            const auto id = request.payload[0];
+            if (!IsNpadId(id)) return std::unexpected(kInvalidArgument);
+            // The SDK disconnects wireless pads when switching to handheld.
+            // Empty slots and the built-in controllers on the rails stay as-is.
+            if (id == 0 && npad_published_style_ == kNpadFullKey) npad_full_key_detached_ = true;
+            break;
+        }
         case 109:
+            npad_full_key_detached_ = false;
             npad_active_ = true;
             break;
         case 120: {
@@ -2557,6 +2584,34 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kSteadyClock:
         case IpcService::kTimeZone:
             return DispatchTime(service, request);
+        case IpcService::kMultimedia: {
+            // mm:u arbitrates clock requests. There is no host clock transition
+            // to wait for. Each request retains its own guest rate until finalized.
+            if (request.command < 4 || request.command > 7) return IpcReply{.result = kUnknownCommand};
+            const auto bytes = request.command == 4 || request.command == 6 ? 12u : 4u;
+            if (request.sends_pid || request.payload_bytes != bytes) return std::unexpected(kInvalidArgument);
+            auto& rates = session.decoder_rates;
+            const auto key = request.payload[0];
+            if (request.command == 4) {  // Initialize, NVDEC with the SDK's default request settings.
+                if (key != 5 || request.payload[1] != 8 || request.payload[2] != 0) {
+                    return std::unexpected(kUnsupported);
+                }
+                if (!next_media_request_ || next_media_request_ == UINT32_MAX) return IpcReply{.result = kOutOfHandles};
+                const auto id = next_media_request_++;
+                rates.emplace(id, 0);
+                return IpcReply{.payload = {id}, .payload_words = 1};
+            }
+            const auto rate = rates.find(key);
+            if (rate == rates.end()) return std::unexpected(kInvalidArgument);
+            if (request.command == 5) {  // Finalize
+                rates.erase(rate);
+            } else if (request.command == 6) {  // SetAndWait, immediate even with a zero timeout.
+                rate->second = request.payload[1];
+            } else {  // Get
+                return IpcReply{.payload = {rate->second}, .payload_words = 1};
+            }
+            return IpcReply{};
+        }
         case IpcService::kApm:
             if (request.sends_pid || !request.payload.empty()) {
                 return std::unexpected(kInvalidArgument);
@@ -2644,7 +2699,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kFontSharedMemory:
         case IpcService::kIdleEvent:
         case IpcService::kAppletMessageEvent:
-        case IpcService::kAppletStateEvent:
+        case IpcService::kManualResetEvent:
         case IpcService::kAppletLaunchableEvent:
         case IpcService::kDisplayVsyncEvent:
         case IpcService::kAudioRendererEvent:
@@ -2764,6 +2819,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             constexpr std::uint64_t kSettingsName = 0x00746573;  // "set" and zero padding.
             constexpr auto kFilesystemName = UINT64_C(0x007672732d707366);  // "fsp-srv"
             constexpr auto kTimeName = UINT64_C(0x0000753a656d6974);  // "time:u"
+            constexpr std::uint64_t kMultimediaName = 0x753a6d6d;  // "mm:u"
             constexpr std::uint64_t kApmName = 0x006d7061;  // "apm"
             constexpr auto kAppletName = UINT64_C(0x454f74656c707061);  // "appletOE"
             constexpr std::uint64_t kHidName = 0x00646968;  // "hid"
@@ -2787,6 +2843,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                     break;
                 case kTimeName:
                     connection = Open(IpcService::kTime);
+                    break;
+                case kMultimediaName:
+                    connection = Open(IpcService::kMultimedia);
                     break;
                 case kApmName:
                     connection = Open(IpcService::kApm);
@@ -2855,7 +2914,7 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
         return kSessionClosed;
     }
     if (session->service == IpcService::kIdleEvent || session->service == IpcService::kAppletMessageEvent ||
-        session->service == IpcService::kAppletLaunchableEvent || session->service == IpcService::kAppletStateEvent ||
+        session->service == IpcService::kAppletLaunchableEvent || session->service == IpcService::kManualResetEvent ||
         session->service == IpcService::kDisplayVsyncEvent ||
         session->service == IpcService::kAudioRendererEvent || session->service == IpcService::kTransferMemory ||
         IsSharedMemory(session->service)) {
