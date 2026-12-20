@@ -3858,8 +3858,8 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
         // Positive intervals all use FIFO. Only crossing zero can change
         // the swapchain mode, using the same retirement path as a resize.
         if ((display.pacer.interval == 0) != (presentation.present_interval == 0)) display.outdated.store(true);
-        const auto target = display.pacer.Schedule(std::chrono::steady_clock::now(), presentation.present_interval);
-        if (presentation.present_interval) std::this_thread::sleep_until(target);
+        const auto deadline = display.pacer.Schedule(std::chrono::steady_clock::now(), presentation.present_interval);
+        if (presentation.present_interval) std::this_thread::sleep_until(deadline);
         if (display.closed.load() || IsIconic(display.window)) return std::nullopt;
         RECT client{};
         if (!GetClientRect(display.window, &client)) return Fail(Errc::kIo, "cannot query Win32 client extent");
