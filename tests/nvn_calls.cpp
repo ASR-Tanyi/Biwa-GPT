@@ -127,6 +127,75 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
            frame.failure() && frame.failure()->message().contains(other);
 }
 
+bool TestMediaChannels(GuestMemory& memory, BiwaNsoContext context) {
+    using Call = NvnFrame::DriverCall;
+    NvnFrame frame(biwa::graphics::FrameMode::kOffscreen);
+    context.port_data = &frame;
+    BiwaCpu cpu{};
+    const auto open = [&](const char* path) -> std::uint32_t {
+        cpu.x[0] = kMemory;
+        if (!Write(&memory, kMemory, path, std::strlen(path) + 1) ||
+            NvnFrame::Driver(&cpu, &context, Call::kOpen) != BIWA_NSO_OK) return 0;
+        return static_cast<std::uint32_t>(cpu.x[0]);
+    };
+    const auto close = [&](std::uint32_t fd) {
+        cpu.x[0] = fd;
+        return NvnFrame::Driver(&cpu, &context, Call::kClose) == BIWA_NSO_OK && cpu.x[0] == 0;
+    };
+    const auto bind = [&](std::uint32_t fd, std::uint32_t map, BiwaNsoResult expected) {
+        cpu.x[0] = fd;
+        cpu.x[1] = 0x40044801;
+        cpu.x[2] = kMemory;
+        cpu.x[3] = sizeof(map);
+        return Write(&memory, kMemory, &map, sizeof(map)) &&
+               NvnFrame::Driver(&cpu, &context, Call::kIoctl) == expected &&
+               (expected != BIWA_NSO_OK || cpu.x[0] == 0);
+    };
+    const auto map = open("/dev/nvmap");
+    const auto control = open("/dev/nvhost-ctrl");
+    const auto decoder = open("/dev/nvhost-nvdec");
+    const auto vic = open("/dev/nvhost-vic");
+    constexpr auto failed = BIWA_NSO_HOST_CALLBACK_FAILED;
+    if (!map || !control || !decoder || !vic || !bind(control, map, failed) ||
+        !bind(decoder, control, failed) || !bind(vic, 0, failed)) return false;
+    cpu.x[0] = decoder;
+    cpu.x[3] = 3;
+    if (NvnFrame::Driver(&cpu, &context, Call::kIoctl) != failed) return false;
+    cpu.x[3] = 4;
+    cpu.x[2] = 0;
+    if (NvnFrame::Driver(&cpu, &context, Call::kIoctl) != BIWA_NSO_MEMORY_FAULT ||
+        context.fault_address != 0 || !bind(decoder, map, BIWA_NSO_OK) || !bind(decoder, map, failed) ||
+        !bind(vic, map, BIWA_NSO_OK)) return false;
+    const auto query = [&](std::uint32_t fd, std::uint32_t request, std::uint32_t arg,
+                           BiwaNsoResult expected = BIWA_NSO_OK) -> std::uint32_t {
+        std::array<std::uint32_t, 2> words{arg, UINT32_MAX};
+        cpu.x[0] = fd;
+        cpu.x[1] = request;
+        cpu.x[2] = kMemory;
+        cpu.x[3] = (request >> 16) & 0x3fff;
+        if (!Write(&memory, kMemory, words.data(), sizeof(words)) ||
+            NvnFrame::Driver(&cpu, &context, Call::kIoctl) != expected ||
+            !Read(&memory, kMemory, words.data(), sizeof(words)) || words[0] != arg) return UINT32_MAX;
+        return expected == failed || cpu.x[3] == 4 ? 0 : words[1];
+    };
+    constexpr auto get = 0xc0080002u, read = 0xc0080014u, timeout = 0x40040007u;
+    if (query(decoder, timeout, 1000) || query(control, timeout, 1000, failed) ||
+        query(decoder, get, 1, failed) || query(control, read, 0, failed)) return false;
+    const auto point = query(decoder, get, 0);
+    const auto other = query(vic, get, 0);
+    if (!point || point >= 192 || !other || other >= 192 || other == point ||
+        query(decoder, get, 0) != point || query(control, read, point) || query(control, read, other)) return false;
+    cpu.x[0] = decoder;
+    cpu.x[1] = 0xc0080101;
+    if (NvnFrame::Driver(&cpu, &context, Call::kIoctl) != failed || !frame.failure() ||
+        !frame.failure()->message().contains("/dev/nvhost-nvdec request 0xc0080101") || !close(map)) return false;
+    const auto replacement = open("/dev/nvmap");
+    return replacement && replacement != map && bind(decoder, map, failed) &&
+           bind(decoder, replacement, BIWA_NSO_OK) && close(decoder) && !close(decoder) &&
+           bind(decoder, replacement, failed) && !query(control, read, point, failed) &&
+           !query(control, read, other) && close(vic) && close(control) && close(replacement);
+}
+
 bool TestUnimplementedCalls(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
     constexpr std::string_view first = "nvnUnimplementedOne";
     constexpr std::string_view second = "nvnUnimplementedTwo";
@@ -2546,7 +2615,7 @@ int main(int argc, char** argv) {
         .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
-    if (!TestNvMap(memory, context)) {
+    if (!TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
         std::cerr << "NvMap driver lifecycle or guest memory validation failed\n";
         return 1;
     }

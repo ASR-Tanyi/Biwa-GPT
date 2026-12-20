@@ -685,8 +685,17 @@ class NvnFrame {
         std::uint32_t size;
         std::uint64_t address = 0;
     };
-    BiwaNsoResult NvMapCall(BiwaCpu& cpu, BiwaNsoContext& context, DriverCall call, const char* name);
-    std::uint32_t nvmap_fd_ = 0, next_nvmap_fd_ = 1, next_nvmap_handle_ = 1;
+    enum class DriverDevice { kNvMap, kControl, kNvdec, kVic };
+    struct DriverFile {
+        DriverDevice device;
+        std::uint32_t bound_nvmap = 0;
+        std::uint32_t submit_timeout_ms = 0;
+        std::uint32_t syncpoint_id = 0;
+        std::uint32_t syncpoint_value = 0;
+    };
+    std::map<std::uint32_t, DriverFile> driver_files_;
+    BiwaNsoResult DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, DriverCall call, const char* name);
+    std::uint32_t nvmap_fd_ = 0, next_driver_fd_ = 1, next_nvmap_handle_ = 1;
     std::map<std::uint32_t, NvMapObject> nvmap_objects_;
     std::mutex mutex_;
     OptionalComputeCube optional_compute_cube_ = nullptr;
