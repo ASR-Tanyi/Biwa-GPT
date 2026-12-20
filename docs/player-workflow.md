@@ -283,6 +283,8 @@ The pinned full RomFS replay at `c4f1a0b` reached the overhead dungeon room and 
 
 Restart with the same save root in the same memory mode. The guest read the slot thumbnail on restart in both modes. The runtime also copies committed files into its working directory when mounting the save. Those host-side reads alone cannot confirm that the guest loaded the player's progress. Check for guest reads of the working slot data after selecting the slot and compare the resumed scene with the saved location.
 
+At recovery commit `9b6e888`, both restarts registered four guest-backed movie buffers through NvMap and stopped when opening `/dev/nvhost-ctrl`. Neither run confirmed a player-state reload. On an earlier fresh launch the game changed its presentation interval from one to two after committing the opening save. White rectangles still obscured parts of the HUD. The scripted input events alone do not establish player control.
+
 ### Full RomFS benchmark reference
 
 On Linux x64 with Lavapipe, the pinned game at Biwa `b93a2f9` reached the same dungeon fade image in Checked and Fastmem. The PPM SHA-256 was `316b742de6a6989579db0a239f78685a1310c19736673f3ba525483dd9a5c613`. The two isolated Fastmem runs used two Lavapipe workers, an existing Mesa driver cache, the same saved metadata and neutral input through the endpoint. Both enabled frame dumping, strict IPC and fallback sampling.
@@ -311,3 +313,12 @@ For the next pass, samples from both memory modes through the overhead dungeon r
 | Reused | 384 | 164,843,493 | 74 / 0 | 295.4 s |
 
 Both PPM hashes matched the reference. Vulkan accepted the pipeline cache on the second run. The runs skipped about 5.6 MB and 3.9 MB of buffer uploads respectively. Neither skipped image uploads before this endpoint. The instruction counts fell by about 19% from the preceding pair. Host conditions and present counts varied between pairs, so the elapsed times cannot isolate the effect of the new AOT entries. Within the new pair the warm cache provided no measurable timing benefit.
+
+At recovery commit `9b6e888`, paired profiles identified 81 hot AArch64 linkage stubs by instruction pattern and another 72 functions by unwind range. The build accepted all 78 additional main entries and 75 SDK entries. The Fastmem runs used the same reference image, two Lavapipe workers, separate copies of the initial save metadata and an existing Mesa cache. Input remained neutral through the match.
+
+| Biwa disk cache | Presents | Interpreted instructions | Shader hits / misses | Elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 363 | 123,258,512 | 0 / 74 | 384.2 s |
+| Reused | 374 | 122,930,834 | 74 / 0 | 386.2 s |
+
+Both Fastmem runs matched the reference. Checked matched at present 563 with synchronization validation enabled and no reported validation errors. The warm runs loaded the pipeline cache. Interpreted work fell about 25% from the previous Fastmem pair. Elapsed time increased on the resumed host and the warm run again showed no timing advantage.
