@@ -17,6 +17,8 @@
 #include "biwa/core/file.h"
 #include "../src/graphics/src/player.h"
 #include "../src/graphics/src/host1x.h"
+#include "../src/graphics/src/vp9.h"
+#include "../third_party/libvpx/vp9_defaults.h"
 #include "../src/graphics/src/disk_cache.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/memory.h"
@@ -164,6 +166,18 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
         !Write(&memory, kResourceStorage + 256 + 0x68, &flags, sizeof(flags)) ||
         !media(0xc01c0001, failed) ||
         !frame.failure()->message().contains("vp9=1280x720 strides=1280/1280 key_frame=true input_bytes=4096 vp9_keyframe_prefix=false")) return false;
+    // Select the input first, then send an explicitly unmapped probability table.
+    const std::array<std::uint32_t, 3> bad_table{0x10100002u, 0x5c0 / 4, UINT32_MAX};
+    words[6] += 3;
+    std::array<std::uint32_t, 18> extended{};
+    std::copy_n(vp9.begin(), 10, extended.begin());
+    std::copy(bad_table.begin(), bad_table.end(), extended.begin() + 10);
+    std::copy(vp9.begin() + 10, vp9.end(), extended.begin() + 13);
+    if (!Write(&memory, kResourceStorage, extended.data(), sizeof(extended)) ||
+        !media(0xc01c0001, failed) || !frame.failure()->message().contains("unmapped NVDEC VP9 probability table"))
+        return false;
+    words[6] -= 3;
+    if (!Write(&memory, kResourceStorage, vp9.data(), sizeof(vp9))) return false;
     const std::uint16_t zero_width = 0;
     if (!Write(&memory, kResourceStorage + 256 + 0x60, &zero_width, sizeof(zero_width)) ||
         !media(0xc01c0001, failed) || !frame.failure()->message().contains("invalid NVDEC VP9 dimensions") ||
@@ -200,6 +214,78 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     return Write(&memory, kMemory, other, sizeof(other)) &&
            NvnFrame::Driver(&cpu, &context, Call::kOpen) == BIWA_NSO_HOST_CALLBACK_FAILED &&
            frame.failure() && frame.failure()->message().contains(other);
+}
+
+bool TestVp9Keyframe() {
+    using namespace biwa::graphics::vp9;
+    Picture p{};
+    p[0x60] = p[0x62] = 64;
+    p[0x68] = p[0x76] = p[0xe4] = p[0xe5] = 1;
+    p[0xe7] = p[0xe8] = 255;
+    Probabilities table{};
+    std::copy(kSkipDefaults.begin(), kSkipDefaults.end(), table.begin() + 1335);
+    // Fill even unused rows with a sentinel to catch accidental padding reads.
+    std::fill(table.begin() + 1440, table.end(), 0xab);
+    unsigned cursor = 0;
+    for (unsigned group = 0; group < 16; ++group) {
+        for (unsigned band = 0; band < 6; ++band) {
+            for (unsigned row = 0; row < (band ? 6u : 3u); ++row) {
+                const auto offset = 1440 + ((group * 6 + band) * 6 + row) * 4;
+                std::copy_n(kCoefficientDefaults.begin() + cursor, 3, table.begin() + offset);
+                cursor += 3;
+            }
+        }
+    }
+    // Independent reference headers from libvpx-vp9 encoding synthetic
+    // frames (64x64 red lossless and 1280x720 black CRF 26).
+    constexpr std::array<std::uint8_t, 20> lossless{
+        0x82, 0x49, 0x83, 0x42, 0, 3, 0xf0, 3, 0xf6, 0, 0x38, 0x24, 0x1c, 0x18, 0, 0, 0, 0x20, 0, 0};
+    constexpr std::array<std::uint8_t, 26> tile{
+        0x78, 0xb9, 0xff, 0xff, 0xfc, 0x8d, 0x78, 0x03, 0x1f, 0xff, 0xff, 0xfe, 0xcf,
+        0xc8, 0x70, 0xff, 0xff, 0xff, 0xf6, 0xc8, 0xc0, 0x33, 0x35, 0x88, 0x48, 0x00};
+    const auto first = AssembleKeyframe(p, table, tile);
+    if (!first || first->uncompressed_size != 18 || first->compressed_size != 2 ||
+        first->packet.size() != lossless.size() + tile.size() || !std::equal(lossless.begin(), lossless.end(), first->packet.begin()) ||
+        !std::equal(tile.begin(), tile.end(), first->packet.begin() + lossless.size())) return false;
+    const auto red = DecodeKeyframe(first->packet, 64, 64);
+    if (!red || red->size() != 6144 || DecodeKeyframe(first->packet, 32, 64) ||
+        DecodeKeyframe(std::span(first->packet).first(4), 64, 64)) return false;
+    for (unsigned i = 0; i < red->size(); ++i) {
+        if ((*red)[i] != (i < 4096 ? 81 : i % 2 ? 240 : 90)) return false;
+    }
+
+    p[0x60] = 0;
+    p[0x61] = 5;
+    p[0x62] = 0xd0;
+    p[0x63] = 2;
+    p[0x72] = 23;
+    p[0x76] = 0;
+    p[0x77] = 3;
+    p[0x7e] = 2;
+    table[1440 + 3 * 576 + 2] = 1;
+    table[1440 + 3 * 576 + 44] = 255;
+    table[1336] = 7;
+    table[1337] = 1;
+    constexpr std::array<std::uint8_t, 28> lossy{
+        0x82, 0x49, 0x83, 0x42, 0, 0x4f, 0xf0, 0x2c, 0xf6, 0, 0x38, 0x24, 0x1c, 0x18,
+        0x2e, 0x18, 0, 0x28, 0x61, 0xf6, 0x3a, 0xfa, 0x40, 0x2e, 0x68, 0xff, 0x4a, 0x80};
+    std::array<std::uint8_t, 16> tiles{0,0,0,1,2, 0,0,0,1,3, 0,0,0,1,4, 5};
+    const auto second = AssembleKeyframe(p, table, tiles);
+    if (!second || second->uncompressed_size != 18 || second->compressed_size != 10 ||
+        second->packet.size() != lossy.size() + tiles.size() ||
+        !std::equal(lossy.begin(), lossy.end(), second->packet.begin()) ||
+        !std::equal(tiles.begin(), tiles.end(), second->packet.begin() + lossy.size())) return false;
+    for (unsigned size = 0; size < tiles.size(); ++size) {
+        if (AssembleKeyframe(p, table, std::span(tiles).first(size))) return false;
+    }
+    auto invalid = p;
+    invalid[0x7e] = 255;
+    if (AssembleKeyframe(invalid, table, tiles)) return false;
+    invalid = p;
+    invalid[0x80] = 1;
+    if (AssembleKeyframe(invalid, table, tiles)) return false;
+    table[1440] = 0;
+    return !AssembleKeyframe(p, table, tiles);
 }
 
 bool TestHost1xInspection() {
@@ -2714,7 +2800,7 @@ int main(int argc, char** argv) {
         .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
-    if (!TestHost1xInspection() || !TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
+    if (!TestVp9Keyframe() || !TestHost1xInspection() || !TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
         std::cerr << "NvMap driver lifecycle or guest memory validation failed\n";
         return 1;
     }

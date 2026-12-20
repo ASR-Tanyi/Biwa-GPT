@@ -3,6 +3,9 @@
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/mem_access.h"
 #include "host1x.h"
+#include "vp9.h"
+#include "biwa/core/hex.h"
+#include "biwa/core/sha256.h"
 
 #include <algorithm>
 #include <bit>
@@ -159,7 +162,33 @@ BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context
             std::array<std::uint8_t, 5> prefix{};
             const auto n = std::min<std::size_t>(length, prefix.size());
             if (!biwa_checked_read(&context, input, prefix.data(), n)) return Fault(context, input);
-            picture += std::format(" vp9_keyframe_prefix={}", HasVp9KeyframePrefix(std::span(prefix).first(n)));
+            const auto has_prefix = HasVp9KeyframePrefix(std::span(prefix).first(n));
+            picture += std::format(" vp9_keyframe_prefix={}", has_prefix);
+            if (stream.first_vp9->probabilities && !has_prefix) {
+                // nvdec_vp9_pic_s and nvdec_vp9EntropyProbs_t. The latter has
+                // 45 32-byte rows before four padded coefficient tables.
+                vp9::Picture params{};
+                vp9::Probabilities probs{};
+                if (!resolve(stream.first_vp9->setup, params.size())) return Stop(name, "truncated VP9 parameters");
+                const auto table = resolve(*stream.first_vp9->probabilities, probs.size());
+                if (!table) return Stop(name, "unmapped NVDEC VP9 probability table");
+                if (!biwa_checked_read(&context, setup + 0x30, params.data() + 0x30, params.size() - 0x30))
+                    return Fault(context, setup);
+                if (params[0x34] || params[0x35] || params[0x36] || params[0x37])
+                    return Stop(name, "unsupported encrypted VP9 input");
+                if (!biwa_checked_read(&context, table, probs.data(), probs.size())) return Fault(context, table);
+                if (length > 16 * 1024 * 1024) return Stop(name, "VP9 keyframe exceeds 16 MiB limit");
+                std::vector<std::uint8_t> tiles(length);
+                if (!biwa_checked_read(&context, input, tiles.data(), length)) return Fault(context, input);
+                const auto key = vp9::AssembleKeyframe(params, probs, tiles);
+                if (!key) return Stop(name, std::format("NVDEC VP9: {}", key.error()));
+                picture += std::format(" vp9_headers={}/{} packet_sha256={}", key->uncompressed_size,
+                                       key->compressed_size, ToHex(Sha256Of(std::as_bytes(std::span(key->packet)))));
+                const auto decoded = vp9::DecodeKeyframe(key->packet, dimensions[0], dimensions[1]);
+                if (!decoded) return Stop(name, std::format("NVDEC VP9: {}", decoded.error()));
+                picture += std::format(" nv12_sha256={} surface_format={:#x}",
+                                       ToHex(Sha256Of(std::as_bytes(std::span(*decoded)))), params[0x40]);
+            }
         }
     }
     return Stop(name, std::format("unsupported {} submit {:#x}: buffers={} words={} relocations={} "

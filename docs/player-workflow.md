@@ -292,6 +292,16 @@ The following recovery checkpoints narrowed down input and playback issues.
 - At `2130c70`, both restarts mapped 12 guest buffers on the decoder channel and reached `0xc1bc0001`, the actual NVDEC submit request. Both reported two command buffers totaling 69 words, 19 relocations, one syncpoint increment record, one fence and a 1,000 ms timeout. Biwa checks the submission layout and command buffer ranges, then stops without executing video commands or signaling completion. Both save roots matched the originals after exit. The Checked run used synchronization validation with no reported errors.
 - At `1b9502f`, both restarts verified all 19 patched addresses against the channel mappings. The host1x stream contained 22 NVDEC method writes and one execute request. Its application ID was 9, [VP9 in NVIDIA's video class definitions](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/video/clc5b0.h). The player reports this in the failure message. Decoding, surface writes and signaling completion remain unimplemented. Both save trees were unchanged after the thumbnail reads.
 - At `5d0b2ca`, Checked and Fastmem both reported a 1920×1080 VP9 keyframe with luma and chroma strides of 1920. The 212-byte input range was mapped, but its start did not contain a standard VP9 keyframe prefix. This is a check of the input at the submitted address. It does not determine how much header data the guest supplied separately. A decoder integration needs to account for the Tegra picture parameters before treating this buffer as a complete frame.
+- At `25e7df5`, both restarts reconstructed the first title movie keyframe from the NVDEC picture, probability table and tile payload. The reconstructed packet contained 18 bytes of uncompressed header, 12 bytes of compressed header and 212 bytes of tile data. Its SHA-256 matched the first video packet demuxed from the local WebM. The built-in libvpx decoder produced a 1920×1080 NV12 image whose SHA-256 matched FFmpeg's native VP9 decode in both modes. Both runs read the working thumbnail and left the save directories unchanged. Checked reported no Vulkan synchronization validation errors.
+
+The current decoder check supports independent profile 0 keyframes without segmentation, with even dimensions up to 4096×4096. It reports hashes for the reconstructed packet and the visible NV12 image. The player still stops at NVDEC submit before writing guest surfaces or signaling a fence. Continuous playback, title selection and loading a saved player position remain unverified.
+
+For an independent comparison, use the local movie that supplied the first submission. These examples produce only checksums. The player and dev kit do not require FFmpeg.
+
+```sh
+ffmpeg -v error -i "$movie" -map 0:v:0 -c:v copy -frames:v 1 -f data - | sha256sum
+ffmpeg -v error -c:v vp9 -i "$movie" -map 0:v:0 -frames:v 1 -pix_fmt nv12 -f rawvideo - | sha256sum
+```
 
 With the controller fixes, the fresh Fastmem run at `43fc2d5` using repeated A presses matched the reference image at present 357. A fresh Checked run at `89cf4df` with Plus, A and B presses matched it at present 483. Those matches verify early rendering. Confirmation of player control requires a visible response to input in a controllable scene.
 

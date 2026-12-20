@@ -63,8 +63,10 @@ add_library(biwa_lift STATIC
     src/lift/src/integer.cpp src/lift/src/profile.cpp)
 target_link_libraries(biwa_lift PUBLIC biwa_module biwa_a64 PRIVATE biwa_runtime)
 
+add_subdirectory(third_party/libvpx)
 add_library(biwa_graphics STATIC src/graphics/src/maxwell.cpp src/graphics/src/nvn.cpp
-    src/graphics/src/vulkan_frame.cpp src/graphics/src/disk_cache.cpp src/graphics/src/nvmap.cpp)
+    src/graphics/src/vulkan_frame.cpp src/graphics/src/disk_cache.cpp src/graphics/src/nvmap.cpp
+    src/graphics/src/vp9.cpp)
 set(cache_version "biwa-${PROJECT_VERSION}-v1")
 foreach(input IN ITEMS src/maxwell.cpp include/biwa/graphics/maxwell.h src/disk_cache.cpp
                        src/nvn.cpp src/vulkan_frame.cpp src/blit_spirv.h src/position_color_spirv.h)
@@ -76,7 +78,7 @@ endforeach()
 string(SHA256 cache_id "${cache_version}")
 set_source_files_properties(src/graphics/src/disk_cache.cpp PROPERTIES COMPILE_DEFINITIONS "BIWA_CACHE_VERSION=\"${cache_id}\"")
 target_include_directories(biwa_graphics PUBLIC src/graphics/include)
-target_link_libraries(biwa_graphics PUBLIC biwa_core biwa_runtime PRIVATE Vulkan::Headers astcdec-none-static ${CMAKE_DL_LIBS})
+target_link_libraries(biwa_graphics PUBLIC biwa_core biwa_runtime PRIVATE biwa_vp9_decoder Vulkan::Headers astcdec-none-static ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(biwa_graphics PRIVATE user32)
 endif()
@@ -246,6 +248,7 @@ install(DIRECTORY src/a64/include/ src/core/include/ src/game/include/ src/graph
     src/runtime/include/ "${CMAKE_CURRENT_BINARY_DIR}/src/a64/generated/" "${nlohmann_json_SOURCE_DIR}/include/"
     DESTINATION sdk/include)
 install(FILES cmake/game/CMakeLists.txt DESTINATION sdk)
+install(FILES third_party/libvpx/LICENSE third_party/libvpx/PATENTS DESTINATION licenses/libvpx)
 install(FILES third_party/dynarmic/LICENSE.txt DESTINATION licenses RENAME Dynarmic.txt)
 install(FILES third_party/shared_fonts/DroidSans-NOTICE.txt third_party/shared_fonts/Noto-OFL.txt
     third_party/shared_fonts/README.md DESTINATION licenses/shared-fonts)

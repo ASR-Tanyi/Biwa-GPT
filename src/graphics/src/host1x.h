@@ -34,6 +34,7 @@ struct Host1xInspection {
     struct Picture {
         std::uint32_t setup;
         std::uint32_t input;
+        std::optional<std::uint32_t> probabilities;
     };
     std::optional<Picture> first_vp9;
 
@@ -98,13 +99,15 @@ private:
             if (*method_ == 0x200 / 4) codec = value;
             if (*method_ == 0x404 / 4) setup_ = value;
             if (*method_ == 0x408 / 4) input_ = value;
+            if (*method_ == 0x5c0 / 4) probabilities_ = value;
             if (*method_ == 0x300 / 4) {
-                if (executes == 0 && codec == 9) first_vp9 = Picture{setup_, input_};
+                if (executes == 0 && codec == 9) first_vp9 = Picture{setup_, input_, probabilities_};
                 ++executes;
             }
         }
     }
     std::optional<std::uint32_t> method_;
+    std::optional<std::uint32_t> probabilities_;
     std::uint32_t setup_ = 0, input_ = 0;
     std::uint32_t offset_ = 0, remaining_ = 0, mask_ = 0;
     bool increment_ = false;
