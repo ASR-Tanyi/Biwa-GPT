@@ -28,10 +28,13 @@ constexpr DisplayRect FitDisplay(int width, int height) {
 struct FramePacer {
     using Time = std::chrono::steady_clock::time_point;
     Time next{};
-    Time Schedule(Time now) {
-        if (next == Time{} || now >= next + runtime::kVsyncPeriod) next = now;
+    unsigned interval = 1;
+    Time Schedule(Time now, unsigned requested = 1) {
+        const auto period = runtime::kVsyncPeriod * requested;
+        if (!requested || interval != requested || next == Time{} || now >= next + period) next = now;
+        interval = requested;
         const auto target = std::max(next, now);
-        next += runtime::kVsyncPeriod;
+        next += period;
         return target;
     }
 };

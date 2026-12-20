@@ -591,7 +591,18 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnWindowBuilderSetTextures", {window_builder, textures.size(), data}) ||
         !Write(&memory, data, zero.data(), sizeof(zero)) ||
         !call("nvnWindowBuilderSetNativeWindow", {window_builder, 1}) ||
+        !call("nvnWindowBuilderSetPresentInterval", {window_builder, 2}) ||
         !call("nvnWindowInitialize", {window, window_builder}) || cpu.x[0] != 1 ||
+        !call("nvnWindowGetPresentInterval", {window}) || cpu.x[0] != 2 ||
+        !call("nvnWindowSetPresentInterval", {window, 0}) ||
+        !call("nvnWindowGetPresentInterval", {window}) || cpu.x[0] != 0 ||
+        !call("nvnWindowGetPresentInterval", {kWindow}) || cpu.x[0] != 1 ||
+        !call("nvnWindowSetPresentInterval", {window, 5}) ||
+        call("nvnWindowSetPresentInterval", {window, 6}) ||
+        call("nvnWindowSetPresentInterval", {window, UINT32_MAX}) ||
+        call("nvnWindowSetPresentInterval", {kDevice, 1}) ||
+        !call("nvnWindowGetPresentInterval", {window}) || cpu.x[0] != 5 ||
+        !call("nvnWindowSetPresentInterval", {window, 1}) ||
         !call("nvnCommandBufferInitialize", {command, kDevice}) || cpu.x[0] != 1 ||
         !call("nvnCommandBufferBeginRecording", {command}) ||
         !call("nvnCommandBufferBeginRecording", {kCommand})) {
@@ -2383,7 +2394,13 @@ bool TestPlayer() {
     const FramePacer::Time t{period};
     return pacer.Schedule(t) == t && pacer.Schedule(t) == t + period &&
            pacer.Schedule(t + period * 10) == t + period * 10 &&
-           pacer.Schedule(t + period * 10) == t + period * 11;
+           pacer.Schedule(t + period * 10) == t + period * 11 &&
+           pacer.Schedule(t + period * 11, 2) == t + period * 11 &&
+           pacer.Schedule(t + period * 11, 2) == t + period * 13 &&
+           pacer.Schedule(t + period * 13, 0) == t + period * 13 &&
+           pacer.Schedule(t + period * 13, 0) == t + period * 13 &&
+           pacer.Schedule(t + period * 13, 1) == t + period * 13 &&
+           pacer.Schedule(t + period * 13, 1) == t + period * 14;
 }
 
 int main(int argc, char** argv) {

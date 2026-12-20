@@ -3004,6 +3004,18 @@ Status VulkanFrame::Impl::CreateSwapchain(Display& display, VkFormat backing, st
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = *alpha;
     info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    if (!display.pacer.interval) {
+        const auto modes = List<VkPresentModeKHR>([&](auto* size, auto* data) {
+            return vk.GetPhysicalDeviceSurfacePresentModesKHR(choice.device, display.surface, size, data);
+        }, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if (!modes) return std::unexpected(modes.error());
+        for (auto mode : {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR}) {
+            if (std::ranges::find(*modes, mode) != modes->end()) {
+                info.presentMode = mode;
+                break;
+            }
+        }
+    }
     info.clipped = VK_TRUE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     const auto created = vk.CreateSwapchainKHR(device, &info, nullptr, &swapchain);
@@ -3811,7 +3823,11 @@ Result<std::optional<FramePixels>> VulkanFrame::Impl::PresentTexture(std::uint64
             BIWA_RETURN_IF_ERROR(CreateSurface(display));
         }
         last_display = window;
-        std::this_thread::sleep_until(display.pacer.Schedule(std::chrono::steady_clock::now()));
+        // Positive intervals all use FIFO. Only crossing zero can change
+        // the swapchain mode, using the same retirement path as a resize.
+        if ((display.pacer.interval == 0) != (presentation.present_interval == 0)) display.outdated.store(true);
+        const auto target = display.pacer.Schedule(std::chrono::steady_clock::now(), presentation.present_interval);
+        if (presentation.present_interval) std::this_thread::sleep_until(target);
         if (display.closed.load() || IsIconic(display.window)) return std::nullopt;
         RECT client{};
         if (!GetClientRect(display.window, &client)) return Fail(Errc::kIo, "cannot query Win32 client extent");

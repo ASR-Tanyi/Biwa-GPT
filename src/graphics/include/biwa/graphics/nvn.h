@@ -585,6 +585,7 @@ class NvnFrame {
     BiwaNsoResult WindowTextures(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowNativeWindow(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult WindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetWindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetWindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureHandle(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult ImageHandle(BiwaCpu& cpu, BiwaNsoContext& context);

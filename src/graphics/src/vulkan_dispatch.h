@@ -149,6 +149,7 @@ struct VulkanLibrary {
     F(DestroySurfaceKHR)                  \
     F(GetPhysicalDeviceSurfaceSupportKHR) \
     F(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
+    F(GetPhysicalDeviceSurfacePresentModesKHR) \
     F(GetPhysicalDeviceSurfaceFormatsKHR)
 
 #define BIWA_VK_SWAPCHAIN(F)   \

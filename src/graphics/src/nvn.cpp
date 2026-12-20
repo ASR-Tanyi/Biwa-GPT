@@ -58,6 +58,7 @@ constexpr std::uint32_t kTextureCompressible = 0x08;
 constexpr std::uint32_t kTextureLinear = 0x10;
 constexpr std::uint32_t kTextureLinearRenderTarget = 0x40;
 constexpr std::uint32_t kTextureMinimalLayout = 0x200;
+constexpr std::uint32_t kMaxPresentInterval = 5;
 constexpr std::uint32_t kMaxTextureExtent = 16384;
 constexpr std::uint32_t kMaxTextureLayers = 2048;
 constexpr std::uint32_t kTriangles = 4;
@@ -535,6 +536,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnWindowBuilderSetTextures", Invoke<&NvnFrame::WindowTextures>},
         {"nvnWindowInitialize", Invoke<&NvnFrame::Initialize<Object::kWindow>>},
         {"nvnWindowFinalize", Invoke<&NvnFrame::Finalize<Object::kWindow>>},
+        {"nvnWindowSetPresentInterval", Invoke<&NvnFrame::SetWindowPresentInterval>},
         {"nvnWindowGetPresentInterval", Invoke<&NvnFrame::GetWindowPresentInterval>},
         {"nvnCommandBufferInitialize", Invoke<&NvnFrame::Initialize<Object::kCommandBuffer>>},
         {"nvnCommandBufferFinalize", Invoke<&NvnFrame::Finalize<Object::kCommandBuffer>>},
@@ -1186,7 +1188,7 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     if constexpr (kind == Object::kWindow) {
         const auto window = std::bit_cast<WindowBuilder>(builder);
-        if (window.count == 0 || window.count > window.textures.size() || window.present_interval != 1) {
+        if (window.count == 0 || window.count > window.textures.size() || window.present_interval > kMaxPresentInterval) {
             return reject();
         }
         auto& state = object.state.emplace<Window>();
@@ -1486,8 +1488,8 @@ BiwaNsoResult NvnFrame::WindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext& cont
     if (read != BIWA_NSO_OK) {
         return read;
     }
-    if (W(cpu, 1) != 1) {
-        return Stop("nvnWindowBuilderSetPresentInterval", "only a one-refresh presentation interval is supported");
+    if (W(cpu, 1) > kMaxPresentInterval) {
+        return Stop("nvnWindowBuilderSetPresentInterval", "present interval outside 0..5");
     }
     auto window = std::bit_cast<WindowBuilder>(builder);
     window.present_interval = W(cpu, 1);
@@ -2407,6 +2409,17 @@ BiwaNsoResult NvnFrame::QueueFinish(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop("nvnQueueFinish", "unknown queue");
     }
     // Submission waits for its Vulkan fence and applies its guest-memory writes before returning.
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::SetWindowPresentInterval(BiwaCpu& cpu, BiwaNsoContext&) {
+    auto* window = FindObject(Object::kWindow, cpu.x[0]);
+    if (!window || W(cpu, 1) > kMaxPresentInterval) {
+        return Stop("nvnWindowSetPresentInterval", "unknown window or present interval outside 0..5");
+    }
+    auto settings = std::bit_cast<WindowBuilder>(window->builder);
+    settings.present_interval = W(cpu, 1);
+    window->builder = std::bit_cast<Builder>(settings);
     return BIWA_NSO_OK;
 }
 
@@ -4390,13 +4403,14 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     const auto& device = std::get<Device>(objects_.at(object->builder.device).state);
     const auto r = window.Crop(context);
+    const auto interval = std::bit_cast<WindowBuilder>(object->builder).present_interval;
     if (context.trace_nvn && context.trace_nvn_calls) {
-        const auto message = std::format("Biwa present {}x{} crop {},{} {}x{} origin {}", image.extent.width,
-            image.extent.height, r.x, r.y, r.width, r.height, device.upper_left ? "upper-left" : "lower-left");
+        const auto message = std::format("Biwa present {}x{} crop {},{} {}x{} origin {} interval {}", image.extent.width,
+            image.extent.height, r.x, r.y, r.width, r.height, device.upper_left ? "upper-left" : "lower-left", interval);
         context.trace_nvn(&cpu, &context, message.c_str(), nullptr, false);
     }
     auto result = renderer_->PresentTexture(image.id, window.id, static_cast<std::uint32_t>(window.textures.size()),
-                                            {r, !device.upper_left});
+                                            {r, !device.upper_left, interval});
     if (!result) {
         failure_ = std::move(result).error();
         return BIWA_NSO_HOST_CALLBACK_FAILED;

@@ -115,6 +115,7 @@ struct FrameRect {
 struct FramePresentation {
     std::optional<FrameRect> crop;
     bool lower_left = false;
+    std::uint32_t present_interval = 1;
 };
 
 struct FrameViewport {
