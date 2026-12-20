@@ -241,6 +241,7 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
             call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != size ||
             call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - size}) != BIWA_NSO_OK ||
             call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+            call("nvnTextureGetFormat", {kTexture}) != BIWA_NSO_OK || cpu.x[0] != format ||
             call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK) {
             std::cerr << "Compressed textures must fit the packaged GOB height and block footprint\n";
             return false;
@@ -252,8 +253,14 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 7680 ||
         call("nvnTextureBuilderSetStorage", {texture_builder, kPool, kPoolSize - 7680}) != BIWA_NSO_OK ||
         call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x01}) != BIWA_NSO_OK ||
+        call("nvnTextureGetFormat", {kTexture}) != BIWA_NSO_OK || cpu.x[0] != 0x4c ||
+        call("nvnTextureGetLevels", {kTexture}) != BIWA_NSO_OK || cpu.x[0] != 7 ||
+        call("nvnTextureGetSamples", {kTexture}) != BIWA_NSO_OK || cpu.x[0] != 0 ||
+        call("nvnTextureGetFlags", {kTexture}) != BIWA_NSO_OK || cpu.x[0] != 4 ||
         call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK ||
-        call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK) {
+        call("nvnTextureGetFormat", {kTexture}) != BIWA_NSO_HOST_CALLBACK_FAILED) {
         std::cerr << "Packaged 2D BC5 textures must accept a complete mip chain\n";
         return false;
     }
@@ -777,6 +784,11 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr std::array<float, 4> blend_constants{0.f, 0.f, 0.f, 128.f / 255.f};
     constexpr std::array<float, 4> instance_color{0.f, 0.f, 0.f, 0.125f};
     constexpr std::array<std::byte, 16> overwritten{};
+    constexpr auto readback = kSecondStorage + 0x4800;
+    constexpr std::array<std::uint32_t, 6> read_region{0, 0, 0, 2, 2, 1};
+    constexpr biwa::graphics::Rgba8 row_guard{13, 42, 100, 254};
+    std::array<biwa::graphics::Rgba8, 7> rows;
+    rows.fill(row_guard);
     constexpr std::array<std::uint32_t, 6> hdr_region{0, 0, 0, 1, 1, 1};
     constexpr std::array<std::uint32_t, 6> depth_region{0, 0, 0, 24, 16, 1};
     if (!call("nvnTextureBuilderSetFormat", {texture_builder, 0x35}) ||
@@ -832,6 +844,14 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferClearTexture", {command, red_texture, 0, data + 0x30, data + 8, 15}) ||
         !call("nvnCommandBufferCopyTextureToTexture", {command, red_texture, 0, data + 0x30,
                                                       textures[0], 0, data + 0x30, 0}) ||
+        !Write(&memory, readback, rows.data(), sizeof(rows)) ||
+        !Write(&memory, raster_data, read_region.data(), sizeof(read_region)) ||
+        !call("nvnCommandBufferSetCopyRowStride", {command, 12}) ||
+        !call("nvnCommandBufferSetCopyImageStride", {command, 24}) ||
+        call("nvnCommandBufferCopyTextureToBuffer", {command, textures[0], 0, raster_data, end - 19, 0}) ||
+        !call("nvnCommandBufferCopyTextureToBuffer", {command, textures[0], 0, raster_data, readback + 4, 0}) ||
+        !call("nvnCommandBufferSetCopyRowStride", {command, 0}) ||
+        !call("nvnCommandBufferSetCopyImageStride", {command, 0}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
         return false;
     }
@@ -921,6 +941,14 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnDeviceFinalizeCommandHandle", {kDevice, raster_recording}) ||
         !call("nvnBufferFinalize", {index_buffer})) {
         std::cerr << "The second submission must render and present successfully\n";
+        return false;
+    }
+    // Texture copies preserve raw row order regardless of presentation origin.
+    if (!Read(&memory, readback, rows.data(), sizeof(rows)) || rows[0] != row_guard || rows[3] != row_guard ||
+        rows[6] != row_guard || rows[1] != biwa::graphics::Rgba8{255, 0, 0, 255} ||
+        rows[2] != rows[4] || rows[4] != rows[5] || rows[2][2] < 187 || rows[2][2] > 188 ||
+        rows[2] != biwa::graphics::Rgba8{0, 0, rows[2][2], 255}) {
+        std::cerr << "Texture readback lost its region, row order or command-time pitch\n";
         return false;
     }
     const std::uint8_t blitted_blue = nvn.pixels() ? nvn.pixels()->center[2] : 0;

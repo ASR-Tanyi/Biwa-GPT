@@ -138,6 +138,12 @@ unsigned CompressedBytes(VkFormat format) {
     }
 }
 
+unsigned ColorTexelBytes(VkFormat format) {
+    if (format == VK_FORMAT_R8_UNORM) return 1;
+    if (format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_B5G6R5_UNORM_PACK16) return 2;
+    return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : 4;
+}
+
 Result<std::vector<std::byte>> DecodeAstc(std::span<const std::byte> blocks, std::uint32_t width,
                                           std::uint32_t height, const AstcFormat& format) {
     const auto [x, y] = format.block;
@@ -460,6 +466,10 @@ struct VulkanFrame::Impl {
     void RecordReadback(const ImageAllocation& image) const;
     Status Submit();
     Status PrepareReadback(VkExtent2D extent);
+    Status EnsureReadback(VkDeviceSize size);
+    void CopyToReadback(const ImageAllocation& image, std::span<const VkBufferImageCopy> copies) const;
+    Result<const void*> MapReadback();
+    Result<std::vector<std::byte>> ReadTexture(const FrameCopyRegion& source);
     Result<FramePixels> ReadPixels(VkExtent2D extent);
     Status DumpFrame(VkExtent2D extent, std::span<const Rgba8> pixels);
 #ifdef _WIN32
@@ -2076,9 +2086,7 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
     const auto compressed = CompressedBytes(image.format);
     const auto* astc = FindAstc(binding.format);
     const auto block = !compressed ? FrameExtent{1, 1} : astc ? astc->block : FrameExtent{4, 4};
-    const bool two_bytes = image.format == VK_FORMAT_R8G8_UNORM || image.format == VK_FORMAT_B5G6R5_UNORM_PACK16;
-    const auto element = compressed ? compressed : image.format == VK_FORMAT_R8_UNORM ? 1u
-        : two_bytes ? 2u : image.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16u : 4u;
+    const auto element = compressed ? compressed : ColorTexelBytes(image.format);
     for (auto level = binding.first_level; level < binding.first_level + binding.level_count; ++level) {
         const auto slice = std::pair{level, binding.layer};
         if ((level == 0 && binding.layer == 0 && (base_written || image.initialized)) ||
@@ -2741,6 +2749,10 @@ Status VulkanFrame::Impl::PrepareReadback(VkExtent2D extent) {
         return Fail(Errc::kInvalidArgument, "frame dump size overflows");
     }
     const auto size = sample_bytes + (dump_frames.empty() ? 0 : pixels * sizeof(Rgba8));
+    return EnsureReadback(size);
+}
+
+Status VulkanFrame::Impl::EnsureReadback(VkDeviceSize size) {
     if (readback.size >= size) {
         return {};
     }
@@ -2761,8 +2773,12 @@ void VulkanFrame::Impl::RecordReadback(const ImageAllocation& image) const {
     copies[2].imageSubresource = copies[0].imageSubresource;
     copies[2].bufferOffset = 2 * sizeof(Rgba8);
     copies[2].imageExtent = {image.extent.width, image.extent.height, 1};
+    CopyToReadback(image, std::span(copies).first(dump_frames.empty() ? 2 : 3));
+}
+
+void VulkanFrame::Impl::CopyToReadback(const ImageAllocation& image, std::span<const VkBufferImageCopy> copies) const {
     vk.CmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer,
-                           dump_frames.empty() ? 2 : 3, copies);
+                           static_cast<std::uint32_t>(copies.size()), copies.data());
     VkBufferMemoryBarrier host{};
     host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2785,7 +2801,7 @@ Status VulkanFrame::Impl::Submit() {
     return VkCheck(vk.WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "wait for the Vulkan frame");
 }
 
-Result<FramePixels> VulkanFrame::Impl::ReadPixels(VkExtent2D extent) {
+Result<const void*> VulkanFrame::Impl::MapReadback() {
     void* mapped = nullptr;
     BIWA_RETURN_IF_ERROR(
         VkCheck(vk.MapMemory(device, readback.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory"));
@@ -2801,6 +2817,42 @@ Result<FramePixels> VulkanFrame::Impl::ReadPixels(VkExtent2D extent) {
             return std::unexpected(invalidate.error());
         }
     }
+    return mapped;
+}
+
+Result<std::vector<std::byte>> VulkanFrame::Impl::ReadTexture(const FrameCopyRegion& source) {
+    const auto it = images.find(source.texture);
+    if (it == images.end() || !it->second.initialized || !source.color_format ||
+        it->second.format != ColorFormat(*source.color_format) || CompressedBytes(it->second.format)) {
+        return Fail(Errc::kInvalidArgument, "readback requires a rendered uncompressed color texture");
+    }
+    auto& image = it->second;
+    const auto [w, h] = source.size;
+    if (!w || !h || source.x >= image.extent.width || w > image.extent.width - source.x ||
+        source.y >= image.extent.height || h > image.extent.height - source.y) {
+        return Fail(Errc::kInvalidArgument, "texture readback region exceeds the image");
+    }
+    std::vector<std::byte> bytes(std::size_t{w} * h * ColorTexelBytes(image.format));
+    BIWA_RETURN_IF_ERROR(EnsureReadback(bytes.size()));
+    BIWA_RETURN_IF_ERROR(BeginCommands());
+    UseImage(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {static_cast<std::int32_t>(source.x), static_cast<std::int32_t>(source.y), 0};
+    copy.imageExtent = {w, h, 1};
+    CopyToReadback(image, std::span(&copy, 1));
+    BIWA_RETURN_IF_ERROR(EndAndSubmit());
+    auto mapped = MapReadback();
+    if (!mapped) return std::unexpected(mapped.error());
+    std::memcpy(bytes.data(), *mapped, bytes.size());
+    vk.UnmapMemory(device, readback.memory);
+    return bytes;
+}
+
+Result<FramePixels> VulkanFrame::Impl::ReadPixels(VkExtent2D extent) {
+    auto mapping = MapReadback();
+    if (!mapping) return std::unexpected(mapping.error());
+    const auto* mapped = *mapping;
     FramePixels pixels{};
     static_assert(sizeof(pixels) == 2 * sizeof(Rgba8));
     std::memcpy(&pixels, mapped, sizeof(pixels));
@@ -3872,6 +3924,13 @@ Status VulkanFrame::SubmitCommands(std::span<const FrameCommand> commands, std::
     if (!result) {
         impl_.reset();
     }
+    return result;
+}
+
+Result<std::vector<std::byte>> VulkanFrame::ReadTexture(const FrameCopyRegion& source) {
+    if (!impl_) return Fail(Errc::kInvalidArgument, "the Vulkan renderer is closed");
+    auto result = impl_->ReadTexture(source);
+    if (!result) impl_.reset();
     return result;
 }
 

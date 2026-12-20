@@ -372,6 +372,12 @@ class NvnFrame {
         FrameCopy copy;
     };
 
+    struct TextureReadback {
+        std::shared_ptr<Texture> texture;
+        FrameCopyRegion source;
+        std::uint64_t pool, address, pitch, row_bytes;
+    };
+
     struct ComputeImage {
         std::shared_ptr<Texture> texture;
         std::optional<FrameStorageImage> view;
@@ -395,7 +401,8 @@ class NvnFrame {
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
-                                 CopyTextures, FrameBarrier, DispatchRange, DescriptorPoolBind, TextureBind, StorageBind>;
+                                 CopyTextures, TextureReadback, FrameBarrier, DispatchRange, DescriptorPoolBind,
+                                 TextureBind, StorageBind>;
 
     struct Recording {
         std::uint64_t device;
@@ -470,6 +477,8 @@ class NvnFrame {
         std::uint64_t memory_callback = 0;
         std::uint64_t memory_callback_data = 0;
         std::optional<Recording> recording;
+        std::uint64_t copy_row_stride = 0;
+        std::uint64_t copy_image_stride = 0;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
         std::uint64_t texture_pool = 0;
@@ -582,8 +591,8 @@ class NvnFrame {
     template <bool storage> BiwaNsoResult RegisterTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RegisterSampler(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult TextureBuilderFlags(BiwaCpu& cpu, BiwaNsoContext& context);
-    template <std::uint32_t TextureBuilder::*field>
-    BiwaNsoResult GetTextureDimension(BiwaCpu& cpu, BiwaNsoContext& context);
+    template <auto field>
+    BiwaNsoResult GetTextureField(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool set, bool levels> BiwaNsoResult TextureViewRange(BiwaCpu& cpu, BiwaNsoContext& context);
     template <auto field> BiwaNsoResult SetTextureViewField(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetTextureViewTarget(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -649,6 +658,8 @@ class NvnFrame {
     BiwaNsoResult CubeTexels(BiwaCpu& cpu, BiwaNsoContext& context, const Resource& resource);
     Status OpenRenderer();
     Result<FrameCube> ZeroCube();
+    template <bool row> BiwaNsoResult SetCopyStride(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult CopyTextureToBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult RecordColorClear(BiwaNsoContext& context, Recording& recording, std::shared_ptr<Texture> texture,
                                    FrameColorFormat format, std::uint64_t values, std::uint32_t mask,
