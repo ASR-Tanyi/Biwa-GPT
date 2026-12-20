@@ -2,6 +2,7 @@
 
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/mem_access.h"
+#include "host1x.h"
 
 #include <algorithm>
 #include <bit>
@@ -51,7 +52,7 @@ BiwaNsoResult NvnFrame::Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall
     return result;
 }
 
-// Decode only the submission envelope. No fence writes, counter increments
+// Inspect the submission and inline commands. No fence writes, counter increments
 // or command buffer changes are permitted before a real engine executes it.
 BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context, const DriverFile& channel,
                                            std::string_view path) {
@@ -69,6 +70,30 @@ BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context
     if (4 + 3 * buffers + 5 * relocs + 5 * increments + fences != words.size()) {
         return Stop(name, "invalid nvhost submit counts");
     }
+    // The SDK patches command words after MAP_BUFFER. Check the exact word
+    // against the channel-local DMA translation before trusting any methods.
+    const auto reloc_start = 4 + 3 * buffers;
+    for (std::size_t i = 0; i < relocs; ++i) {
+        const auto index = reloc_start + 4 * i;
+        const auto source = nvmap_objects_.find(words[index]);
+        const auto patch = words[index + 1], target = words[index + 2], offset = words[index + 3];
+        const auto shift = words[reloc_start + 4 * relocs + i];
+        const auto mapping = std::ranges::find_if(channel.mappings, [target](const auto& item) {
+            return item.second.handle == target;
+        });
+        if (source == nvmap_objects_.end() || !source->second.address || patch % 4 ||
+            patch > source->second.size - 4 || mapping == channel.mappings.end() ||
+            offset >= mapping->second.size || shift >= 32) {
+            return Stop(name, std::format("invalid nvhost relocation {}", i));
+        }
+        const auto address = source->second.address + patch;
+        std::uint32_t actual = 0;
+        if (!biwa_checked_read(&context, address, &actual, sizeof(actual))) return Fault(context, address);
+        if (actual != ((mapping->first + offset) >> shift)) {
+            return Stop(name, std::format("nvhost relocation {} does not match the channel mapping", i));
+        }
+    }
+    Host1xInspection stream;
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < buffers; ++i) {
         const auto index = 4 + i * 3;
@@ -83,12 +108,26 @@ BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context
         if (!context.probe || !context.probe(context.state, address, static_cast<std::size_t>(length), false)) {
             return Fault(context, address);
         }
+        std::array<std::uint32_t, 256> chunk;
+        for (std::size_t pos = 0; pos < count;) {
+            const auto n = std::min(chunk.size(), count - pos);
+            const auto start = address + pos * sizeof(chunk[0]);
+            if (!biwa_checked_read(&context, start, chunk.data(), n * sizeof(chunk[0]))) return Fault(context, start);
+            if (const auto error = stream.Feed(std::span(chunk).first(n)); !error.empty()) {
+                return Stop(name, std::format("{} submit {:#x} buffer {}: {}", path, request, i, error));
+            }
+            pos += n;
+        }
+        if (!stream.Complete()) return Stop(name, "truncated host1x packet");
         total += count;
     }
     return Stop(name, std::format("unsupported {} submit {:#x}: buffers={} words={} relocations={} "
-                                  "syncpoint_increments={} fences={} mapped_buffers={} timeout_ms={}",
+                                  "syncpoint_increments={} fences={} mapped_buffers={} timeout_ms={} "
+                                  "last_class={:#x} nvdec_methods={} codec_id={} executes={}",
                                   path, request, buffers, total, relocs, increments, fences,
-                                  channel.mappings.size(), channel.submit_timeout_ms));
+                                  channel.mappings.size(), channel.submit_timeout_ms, stream.class_id,
+                                  stream.nvdec_methods, stream.CodecLabel(),
+                                  stream.executes));
 }
 
 BiwaNsoResult NvnFrame::MapMediaBuffers(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel, bool unmap) {

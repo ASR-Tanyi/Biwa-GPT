@@ -16,6 +16,7 @@
 
 #include "biwa/core/file.h"
 #include "../src/graphics/src/player.h"
+#include "../src/graphics/src/host1x.h"
 #include "../src/graphics/src/disk_cache.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/memory.h"
@@ -94,7 +95,7 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     if (!Write(&memory, kMemory, path, sizeof(path)) ||
         NvnFrame::Driver(&cpu, &context, Call::kOpen) != BIWA_NSO_OK || !cpu.x[0]) return false;
     const auto descriptor = cpu.x[0];
-    std::array<std::uint32_t, 8> words{4097};
+    std::array<std::uint32_t, 12> words{4097};
     const auto issue = [&](unsigned request, BiwaNsoResult expected = BIWA_NSO_OK) {
         cpu.x[0] = descriptor;
         cpu.x[1] = request;
@@ -134,6 +135,20 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     words = {1, 0, 0, handle};
     if (!media(0xc014000a, failed) || !media(0xc0140009) || !words[4] || words[4] % 4096) return false;
     const auto dma = words[4];
+    const std::array<std::uint32_t, 3> commands{0xf0u << 6, 0x20110001u, (dma + 256) >> 8};
+    if (!Write(&memory, kResourceStorage, commands.data(), sizeof(commands))) return false;
+    words = {1, 1, 0, 0, handle, 0, 3, handle, 8, handle, 256, 8};
+    if (!media(0xc0300001, failed) || !frame.failure()->message().contains("relocations=1")) return false;
+    words[10] = 512;
+    if (!media(0xc0300001, failed) || !frame.failure()->message().contains("does not match")) return false;
+    words[10] = 8192;
+    if (!media(0xc0300001, failed) || !frame.failure()->message().contains("invalid nvhost relocation")) return false;
+    words[10] = 256;
+    words[11] = 32;
+    if (!media(0xc0300001, failed) || !frame.failure()->message().contains("invalid nvhost relocation")) return false;
+    words[11] = 8;
+    words[8] = UINT32_MAX - 3;
+    if (!media(0xc0300001, failed) || !frame.failure()->message().contains("invalid nvhost relocation")) return false;
     words = {UINT32_MAX, 0, 0, 0, handle, 0, 1};
     if (!media(0xc01c0001, failed) || !frame.failure()->message().contains("submit counts")) return false;
     words = {1, 0, 0, 0, handle, 8192, 1};
@@ -163,6 +178,20 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     return Write(&memory, kMemory, other, sizeof(other)) &&
            NvnFrame::Driver(&cpu, &context, Call::kOpen) == BIWA_NSO_HOST_CALLBACK_FAILED &&
            frame.failure() && frame.failure()->message().contains(other);
+}
+
+bool TestHost1xInspection() {
+    biwa::graphics::Host1xInspection stream;
+    // SETCLASS, split INCR, a masked execute, IMM and two NONINCR writes.
+    constexpr std::array first{0xf0u << 6, 0x10100002u, 0x80u};
+    constexpr std::array last{3u, 0x30100003u, 0xc0u, 1u, 0x40100080u, 0x20110002u, 5u, 9u};
+    if (!stream.Feed(first).empty() || stream.Complete() || !stream.Feed(last).empty() ||
+        !stream.Complete() || stream.CodecLabel() != "9 (VP9)" || stream.nvdec_methods != 4 || stream.executes != 1) return false;
+    constexpr std::array other{0x5du << 6, 0x40100080u, 0x40110003u};
+    if (!stream.Feed(other).empty() || stream.codec != 9) return false;
+    constexpr std::array invalid{0x1fff0002u, 0u, 0u};
+    constexpr std::array gather{0x60000001u};
+    return !stream.Feed(invalid).empty() && !biwa::graphics::Host1xInspection{}.Feed(gather).empty();
 }
 
 bool TestMediaChannels(GuestMemory& memory, BiwaNsoContext context) {
@@ -2653,7 +2682,7 @@ int main(int argc, char** argv) {
         .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
-    if (!TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
+    if (!TestHost1xInspection() || !TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
         std::cerr << "NvMap driver lifecycle or guest memory validation failed\n";
         return 1;
     }
