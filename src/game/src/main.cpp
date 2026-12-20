@@ -50,6 +50,7 @@ struct LaunchOptions {
     std::filesystem::path cache_directory;
     std::filesystem::path fallback_profile;
     std::size_t frame_limit = 0;
+    std::uint64_t block_limit = 0;
     std::optional<Sha256Digest> stop_hash;
     std::filesystem::path romfs;
     std::filesystem::path capture_romfs;
@@ -147,6 +148,7 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.identity.thread_handle = runtime::kMainThreadHandle;
     ConfigurePortBoot(options);
     options.fastmem = launch.fastmem || options.fastmem;
+    if (launch.block_limit) options.max_blocks = launch.block_limit;
     options.base = kImageBase;
     options.identity.program_id = workspace->title_id;
     options.romfs_storage = std::move(*romfs);
@@ -234,6 +236,11 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
                   << *failure << std::endl;
         return failure->code() == Errc::kNotFound ? 77 : 1;
     }
+    if (report->result == BIWA_NSO_BLOCK_LIMIT && launch.block_limit) {
+        std::cerr << std::format("Guest block limit reached at PC {:#x} frames={} interpreted={}\n",
+                                 report->cpu.pc, nvn.frames(), report->interpreted_instructions);
+        return 1;
+    }
     if (launch.stop_hash && (report->result == BIWA_NSO_WINDOW_CLOSED ||
                             (report->result == BIWA_NSO_SUPERVISOR_CALL && report->svc == runtime::kSvcExitProcess))) {
         std::cerr << std::format("Frame target {} frames={} interpreted={}\n",
@@ -279,7 +286,7 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
+                      << "       [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--block-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
                       << "       [--cache-dir <directory>] [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
@@ -301,11 +308,17 @@ int main(int argc, char** argv) {
                 const auto hash = biwa::ParseHex(argv[++i]);
                 if (!hash || hash->size() != biwa::Sha256Digest{}.size()) return usage();
                 std::ranges::copy(*hash, options.stop_hash.emplace().begin());
-            } else if (option == "--frame-limit" && !options.frame_limit && i + 1 < argc) {
+            } else if ((option == "--frame-limit" || option == "--block-limit") && i + 1 < argc) {
                 const std::string_view value = argv[++i];
-                const auto end = value.data() + value.size();
-                const auto result = std::from_chars(value.data(), end, options.frame_limit);
-                if (result.ec != std::errc{} || result.ptr != end || !options.frame_limit) return usage();
+                const auto parse_limit = [&](auto& limit) {
+                    if (limit) return false;
+                    const auto end = value.data() + value.size();
+                    const auto [ptr, ec] = std::from_chars(value.data(), end, limit);
+                    return ec == std::errc{} && ptr == end && limit != 0;
+                };
+                if (!(option == "--frame-limit" ? parse_limit(options.frame_limit) : parse_limit(options.block_limit))) {
+                    return usage();
+                }
             } else if (option == "--fastmem" && !options.fastmem) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {

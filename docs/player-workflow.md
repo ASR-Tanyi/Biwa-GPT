@@ -267,7 +267,7 @@ Pass `--input-script actions.txt` to the game with or without `--offscreen`. Eac
 
 Names are case sensitive. Use A, B, X, Y, LS, RS, L, R, ZL, ZR, Plus, Minus, Left, Up, Right and Down. Join simultaneous presses with `+`. The script replaces live input and publishes one Npad sample after each successful present, initially neutral. State holds between events and after the last one. Window close still works. Use `--frame-limit 120` to stop after 120 presents. Loading times can vary across hosts and runs, so align scene comparisons by content. The input sequence is deterministic, while guest scheduling is not.
 
-Use `--profile-fallback samples.txt` with a new output path to count sampled interpreted PCs by module and offset. The first line reports total interpreted instructions and sample stride. For a restart test reuse the same isolated `--save-dir` on both launches and check that the guest actually committed a save before exiting.
+Use `--profile-fallback samples.txt` with a new output path to count sampled interpreted PCs by module and offset. The first line reports total interpreted instructions and sample stride. For runs that keep executing without presenting, add `--block-limit 50000000` to cap the shared guest block budget. Exhausting the budget stops the run with a nonzero status and reports the guest PC, presents and interpreted instructions. The fallback profile is still written. A block budget cannot time out a blocked host call. For a restart test reuse the same isolated `--save-dir` on both launches and check that the guest actually committed a save before exiting.
 
 ### Matching a scene and measuring cache reuse
 
@@ -284,6 +284,11 @@ The pinned full RomFS replay at `c4f1a0b` reached the overhead dungeon room and 
 Restart with the same save root in the same memory mode. The guest read the slot thumbnail on restart in both modes. The runtime also copies committed files into its working directory when mounting the save. Those host-side reads alone cannot confirm that the guest loaded the player's progress. Check for guest reads of the working slot data after selecting the slot and compare the resumed scene with the saved location.
 
 At recovery commit `9b6e888`, both restarts registered four guest-backed movie buffers through NvMap and stopped when opening `/dev/nvhost-ctrl`. Neither run confirmed a player-state reload. On an earlier fresh launch the game changed its presentation interval from one to two after committing the opening save. White rectangles still obscured parts of the HUD. The scripted input events alone do not establish player control.
+
+The following recovery checkpoints narrowed down input and playback issues.
+
+- At `37be9a2`, the SDK could read the handheld ring after style notification. It treats an odd record guard as an incomplete write. Completed records now have an even guard while their sample numbers still advance by one. With neutral input, Fastmem matched the reference image below at present 422.
+- At `d03b3b5`, separate Checked and Fastmem restarts with repeated A presses reached the first NVDEC submission (`0xc06c0009`) after controller selection, channel setup and multimedia clock requests. Both read the working thumbnail and left the save trees byte-identical to the originals. Checked reported no Vulkan synchronization validation errors. This checkpoint stops before executing the submission. It does not verify movie playback or loading the selected player state.
 
 ### Full RomFS benchmark reference
 
