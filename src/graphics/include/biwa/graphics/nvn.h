@@ -282,8 +282,12 @@ class NvnFrame {
         std::uint64_t buffer = 0;
         std::uint64_t address = 0;
         std::uint32_t size = 0;
+        bool written = false;  // Includes an explicit unbind.
     };
     using StageUniforms = std::array<UniformRange, kMaxwellUniformSlots>;
+
+    using UniformBindings = std::array<StageUniforms, kNvnShaderStages>;
+    static void InheritUniforms(StageUniforms& local, const StageUniforms& inherited);
 
     struct IndexRange {
         std::uint64_t buffer;
@@ -403,11 +407,11 @@ class NvnFrame {
         std::array<VertexAttribState, 16> attribs{};
         std::array<VertexStreamState, 16> streams{};
         ProgramStages shaders{};
-        std::array<StageUniforms, kNvnShaderStages> uniforms{};
+        UniformBindings uniforms{};
         AttribBind attrib_bind{};
         bool has_streams = false;
         std::array<bool, kComputeStage + 1> shader_writes{};
-        std::array<std::array<bool, kMaxwellUniformSlots>, kNvnShaderStages> uniform_writes{};
+        void ApplyUniforms(UniformBindings& target) const;
         void ApplyBindings(const Recording& source);
         [[nodiscard]] bool References(Object kind, std::uint64_t address) const;
     };
@@ -493,6 +497,7 @@ class NvnFrame {
 
     struct QueueBindings {
         QueueStorage storage{};
+        UniformBindings uniforms{};
         std::array<CommandBuffer::TextureHandles, 2> graphics_textures{};
         std::uint64_t texture_pool = 0;
         std::uint64_t sampler_pool = 0;

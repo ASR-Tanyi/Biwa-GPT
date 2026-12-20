@@ -1353,6 +1353,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool storage_read = false, fragment_mask = false;
     bool indexed_banks = false;
     bool expect_cube_mismatch = false;
+    enum class SelectorBinding { kLocal, kCaller, kInherit, kClear };
+    auto selector_binding = SelectorBinding::kLocal;
     std::uint32_t permutation = 0;
     constexpr auto storage_address = kPoolStorage + 0x3420;
     const auto run = [&](unsigned texture_id, bool clear_gpu, bool inherit = false, bool reuse_queue = false) {
@@ -1379,7 +1381,12 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (indexed_banks && (
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 1, vertices + 256, 4}) ||
                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 12, vertices + 512, 4}) ||
-                !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 0, vertices + 768, 4}))) ||
+                (selector_binding == SelectorBinding::kLocal &&
+                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 0, vertices + 768, 4})) ||
+                (selector_binding == SelectorBinding::kCaller &&
+                 !call("nvnCommandBufferBindUniformBuffer", {kCommand, 1, 0, vertices + 512, 4})) ||
+                (selector_binding == SelectorBinding::kClear &&
+                 !call("nvnCommandBufferBindUniformBuffer", {secondary, 1, 0, 0, 0})))) ||
             (fragment_mask && !call("nvnCommandBufferBindStorageBuffer", {clear_gpu ? secondary : kCommand, 1, 0, storage_address, 32})) ||
             (storage_read && (!call("nvnCommandBufferBindStorageBuffer", {secondary, 0, 0, storage_address, 32}) ||
                               !call("nvnCommandBufferBindUniformBuffer", {secondary, 0, 3, vertices, sizeof(triangle)}))) ||
@@ -1673,6 +1680,24 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (!expect_cube_mismatch && (!nvn.pixels() ||
              nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}))) return false;
     }
+    // A called draw must see the caller's replacement, even if the queue
+    // held a different range. Reuse the new range and reread its contents.
+    const int positive = 1, negative = -1;
+    selector_binding = SelectorBinding::kCaller;
+    if (!Write(&memory, vertices + 768, &positive, 4) || !Write(&memory, vertices + 512, &negative, 4) ||
+        !run(257, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) return false;
+    selector_binding = SelectorBinding::kInherit;
+    expect_cube_mismatch = true;
+    if (!Write(&memory, vertices + 512, &positive, 4) || !run(257, false)) return false;
+    expect_cube_mismatch = false;
+    if (!Write(&memory, vertices + 512, &negative, 4) || !run(257, false)) return false;
+    // No proof of an inactive sampler is available after an explicit clear.
+    selector_binding = SelectorBinding::kClear;
+    expect_cube_mismatch = true;
+    if (!run(257, false)) return false;
+    selector_binding = SelectorBinding::kInherit;
+    expect_cube_mismatch = false;
+    if (!run(257, false)) return false;  // Failed submit must not commit the clear.
     indexed_banks = false;
     // Reuse the same fragment program across partial, absent and conditional outputs.
     auto varying_header = biwa::test::kSampledFragment.header;

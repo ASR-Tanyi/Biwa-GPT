@@ -1319,13 +1319,20 @@ BiwaNsoResult NvnFrame::Finalize(BiwaCpu& cpu, BiwaNsoContext&) {
         const auto& texture = std::get<std::shared_ptr<Texture>>(object->state);
         retired_textures_.emplace(texture->id, texture);
     }
-    if constexpr (kind == Object::kPool || kind == Object::kTexturePool || kind == Object::kSamplerPool) {
-        // Submitted bindings are weak. A new pool at this address must not
+    if constexpr (kind == Object::kPool || kind == Object::kBuffer ||
+                  kind == Object::kTexturePool || kind == Object::kSamplerPool) {
+        // Submitted bindings are weak. A new object at this address must not
         // reactivate a range belonging to the old allocation.
         for (auto& [id, resource] : objects_) {
             if (resource.kind != Object::kQueue) continue;
             auto& bindings = *std::get<std::shared_ptr<QueueBindings>>(resource.state);
-            if constexpr (kind == Object::kPool) {
+            if constexpr (kind == Object::kBuffer) {
+                for (auto& stage : bindings.uniforms) {
+                    for (auto& range : stage) {
+                        if (range.buffer == address) range = {};
+                    }
+                }
+            } else if constexpr (kind == Object::kPool) {
                 for (auto& stage : bindings.storage) {
                     for (auto& range : stage) {
                         if (range.pool == address) range = {};
@@ -3110,16 +3117,14 @@ BiwaNsoResult NvnFrame::BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     auto& range = state->recording->uniforms[stage][slot];
     if (size == 0) {
-        state->recording->uniform_writes[stage][slot] = true;
-        range = {};
+        range = UniformRange{.written = true};
         return BIWA_NSO_OK;
     }
     const auto buffer = FindBuffer(state->recording->device, address, size);
     if (!buffer || address % kUniformBufferAlignment) {
         return Stop(name, "uniform range is unaligned or lies outside a live buffer");
     }
-    state->recording->uniform_writes[stage][slot] = true;
-    range = UniformRange{buffer, address, static_cast<std::uint32_t>(size)};
+    range = UniformRange{buffer, address, static_cast<std::uint32_t>(size), true};
     return BIWA_NSO_OK;
 }
 
@@ -3488,13 +3493,21 @@ void NvnFrame::Recording::ApplyBindings(const Recording& source) {
             shader_writes[i] = true;
         }
     }
+    source.ApplyUniforms(uniforms);
+}
+
+void NvnFrame::Recording::ApplyUniforms(UniformBindings& target) const {
     for (std::size_t stage = 0; stage < uniforms.size(); ++stage) {
         for (std::size_t slot = 0; slot < uniforms[stage].size(); ++slot) {
-            if (source.uniform_writes[stage][slot]) {
-                uniforms[stage][slot] = source.uniforms[stage][slot];
-                uniform_writes[stage][slot] = true;
-            }
+            const auto& range = uniforms[stage][slot];
+            if (range.written) target[stage][slot] = range;
         }
+    }
+}
+
+void NvnFrame::InheritUniforms(StageUniforms& local, const StageUniforms& inherited) {
+    for (std::size_t slot = 0; slot < local.size(); ++slot) {
+        if (!local[slot].written) local[slot] = inherited[slot];
     }
 }
 
@@ -3510,7 +3523,18 @@ BiwaNsoResult NvnFrame::CallCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     std::vector<Command> captured;
     for (const auto* call : calls) {
+        // Fill only untouched slots in this invocation's snapshots. The
+        // callee's final writes take effect in the caller after these draws.
+        const auto first = captured.size();
         captured.insert(captured.end(), call->commands.begin(), call->commands.end());
+        const auto& parent = state->recording->uniforms;
+        for (auto& command : std::span(captured).subspan(first)) {
+            if (auto* draw = std::get_if<DrawRange>(&command)) {
+                for (std::size_t i = 0; i < draw->uniforms.size(); ++i) InheritUniforms(draw->uniforms[i], parent[i]);
+            } else if (auto* dispatch = std::get_if<DispatchRange>(&command)) {
+                InheritUniforms(dispatch->uniforms, parent[kNvnComputeStage]);
+            }
+        }
         state->recording->ApplyBindings(*call);
         if (context.trace_nvn && context.trace_nvn_calls && call->attrib_bind.serial) {
             const auto message = std::format("Biwa vertex call cmd={:#x} inherited bind {}",
@@ -3619,6 +3643,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     std::array<CommandBuffer::TextureHandles, kNvnShaderStages> texture_handles{};
     std::ranges::copy(bindings.graphics_textures, texture_handles.begin());
     auto storage = bindings.storage;
+    auto inherited = bindings.uniforms;
     auto texture_address = bindings.texture_pool;
     auto sampler_address = bindings.sampler_pool;
     for (const auto* list : batch) {
@@ -3680,6 +3705,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 // Preserve descriptors captured locally, resolving missing inherited
                 // bindings against the pools active at this invocation only.
                 auto resolved = *recorded;
+                InheritUniforms(resolved.uniforms, inherited[kNvnComputeStage]);
                 for (unsigned slot = 0; slot < kMaxwellSampledSlots; ++slot) {
                     const auto handle = texture_handles[kNvnComputeStage][slot];
                     if (handle != resolved.texture_handles[slot]) {
@@ -3898,6 +3924,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
             } else {
                 const auto& draw = std::get<DrawRange>(command);
+                auto draw_uniforms = draw.uniforms;
+                for (std::size_t i = 0; i < draw_uniforms.size(); ++i) InheritUniforms(draw_uniforms[i], inherited[i]);
                 // Resolve against this invocation's inherited bindings, before a
                 // dependent submit can erase the pending GPU writer ranges.
                 std::array<MaxwellSelector, kMaxwellSelectorLimit> selection{};
@@ -3916,7 +3944,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         plan->second = VertexSelectors(image.first(vertex->code_size), image.subspan(vertex->code_size), inputs, missing);
                     }
                     for (const auto word : plan->second) {
-                        const auto& range = draw.uniforms[0][word.slot];
+                        const auto& range = draw_uniforms[0][word.slot];
                         const auto address = range.address + word.offset;
                         if (word.offset + 4 > range.size || overlaps(storage_dirty, address, 4)) {
                             return Stop("nvnQueueSubmitCommands", std::format(
@@ -3940,7 +3968,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     }) ||
                     (draw.indices && overlaps(storage_dirty, draw.indices->address,
                                               std::uint64_t{draw.indices->count} * draw.indices->index_size)) ||
-                    std::ranges::any_of(draw.uniforms, [&](const StageUniforms& uniforms) {
+                    std::ranges::any_of(draw_uniforms, [&](const StageUniforms& uniforms) {
                         return std::ranges::any_of(uniforms, [&](const UniformRange& range) {
                             return overlaps(storage_dirty, range.address, range.size);
                         });
@@ -4025,7 +4053,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             auto [plan, fresh] = selector_plans_.try_emplace(key);
                             if (fresh) plan->second = FragmentCubeSelectors(std::span(source.image).first(source.code_size));
                             for (auto word : plan->second) {
-                                const auto& range = draw.uniforms[i][word.slot];
+                                const auto& range = draw_uniforms[i][word.slot];
                                 if (word.offset + 4 > range.size) continue;
                                 std::int32_t value;
                                 const auto address = range.address + word.offset;
@@ -4110,7 +4138,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     continue;
                                 }
                             }
-                            const auto& range = draw.uniforms[i][word.slot];
+                            const auto& range = draw_uniforms[i][word.slot];
                             if (word.offset + sizeof(values[j]) <= range.size) {
                                 const auto address = range.address + word.offset;
                                 if (!snapshot(address, std::as_writable_bytes(std::span(&values[j], 1)))) {
@@ -4120,7 +4148,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         }
                         std::size_t binding = i;
                         for (const auto slot : (*shader)->indexed_uniform_slots) {
-                            const auto& range = draw.uniforms[i][slot];
+                            const auto& range = draw_uniforms[i][slot];
                             auto& bytes = submitted.indexed_uniforms[binding];
                             binding += submitted.shaders.size();
                             bytes.resize(range.size & ~3u);
@@ -4170,6 +4198,20 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                                           "(handle {:#x}, target {}, compare {}, cube {}, shadow {})",
                                     i, slot, binding.handle, target, bool(sampled->compare_func),
                                     (*shader)->cubes.test(slot), (*shader)->depth_compare_2d_array.test(slot));
+                                if (i == 1) {
+                                    const auto& source = *draw.shaders[i];
+                                    const auto code = std::span(source.image).first(source.code_size);
+                                    detail += std::format(", code {:#x} bytes SHA-256 ", code.size());
+                                    const auto hash = Sha256Of(code);
+                                    for (auto byte : std::span(hash).first<8>()) detail += std::format("{:02x}", byte);
+                                    for (const auto& word : FragmentCubeSelectors(code)) {
+                                        const auto& range = draw_uniforms[i][word.slot];
+                                        if (word.offset + 4 > range.size) {
+                                            detail += std::format(", UBO {}+{:#x} size={} written={}",
+                                                                  word.slot, word.offset, range.size, range.written);
+                                        }
+                                    }
+                                }
                                 for (const auto& sel : std::span(fragment_selection).first(count)) {
                                     detail += std::format(", UBO {}+{:#x} positive={}", sel.word.slot, sel.word.offset, sel.value);
                                 }
@@ -4225,9 +4267,11 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 ++pass->draw_count;
             }
         }
+        list->ApplyUniforms(inherited);
     }
     const auto done = submit();
     if (done == BIWA_NSO_OK) {
+        bindings.uniforms = inherited;
         bindings.storage = storage;
         bindings.texture_pool = texture_address;
         bindings.sampler_pool = sampler_address;
