@@ -1081,6 +1081,26 @@ BiwaNsoResult ExercisePhysicalMemory(BiwaCpu* cpu, BiwaNsoContext* context) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     const auto crossing = base + 3 * page - 4;
+    const auto stack = info(14) + page;
+    const auto loan = [&](std::uint16_t svc, std::uint64_t dest, std::uint64_t from, std::uint32_t result) {
+        cpu->x[0] = dest;
+        cpu->x[1] = from;
+        cpu->x[2] = 2 * page;
+        return biwa_nso_svc(cpu, context, svc) == BIWA_NSO_OK && cpu->x[0] == result;
+    };
+    constexpr auto changed = ~value;
+    if (!BIWA_MEM_STORE(context, crossing, &value, sizeof(value)) ||
+        !loan(4, stack, base + 3 * page, 0xd401) || !load(crossing, value) ||
+        !loan(4, stack, base + 2 * page, 0) || !load(stack + page - 4, value) ||
+        !query(base + 3 * page, {5, 1, 0, 0, 0, 0}) || info(22) != initial + 4 * page ||
+        BIWA_MEM_LOAD(context, crossing, &loaded, sizeof(loaded)) ||
+        !loan(4, stack + 2 * page, base + page, 0xd401) ||
+        !physical(unmap, base + 3 * page, page, 0xd401) ||
+        !BIWA_MEM_STORE(context, stack + page - 4, &changed, sizeof(changed)) ||
+        !loan(5, stack, base + 2 * page, 0) || !load(crossing, changed) || !query(stack, {})) {
+        std::cerr << "A thread stack must borrow and restore bytes across adjacent physical mappings\n";
+        return BIWA_NSO_HOST_CALLBACK_FAILED;
+    }
     bool stored = true;
     if (!BIWA_MEM_STORE(context, crossing, &value, sizeof(value)) || !load(crossing, value) ||
         !BIWA_MEM_STORE(context, base + page, &value, sizeof(value)) ||

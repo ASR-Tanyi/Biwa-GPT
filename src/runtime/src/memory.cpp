@@ -479,12 +479,17 @@ GuestProtectionResult GuestMemory::MapStack(std::uint64_t destination, std::uint
     if (size == 0 || (source | destination | size) % kPageSize != 0 || !ContainsRange(destination, size)) {
         return GuestProtectionResult::kInvalidRange;
     }
-    const auto origin = Find(source, size, kReadWrite);
+    // The SDK can borrow a single stack across adjacent MapPhysicalMemory commits.
+    // Check every page before hiding any source bytes, including overlapping loans.
+    auto origin = Find(source, 1, kReadWrite);
     if (origin == regions_.end() || origin->second.attributes != 0 ||
-        (origin->second.type != GuestMemoryType::kHeap && origin->second.type != GuestMemoryType::kCodeData)) {
+        (origin->second.type != GuestMemoryType::kHeap && origin->second.type != GuestMemoryType::kCodeData) ||
+        (Find(source, size, kReadWrite) == regions_.end() &&
+         FindPhysicalEnd(origin, source, size, kReadWrite) == regions_.end())) {
         return GuestProtectionResult::kInvalidRange;
     }
-    const auto bytes = std::span(Backing(origin) + (source - origin->first), size);
+    const auto first_size = std::min<std::size_t>(size, origin->second.end - source);
+    const auto bytes = std::span(Backing(origin) + (source - origin->first), first_size);
     // A borrowed range is inaccessible at its source, so only its stack mapping can modify the bytes.
     try {
         stack_aliases_.emplace(source, StackAlias{source + size, destination});
@@ -497,7 +502,14 @@ GuestProtectionResult GuestMemory::MapStack(std::uint64_t destination, std::uint
         stack_aliases_.erase(source);
         return GuestProtectionResult::kOutOfMemory;
     }
-    regions_.find(destination)->second.stack_alias = true;
+    const auto stack = regions_.find(destination);
+    stack->second.stack_alias = true;
+    for (auto copied = first_size; copied < size;) {
+        ++origin;
+        const auto count = std::min<std::size_t>(size - copied, origin->second.end - origin->first);
+        std::memcpy(const_cast<std::byte*>(Backing(stack)) + copied, Backing(origin), count);
+        copied += count;
+    }
     InvalidateReservations(source, size);
     ClearFastmemCache();
     return GuestProtectionResult::kOk;
@@ -510,10 +522,17 @@ bool GuestMemory::UnmapStack(std::uint64_t destination, std::uint64_t source, st
         alias->second.source_end - source != size) {
         return false;
     }
-    const auto original = std::prev(regions_.upper_bound(source));
     const auto stack = regions_.find(destination);
-    auto* const restore = const_cast<std::byte*>(Backing(original)) + (source - original->first);
-    std::memcpy(restore, Backing(stack), size);
+    // UnmapPhysical rejects changes to borrowed pages. Each span remains backed
+    // until the last byte has been copied back, even in Checked mode.
+    auto original = std::prev(regions_.upper_bound(source));
+    for (std::size_t copied = 0; copied < size; ++original) {
+        const auto at = source + copied;
+        const auto count = std::min<std::size_t>(size - copied, original->second.end - at);
+        auto* const restore = const_cast<std::byte*>(Backing(original)) + (at - original->first);
+        std::memcpy(restore, Backing(stack) + copied, count);
+        copied += count;
+    }
     UnmapLocked(stack);
     stack_aliases_.erase(alias);
     return true;
