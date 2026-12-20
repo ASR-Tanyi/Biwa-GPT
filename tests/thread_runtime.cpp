@@ -156,9 +156,18 @@ BiwaNsoResult Main(BiwaCpu* cpu, BiwaNsoContext* context) {
         cpu->x[2] = mask;
         return biwa_nso_svc(cpu, context, 0x0f) == BIWA_NSO_OK && cpu->x[0] == result;
     };
-    if (!set_affinity(0, 2, 4, 0xe401) || !set_affinity(handle, 2, 8, 0xe201) ||
+    const auto get_affinity = [&](std::uint64_t target, std::int32_t core, std::uint64_t mask, std::uint32_t result) {
+        cpu->x[1] = UINT64_MAX;
+        cpu->x[2] = target;
+        return biwa_nso_svc(cpu, context, 0x0e) == BIWA_NSO_OK && cpu->x[0] == result &&
+               cpu->x[1] == static_cast<std::uint32_t>(core) && cpu->x[2] == mask;
+    };
+    if (!get_affinity(0, 0, 0, 0xe401) || !get_affinity(biwa::runtime::kCurrentThreadHandle, 0, 1, 0) ||
+        !get_affinity(handle, 0, 1, 0) || !set_affinity(handle, -1, 5, 0) || !get_affinity(handle, -1, 5, 0) ||
+        !set_affinity(0, 2, 4, 0xe401) || !set_affinity(handle, 2, 8, 0xe201) ||
         !set_affinity(handle, 2, 1, 0xe801) || !set_affinity(handle, 2, 4, 0) ||
-        !set_affinity(handle, -3, 1, 0xe801) || !Join(cpu, context, handle, 0, kTimedOut)) {
+        !set_affinity(handle, -3, 1, 0xe801) || !get_affinity(handle, 2, 4, 0) ||
+        !get_affinity(biwa::runtime::kCurrentThreadHandle, 0, 1, 0) || !Join(cpu, context, handle, 0, kTimedOut)) {
         return BIWA_NSO_HOST_CALLBACK_FAILED;
     }
     cpu->x[0] = handle;

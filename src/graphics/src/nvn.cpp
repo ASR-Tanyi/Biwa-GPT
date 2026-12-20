@@ -53,6 +53,7 @@ constexpr std::uint32_t kBc5Snorm = 0x4c;
 constexpr std::uint32_t kBc7Unorm = 0x4d;
 constexpr std::uint32_t kBc7Srgb = 0x4e;
 constexpr std::uint32_t kTextureDisplay = 0x01;
+constexpr std::uint32_t kTextureVideoDecode = 0x02;
 constexpr std::uint32_t kTextureImage = 0x04;
 constexpr std::uint32_t kTextureCompressible = 0x08;
 constexpr std::uint32_t kTextureLinear = 0x10;
@@ -1564,8 +1565,15 @@ BiwaNsoResult NvnFrame::RegisterSampler(BiwaCpu& cpu, BiwaNsoContext&) {
 
 std::optional<NvnFrame::TextureLayout> NvnFrame::GuestTextureLayout(const TextureBuilder& texture,
                                                                  const PackagedTextureLayout& packaged) {
-    constexpr auto flags = kTextureDisplay | kTextureImage | kTextureCompressible | kTextureLinear |
-                           kTextureLinearRenderTarget | kTextureMinimalLayout;
+    // The saved-game path allocates a single-level block-linear RGBA8
+    // image with the video usage bit. This describes storage only.
+    constexpr auto flags = kTextureDisplay | kTextureVideoDecode | kTextureImage | kTextureCompressible |
+                           kTextureLinear | kTextureLinearRenderTarget | kTextureMinimalLayout;
+    if ((texture.flags & kTextureVideoDecode) &&
+        (texture.flags != (kTextureVideoDecode | kTextureImage) || texture.target != kTexture2D ||
+         !IsRgba8(texture.format) || texture.levels != 1 || texture.samples || packaged.present)) {
+        return std::nullopt;
+    }
     const auto compressed_block_bytes = CompressedBytes(texture.format);
     const bool compressed = compressed_block_bytes != 0;
     const auto bytes_per_texel = TexelBytes(texture.format);

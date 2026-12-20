@@ -597,6 +597,15 @@ BiwaNsoResult GuestThreads::CallLocked(Thread& thread, std::uint16_t svc, std::u
             cpu.x[1] = target ? target->priority : 0;
             return Complete(cpu, target ? 0 : kResultInvalidHandle);
         }
+        case 0x0e: {  // GetThreadCoreMask
+            // The AArch64 SVC wrapper supplies the handle in W2 and copies
+            // W1 and X2 into the caller's output pointers after the trap.
+            const auto handle = static_cast<std::uint32_t>(cpu.x[2]);
+            const auto* target = handle == kCurrentThreadHandle ? &thread : Find(handle);
+            cpu.x[1] = target ? static_cast<std::uint32_t>(target->ideal_core) : 0;
+            cpu.x[2] = target ? target->affinity_mask : 0;
+            return Complete(cpu, target ? 0 : kResultInvalidHandle);
+        }
         case 0x0f:  // SetThreadCoreMask
             return SetCoreMask(thread);
         case 0x10:  // GetCurrentProcessorNumber

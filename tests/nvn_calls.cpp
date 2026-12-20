@@ -368,6 +368,11 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetFormat", {texture_builder, 0x38}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetSize2D", {texture_builder, 1920, 1080}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFlags", {texture_builder, 0x06}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0x870000 ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 2}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnTextureBuilderSetLevels", {texture_builder, 1}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderSetFlags", {texture_builder, 0xd}) != BIWA_NSO_OK ||
         call("nvnTextureBuilderGetStorageAlignment", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0x10000 ||
         call("nvnTextureBuilderGetStorageSize", {texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 0x870000 ||
