@@ -890,20 +890,27 @@ Lowered LowerGeneralMemoryForm(B& b, Op op, std::uint32_t word, std::uint64_t pc
     return Lowered::kOther;
 }
 
-// Full-register LD2/ST2 and LD4/ST4 transfer one contiguous span before writeback.
+// Full-register structure transfers access a single span before writeback.
 template <class B>
 Lowered MemoryStructures(B& b, std::uint32_t word) {
     const unsigned opcode = (word >> 12) & 15;
-    if (opcode != 0 && opcode != 8) {
-        return Lowered::kOther;
+    // LD1/ST1 register lists are contiguous. Only LD2/ST2 and
+    // LD4/ST4 need a lane permutation across registers.
+    const bool contiguous = opcode == 7 || opcode == 10 || opcode == 6 || opcode == 2;
+    unsigned count;
+    switch (opcode) {
+        case 7: count = 1; break;
+        case 8: case 10: count = 2; break;
+        case 6: count = 3; break;
+        case 0: case 2: count = 4; break;
+        default: return Lowered::kOther;
     }
     const bool q = ((word >> 30) & 1) != 0;
     const bool load = ((word >> 22) & 1) != 0;
     const unsigned size = (word >> 10) & 3;
-    if (!q && size == 3) {
+    if (!contiguous && !q && size == 3) {
         return Lowered::kUndefined;
     }
-    const unsigned count = opcode == 8 ? 2 : 4;
     const unsigned bytes = q ? 16 : 8;
     const unsigned n = (word >> 5) & 31;
     const unsigned t = word & 31;
@@ -915,7 +922,9 @@ Lowered MemoryStructures(B& b, std::uint32_t word) {
         }
     }
     std::array<typename B::Vector, 4> output{};
-    if (count == 2) {
+    if (contiguous) {
+        output = values;
+    } else if (count == 2) {
         output[0] = b.Call(BIWA_SEM(sem_vector_permute), load ? SEM_UZP1 : SEM_ZIP1, q, size, values[0], values[1]);
         output[1] = b.Call(BIWA_SEM(sem_vector_permute), load ? SEM_UZP2 : SEM_ZIP2, q, size, values[0], values[1]);
     } else {
@@ -1611,15 +1620,18 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             WriteVector(b, d, q, result);
             return Lowered::kDone;
         }
+        case Op::CMHS_2:
         case Op::CMEQ_reg_2:
         case Op::CMEQ_zero_2: {
             const auto size = (word >> 22) & 3;
             if (!q && size == 3) {
                 return Lowered::kUndefined;
             }
-            const auto right = op == Op::CMEQ_reg_2 ? b.ReadV((word >> 16) & 31)
-                                                    : b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u);
-            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_cmeq), b.ReadV(n), right, size));
+            const auto right = op == Op::CMEQ_zero_2 ? b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u)
+                                                     : b.ReadV((word >> 16) & 31);
+            const auto result = op == Op::CMHS_2 ? b.Call(BIWA_SEM(sem_vector_cmhs), b.ReadV(n), right, size)
+                                                 : b.Call(BIWA_SEM(sem_vector_cmeq), b.ReadV(n), right, size);
+            WriteVector(b, d, q, result);
             return Lowered::kDone;
         }
         case Op::ADDV:
@@ -1636,12 +1648,16 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             b.WriteV(d, b.Call(BIWA_SEM(sem_vector_reduce), b.ReadV(n), kind, size, q));
             return Lowered::kDone;
         }
+        case Op::ADDP_vec:
+        case Op::UMAXP:
         case Op::UMINP: {
             const auto size = (word >> 22) & 3;
-            if (size == 3) {
+            if (size == 3 && (!q || op != Op::ADDP_vec)) {
                 return Lowered::kUndefined;
             }
-            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_uminp), b.ReadV(n), b.ReadV((word >> 16) & 31), size, q));
+            const unsigned kind = op == Op::ADDP_vec ? SEM_ADDV : op == Op::UMAXP ? SEM_UMAXV : SEM_UMINV;
+            WriteVector(b, d, q, b.Call(BIWA_SEM(sem_vector_pairwise), b.ReadV(n), b.ReadV((word >> 16) & 31),
+                                        size, q, kind));
             return Lowered::kDone;
         }
         case Op::SHLL:

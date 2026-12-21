@@ -1608,6 +1608,19 @@ static inline SemVector sem_vector_cmeq(SemVector left, SemVector right, unsigne
     }
 }
 
+static inline SemVector sem_vector_cmhs(SemVector left, SemVector right, unsigned size) {
+    switch (size) {
+        case 0:
+            return (SemVector)((SemVectorBytes)left >= (SemVectorBytes)right);
+        case 1:
+            return (SemVector)((SemVectorHalfwords)left >= (SemVectorHalfwords)right);
+        case 2:
+            return (SemVector)((SemVectorWords)left >= (SemVectorWords)right);
+        default:
+            return (SemVector)(left >= right);
+    }
+}
+
 enum { SEM_ADDV, SEM_SMAXV, SEM_UMAXV, SEM_SMINV, SEM_UMINV, SEM_SADDLV, SEM_UADDLV };
 
 typedef int8_t SemSignedVectorBytes __attribute__((ext_vector_type(16)));
@@ -1636,9 +1649,9 @@ static inline SemVector sem_vector_reduce(SemVector value, unsigned op, unsigned
 #undef SEM_REDUCE
 }
 
-static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsigned size, bool q) {
+static inline SemVector sem_vector_pairwise(SemVector left, SemVector right, unsigned size, bool q, unsigned op) {
     if (!q) {
-        /* The first eight bytes of result contain the minima from both low halves. */
+        /* The first eight bytes of result contain the pairwise results from both low halves. */
         left = sem_vector_halves(left[0], right[0]);
     }
     switch (size) {
@@ -1649,6 +1662,8 @@ static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsign
                                                                16, 18, 20, 22, 24, 26, 28, 30);
             const SemVectorBytes odd = __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15,
                                                               17, 19, 21, 23, 25, 27, 29, 31);
+            if (op == SEM_ADDV) return (SemVector)(even + odd);
+            if (op == SEM_UMAXV) return (SemVector)__builtin_elementwise_max(even, odd);
             return (SemVector)__builtin_elementwise_min(even, odd);
         }
         case 1: {
@@ -1656,15 +1671,21 @@ static inline SemVector sem_vector_uminp(SemVector left, SemVector right, unsign
             const SemVectorHalfwords b = (SemVectorHalfwords)right;
             const SemVectorHalfwords even = __builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14);
             const SemVectorHalfwords odd = __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15);
+            if (op == SEM_ADDV) return (SemVector)(even + odd);
+            if (op == SEM_UMAXV) return (SemVector)__builtin_elementwise_max(even, odd);
             return (SemVector)__builtin_elementwise_min(even, odd);
         }
-        default: {
+        case 2: {
             const SemVectorWords a = (SemVectorWords)left;
             const SemVectorWords b = (SemVectorWords)right;
             const SemVectorWords even = __builtin_shufflevector(a, b, 0, 2, 4, 6);
             const SemVectorWords odd = __builtin_shufflevector(a, b, 1, 3, 5, 7);
+            if (op == SEM_ADDV) return (SemVector)(even + odd);
+            if (op == SEM_UMAXV) return (SemVector)__builtin_elementwise_max(even, odd);
             return (SemVector)__builtin_elementwise_min(even, odd);
         }
+        default:  /* Only ADDP supports .2D. */
+            return sem_vector_halves(left[0] + left[1], right[0] + right[1]);
     }
 }
 

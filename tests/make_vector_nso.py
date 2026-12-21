@@ -105,6 +105,15 @@ def vector_words(rng):
     yield 0x4F3F5421  # SHL V1.4S, V1.4S, #31
     yield 0x4F210421  # SSHR V1.4S, V1.4S, #31
 
+    # CMHS, ADDP, UMAXP and UMINP, including the in-place forms in libnx string scans.
+    for form in (0x2E203C00, 0x0E20BC00, 0x2E20A400, 0x2E20AC00):
+        for q in range(2):
+            for size in range(3 + (q if form in (0x2E203C00, 0x0E20BC00) else 0)):
+                for sample in range(5):
+                    d, n = code_registers(rng, sample)
+                    m = d if sample in (1, 2) else rng.randrange(32)
+                    yield form | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
+
     # Across-vector ADDV, SMAXV, UMAXV, SMINV, UMINV.
     for form in (0x0E31B800, 0x0E30A800, 0x2E30A800, 0x0E31A800, 0x2E31A800):
         for q, sizes in enumerate(((0, 1), (0, 1, 2))):
@@ -197,6 +206,14 @@ def memory_words(rng):
                                | (size << 10) | (1 << 5) | 31)
             for form in (0x0e001800, 0x0e005800, 0x0e002800, 0x0e006800, 0x0e003800, 0x0e007800):
                 yield form | (q << 30) | (size << 22) | (4 << 16) | (3 << 5) | 4
+    # LD1/ST1 with 1-4 consecutive registers, including lists wrapping V31.
+    for q in range(2):
+        for size in range(4):
+            for load in range(2):
+                for post in (0, 0x9f0000, 0x850000):
+                    for opcode in (7, 10, 6, 2):
+                        yield (0x0C000000 | (q << 30) | (load << 22) | post | (opcode << 12)
+                               | (size << 10) | (1 << 5) | 31)
     yield 0x4D40C900  # LD1R {V0.4S}, [X8] as used by the retail startup path.
     for q in range(2):
         for size in range(4):

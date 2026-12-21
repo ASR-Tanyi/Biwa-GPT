@@ -1253,7 +1253,8 @@ bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem
     constexpr Case cases[] = {
         {0xf9400004, BIWA_NSO_MEMORY_FAULT, 40},  // ldr x4, [x0]
         {0xf8408404, BIWA_NSO_MEMORY_FAULT, 40},  // ldr x4, [x0], #8
-        {0x4c407044, BIWA_NSO_UNSUPPORTED_INSTRUCTION, 0},  // ld1 {v4.16b}, [x2]
+        {0x4cdfa001, BIWA_NSO_MEMORY_FAULT, 40},  // ld1 {v1.16b, v2.16b}, [x0], #32
+        {0x4c404044, BIWA_NSO_UNSUPPORTED_INSTRUCTION, 0},  // ld3 {v4.16b-v6.16b}, [x2]
     };
     for (const auto& [word, result, fault] : cases) {
         std::memcpy(image->data() + kFileOffset, &word, sizeof(word));
