@@ -2533,12 +2533,20 @@ Status Translator::LowerInstruction(std::uint64_t word) {
         WriteRegister(reg, Select(uint_, less, maximum ? b : a, maximum ? a : b));
         return {};
     }
-    // PSETP.AND.AND Pd, PT, Pa, Pb, Pc. Read all inputs before replacing Pd.
-    if (Matches(word, 0x5090000000070007ull, Field(3, 3) | Field(12, 4) | Field(29, 4) | Field(39, 4))) {
+    // PSET.AND.AND writes a register mask (or 1.0 with BF). PSETP
+    // writes a predicate. Read all three inputs before replacing any.
+    constexpr auto predicate_inputs = Field(12, 4) | Field(29, 4) | Field(39, 4);
+    const bool pset = Matches(word, 0x5088000000070000ull, kDestination | predicate_inputs | Field(44, 1));
+    if (pset || Matches(word, 0x5090000000070007ull, Field(3, 3) | predicate_inputs)) {
         const auto a = PredicateValue((word >> 12) & 15);
         const auto b = PredicateValue((word >> 29) & 15);
         const auto c = PredicateValue((word >> 39) & 15);
-        WritePredicate((word >> 3) & 7, Binary(Op::kLogicalAnd, BoolType(), Binary(Op::kLogicalAnd, BoolType(), a, b), c));
+        const auto result = Binary(Op::kLogicalAnd, BoolType(), Binary(Op::kLogicalAnd, BoolType(), a, b), c);
+        if (pset) {
+            WriteRegister(reg, Select(uint_, result, Constant(word & Field(44, 1) ? 0x3f800000 : ~0u), Constant(0)));
+        } else {
+            WritePredicate((word >> 3) & 7, result);
+        }
         return {};
     }
     if (stage_ == ShaderStage::kFragment &&

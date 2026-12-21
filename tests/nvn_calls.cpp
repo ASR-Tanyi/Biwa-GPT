@@ -1170,6 +1170,20 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         call("nvnCommandBufferCopyBufferToTexture", {command, end - 19, textures[0], 0, raster_data, 0}) ||
         !call("nvnCommandBufferCopyBufferToTexture", {command, readback + 4, textures[0], 0, raster_data, 0}) ||
         !call("nvnCommandBufferCopyTextureToBuffer", {command, textures[0], 0, raster_data, readback + 68, 0}) ||
+        // The red texel starts in the top left of this offset 2x2 region.
+        // Read a mirrored copy through the NVN ABI before any presentation.
+        call("nvnCommandBufferCopyTextureToTexture", {command, textures[0], 0, raster_data,
+                                                     textures[1], 0, raster_data, 0x10}) ||
+        call("nvnCommandBufferCopyTextureToTexture", {command, textures[0], 0, raster_data,
+                                                     textures[0], 0, raster_data, 8}) ||
+        !Write(&memory, readback + 128, rows.data(), sizeof(rows)) ||
+        !call("nvnCommandBufferCopyTextureToTexture", {command, textures[0], 0, raster_data,
+                                                      textures[1], 0, raster_data, 8}) ||
+        !call("nvnCommandBufferCopyTextureToBuffer", {command, textures[1], 0, raster_data, readback + 132, 0}) ||
+        !Write(&memory, readback + 192, rows.data(), sizeof(rows)) ||
+        !call("nvnCommandBufferCopyTextureToTexture", {command, textures[0], 0, raster_data,
+                                                      textures[1], 0, raster_data, 5}) ||
+        !call("nvnCommandBufferCopyTextureToBuffer", {command, textures[1], 0, raster_data, readback + 196, 0}) ||
         !call("nvnCommandBufferSetCopyRowStride", {command, 0}) ||
         !call("nvnCommandBufferSetCopyImageStride", {command, 0}) ||
         !call("nvnCommandBufferEndRecording", {command})) {
@@ -1271,6 +1285,18 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         rows[2] != rows[4] || rows[4] != rows[5] || rows[2][2] < 187 || rows[2][2] > 188 ||
         rows[2] != biwa::graphics::Rgba8{0, 0, rows[2][2], 255}) {
         std::cerr << "Texture readback lost its region, row order or command-time pitch\n";
+        return false;
+    }
+    auto mirrored = rows;
+    std::swap(mirrored[1], mirrored[4]);
+    if (!Read(&memory, readback + 128, roundtrip.data(), sizeof(roundtrip)) || roundtrip != mirrored) {
+        std::cerr << "NVN MIRROR_Y must reverse rows within the copy rectangle\n";
+        return false;
+    }
+    mirrored = rows;
+    std::swap(mirrored[1], mirrored[2]);
+    if (!Read(&memory, readback + 192, roundtrip.data(), sizeof(roundtrip)) || roundtrip != mirrored) {
+        std::cerr << "NVN MIRROR_X with linear filtering must reverse columns\n";
         return false;
     }
     const std::uint8_t blitted_blue = nvn.pixels() ? nvn.pixels()->center[2] : 0;

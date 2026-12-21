@@ -494,6 +494,13 @@ bool CheckSampled(const char* dump) {
     const auto always = translate();
     code[13] |= 1ull << 15; // !PT as first operand.
     if (!always || !HasOpcode(always->spirv, 167) || !translate()) return false;
+    code[13] = 0x50880380e0070013; // PSET.AND.AND R19, P0, PT, PT
+    const auto mask = translate();
+    if (!mask || !HasOpcode(mask->spirv, 167) || !HasOpcode(mask->spirv, 169)) return false;
+    code[13] |= (1ull << 44) | (1ull << 15); // BF and !P0
+    if (!translate()) return false;
+    code[13] |= 1ull << 47; // CC is unsupported.
+    if (translate()) return false;
     code[13] = 0x5bb283800ff70507; // FSETP.EQ.FTZ.AND P0, PT, R5, RZ, PT
     const auto comparison = translate();
     if (!comparison || !HasOpcode(comparison->spirv, 180)) return false;

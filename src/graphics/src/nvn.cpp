@@ -3086,10 +3086,15 @@ BiwaNsoResult NvnFrame::CopyTextureToTexture(BiwaCpu& cpu, BiwaNsoContext& conte
     constexpr std::string_view name = "nvnCommandBufferCopyTextureToTexture";
     auto* commands = ActiveCommands(cpu.x[0]);
     const auto flags = W(cpu, 7);
-    if (!commands || (flags & ~1u) || cpu.x[1] == cpu.x[4]) {
-        return Stop(name, "invalid recording, copy flags, or aliased textures");
-    }
-    FrameCopy copy{.linear = (flags & 1u) != 0};
+    constexpr unsigned linear = 1, mirror_x = 4, mirror_y = 8;
+    if (!commands) return Stop(name, "no active recording");
+    if (flags & ~(linear | mirror_x | mirror_y))
+        return Stop(name, std::format("unsupported 2D texture copy flags {:#x}", flags));
+    if (cpu.x[1] == cpu.x[4]) return Stop(name, "aliased textures");
+    // Explicit NVN copy mirroring affects only the specified subrectangle.
+    // Presentation origin is independent of texture storage and copies.
+    FrameCopy copy{.linear = (flags & linear) != 0,
+                   .flip_x = (flags & mirror_x) != 0, .flip_y = (flags & mirror_y) != 0};
     std::array<std::shared_ptr<Texture>, 2> textures;
     std::array regions{&copy.source, &copy.destination};
     for (unsigned i = 0; i < regions.size(); ++i) {
