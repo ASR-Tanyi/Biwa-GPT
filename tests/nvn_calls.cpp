@@ -109,6 +109,13 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     };
     if (!issue(0xc0080101) || !words[1]) return false;
     const auto handle = words[1];
+    words = {};
+    cpu.x[0] = descriptor;
+    cpu.x[1] = 0xc0180105;
+    cpu.x[2] = arg;
+    if (!Write(&memory, arg, words.data(), sizeof(words)) ||
+        NvnFrame::Driver(&cpu, &context, Call::kIoctl) != BIWA_NSO_OK || cpu.x[0] != 4 ||
+        !issue(0xc0080103, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
     words = {handle, 0, 1, 4096, 0, 0, kReadOnly, 0};
     if (!issue(0xc0200104, BIWA_NSO_MEMORY_FAULT) || context.fault_address != kReadOnly) return false;
     words[6] = static_cast<std::uint32_t>(kResourceStorage);
@@ -116,6 +123,14 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
     if (!issue(0xc0200104) || !issue(0xc0200104, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
     words = {0, handle};
     if (!issue(0xc008010e) || !words[0]) return false;
+    words = {handle, 1};
+    if (!issue(0xc00c0109) || words[2] != 8192) return false;
+    words = {handle, 0xff};
+    if (!issue(0xc00c0109, BIWA_NSO_HOST_CALLBACK_FAILED)) return false;
+    words = {handle};
+    if (!issue(0xc0080103) || words[1] != handle) return false;
+    words = {handle};
+    if (!issue(0xc0180105) || words[2] || words[3] || words[4] != 8192 || words[5] != 1) return false;
     constexpr char decoder_path[] = "/dev/nvhost-nvdec";
     cpu.x[0] = kMemory;
     if (!Write(&memory, kMemory, decoder_path, sizeof(decoder_path)) ||
@@ -236,12 +251,13 @@ bool TestNvdecPlane() {
 }
 
 bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
-                   const biwa::graphics::vp9::Probabilities& table, std::span<const std::uint8_t> tile) {
+                   const biwa::graphics::vp9::Probabilities& table, std::span<const std::uint8_t> tile,
+                   std::span<const std::uint8_t> key) {
     using Call = NvnFrame::DriverCall;
     NvnFrame frame(biwa::graphics::FrameMode::kOffscreen);
     GuestMemory memory;
     if (!memory.Map(kMemory, 0x1000, GuestAccess::kRead | GuestAccess::kWrite) ||
-        !memory.Map(kResourceStorage, 0x4000, GuestAccess::kRead | GuestAccess::kWrite)) return false;
+        !memory.Map(kResourceStorage, 0x8000, GuestAccess::kRead | GuestAccess::kWrite)) return false;
     context.state = &memory;
     context.port_data = &frame;
     BiwaCpu cpu{};
@@ -252,7 +268,7 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
         return static_cast<std::uint32_t>(cpu.x[0]);
     };
     const auto map = open("/dev/nvmap"), ctrl = open("/dev/nvhost-ctrl"), channel = open("/dev/nvhost-nvdec");
-    std::array<std::uint32_t, 13> args{};
+    std::array<std::uint32_t, 18> args{};
     const auto ioctl = [&](unsigned fd, unsigned request, unsigned size, BiwaNsoResult expected = BIWA_NSO_OK) {
         cpu.x[0] = fd;
         cpu.x[1] = request;
@@ -262,7 +278,7 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
                NvnFrame::Driver(&cpu, &context, Call::kIoctl) == expected &&
                (expected != BIWA_NSO_OK || !cpu.x[0]) && Read(&memory, kMemory, args.data(), sizeof(args));
     };
-    args = {0x4000};
+    args = {0x8000};
     if (!map || !ctrl || !channel || !ioctl(map, 0xc0080101, 8)) return false;
     const auto handle = args[1];
     args = {handle, 0, 1, 4096, 0, 0, static_cast<unsigned>(kResourceStorage), kResourceStorage >> 32};
@@ -277,12 +293,15 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
     const auto base = args[4] >> 8;
     params[0x30] = static_cast<std::uint8_t>(tile.size());
     params[0x64] = params[0x66] = 64;
-    std::array<std::uint8_t, 0x4000> bytes;
+    std::array<std::uint8_t, 0x8000> bytes;
     bytes.fill(0xa5);
     std::copy(params.begin(), params.end(), bytes.begin() + 0x100);
     std::copy(table.begin(), table.end(), bytes.begin() + 0x200);
     std::copy(tile.begin(), tile.end(), bytes.begin() + 0x1100);
     if (!Write(&memory, kResourceStorage, bytes.data(), bytes.size())) return false;
+    bool split = true;
+    unsigned stream_size = 0;
+    std::optional<unsigned> dependency;
     const auto submit = [&](unsigned uv, unsigned increment, BiwaNsoResult expected) {
         std::vector<std::uint32_t> stream{0xf0 << 6};
         const auto method = [&](unsigned offset, unsigned value) {
@@ -292,12 +311,20 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
         method(0x400, 0x2059);
         method(0x404, base + 1);
         method(0x408, base + 0x11);
-        method(0x5c0, base + 2);
+        if (split) method(0x5c0, base + 2);
+        method(0x5c4, base + 0x40);
+        for (unsigned i = 0; i < 3; ++i) {
+            method(0x430 + 4 * i, base + 0x20);
+            method(0x474 + 4 * i, base + 0x30);
+        }
         method(0x424, base + 0x12);
         method(0x43c, base + 0x20);
         method(0x480, base + uv);
+        if (dependency)
+            stream.insert(stream.end(), {0x40, 0x304e0005, *dependency, sync, 0xf0 << 6});
         method(0x300, 0x100);
         stream.push_back(0x40000100u | increment);
+        stream_size = static_cast<unsigned>(stream.size());
         args = {1, 0, 1, 1, handle, 0, static_cast<unsigned>(stream.size()), sync, 1, UINT32_MAX, 0, 0, 0xa5a5a5a5};
         return Write(&memory, kResourceStorage, stream.data(), stream.size() * 4) &&
                ioctl(channel, 0xc0340001, 8, expected);
@@ -307,7 +334,7 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
         return ioctl(ctrl, 0xc0080014, 8) && args[1] == value;
     };
     constexpr auto failed = BIWA_NSO_HOST_CALLBACK_FAILED;
-    if (!submit(0x39, sync, failed) || args[12] != 0xa5a5a5a5 ||  // chroma crosses allocation end
+    if (!submit(0x79, sync, failed) || args[12] != 0xa5a5a5a5 ||  // chroma crosses allocation end
         !submit(0x2f, sync, failed) || args[12] != 0xa5a5a5a5 ||  // overlaps luma
         !submit(0x30, sync + 1, failed) || args[12] != 0xa5a5a5a5 || !threshold(0)) return false;
     if (!Read(&memory, kResourceStorage, bytes.data(), bytes.size()) ||
@@ -315,7 +342,7 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
     if (!submit(0x30, sync, BIWA_NSO_OK) || args[12] != 1 || !threshold(1) ||
         !Read(&memory, kResourceStorage, bytes.data(), bytes.size())) return false;
     if (bytes[0x1200] != 16 || bytes[0x120c] || bytes[0x1210] != 64 || bytes[0x1238] != 0xa5) return false;
-    for (unsigned i = 0x2000; i < bytes.size(); ++i) {
+    for (unsigned i = 0x2000; i < 0x4000; ++i) {
         const auto expected = i < 0x3000 ? 81 : i < 0x3800 ? (i % 2 ? 240 : 90) : 0xa5;
         if (bytes[i] != expected) return false;
     }
@@ -328,11 +355,156 @@ bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
                NvnFrame::Driver(&cpu, &context, Call::kFenceWait) == expected &&
                (expected != BIWA_NSO_OK || cpu.x[0] == result);
     };
-    return wait(sync, 1, UINT32_MAX, BIWA_NSO_OK) && wait(sync, 2, 0, BIWA_NSO_OK, 5) &&
+    const bool ok = wait(sync, 1, UINT32_MAX, BIWA_NSO_OK) && wait(sync, 2, 0, BIWA_NSO_OK, 5) &&
            wait(sync, 2, 10, failed) && wait(0, 0, 0, failed) && wait(sync + 1, 1, 0, failed) &&
            wait(sync, UINT32_MAX, 0, BIWA_NSO_OK) && threshold(1) &&
            submit(0x30, sync, BIWA_NSO_OK) && args[12] == 2 && threshold(2) &&
            wait(sync, 2, 10, BIWA_NSO_OK);
+    if (!ok) return false;
+    using namespace biwa::graphics::vp9;
+    std::array<std::uint32_t, 3316> counts{};
+    if (!Read(&memory, kResourceStorage + 0x4000, counts.data(), sizeof(counts)) ||
+        (counts[324] + counts[325] == 0) || bytes[0x4000 + sizeof(counts)] != 0xa5) return false;
+
+    // Synthetic lossless 64x64 sequence. Reuse the reference as the output
+    // and check guest counts, pixels and fence on each successful submit.
+    const auto next = [&](std::span<const std::uint8_t> payload, unsigned number, unsigned luma) {
+        params[0x30] = static_cast<std::uint8_t>(payload.size());
+        return Write(&memory, kResourceStorage + 0x100, params.data(), params.size()) &&
+               Write(&memory, kResourceStorage + 0x1100, payload.data(), payload.size()) &&
+               submit(0x30, sync, BIWA_NSO_OK) && args[12] == number && threshold(number) &&
+               wait(sync, number, 0, BIWA_NSO_OK) && wait(sync, number + 1, 0, BIWA_NSO_OK, 5) &&
+               Read(&memory, kResourceStorage, bytes.data(), bytes.size()) &&
+               std::all_of(bytes.begin() + 0x2000, bytes.begin() + 0x3000,
+                           [luma](auto v) { return v == luma; }) &&
+               Read(&memory, kResourceStorage + 0x4000, counts.data(), sizeof(counts));
+    };
+    constexpr std::array<std::uint8_t, 14> repeat{
+        0x86, 0, 0x40, 0x92, 0x9c, 0, 0x40, 0, 0, 2, 0, 0, 0x54, 0x70};
+    auto probs = table;
+    // Default probabilities used by the single 64x64 skip block.
+    probs[1248 + 12 * 4] = 222;
+    probs[1052] = 9;
+    probs[1412] = 142;
+    probs[1024 + 2 * 4] = 7;
+    probs[1024 + 2 * 4 + 1] = 166;
+    for (unsigned i = 0; i < 3; ++i)
+        std::copy_n(params.data() + 0x60, 8, params.data() + 0x48 + i * 8);
+    params[0x68] = 0x12;
+    params[0x78] = params[0x79] = 1;
+    if (!Write(&memory, kResourceStorage + 0x200, probs.data(), probs.size()) ||
+        !next(std::span(repeat).last(2), 3, 81) || counts[325] != 1 || counts[258 + 1] != 1) return false;
+
+    // Hide the Y=82 frame and refresh only AltRef (slot 2), using context
+    // one. Showing Last must still give 81. A new key replaces all slots.
+    constexpr std::array<std::uint8_t, 51> hidden{
+        0x84, 0, 0x80, 0x49, 0x4e, 0x80, 0x20, 0, 0, 1, 0, 0, 0, 1, 0x33, 0xff, 0xff,
+        0xf8, 0xeb, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0d, 0x9f, 0xff, 0xff,
+        0xfb, 0x3f, 0x20, 0, 2, 0x3f, 0xff, 0xff, 0xff, 0xdb, 0x23, 0, 0, 0, 0};
+    constexpr std::array<std::uint8_t, 1> last{0x88}, alt{0x8a};
+    split = false;
+    params[0x68] = 1;
+    if (!next(key, 4, 81)) return false;
+    params[0x68] = 0x12;
+    if (!next(repeat, 5, 81) || !next(hidden, 6, 82) || !next(last, 7, 81) || !next(alt, 8, 82)) return false;
+    params[0x68] = 1;
+    if (!next(key, 9, 81) || !next(alt, 10, 81)) return false;
+    // A wait must be satisfied before decode. The submission cannot use
+    // its own future increment to satisfy a pending dependency.
+    dependency = 11;
+    if (!submit(0x30, sync, failed) || args[12] != 0xa5a5a5a5 || !threshold(10)) return false;
+    dependency = 10;
+    if (!next(alt, 11, 81)) return false;
+
+    // Drop the persistent mapping. The submit now carries the setup
+    // relocation itself. The placeholder must survive both failure and
+    // success, and a temporary pin must not leak into MAP_BUFFER state.
+    args = {1, 0, 0, handle};
+    if (!ioctl(channel, 0xc014000a, 8)) return false;
+    constexpr unsigned setup_patch = 9 * 4;
+    constexpr std::uint32_t placeholder = UINT32_MAX;
+    const auto relocate = [&](unsigned patch, BiwaNsoResult expected) {
+        args = {1, 1, 1, 1, handle, 0, stream_size, handle, patch, handle, 0x100, 8,
+                sync, 1, UINT32_MAX, 0, 0, 0xa5a5a5a5};
+        std::uint32_t value = 0;
+        return Write(&memory, kResourceStorage + setup_patch, &placeholder, sizeof(placeholder)) &&
+               ioctl(channel, 0xc0480001, 8, expected) &&
+               Read(&memory, kResourceStorage + setup_patch, &value, sizeof(value)) && value == placeholder;
+    };
+    if (!relocate(0x800, failed) || args[17] != 0xa5a5a5a5 || !threshold(11) ||
+        !relocate(setup_patch, BIWA_NSO_OK) || args[17] != 12 || !threshold(12)) return false;
+    args = {1, 0, 0, handle};
+    if (!ioctl(channel, 0xc014000a, 8, failed)) return false;
+    const auto flush = [&](unsigned id, BiwaNsoResult expected) {
+        const std::array packet{0x20000001u, 0x100u | id};
+        args = {1, 0, 1, 1, handle, 0, 2, sync, 1, UINT32_MAX, 0, 0, 0xa5a5a5a5};
+        return Write(&memory, kResourceStorage, packet.data(), sizeof(packet)) &&
+               ioctl(channel, 0xc0340001, 8, expected);
+    };
+    if (!flush(sync + 1, failed) || args[12] != 0xa5a5a5a5 || !threshold(12) ||
+        !flush(sync, BIWA_NSO_OK) || args[12] != 13 || !wait(sync, 13, 0, BIWA_NSO_OK)) return false;
+    const auto channel_wait = [&](unsigned value, unsigned timeout, BiwaNsoResult result, unsigned status) {
+        cpu.x[0] = 1;
+        cpu.x[1] = sync;
+        cpu.x[2] = value;
+        cpu.x[3] = 0;
+        cpu.x[4] = timeout;
+        return NvnFrame::Driver(&cpu, &context, Call::kChannelWait) == result &&
+               (result != BIWA_NSO_OK || cpu.x[0] == status);
+    };
+    if (!channel_wait(13, UINT32_MAX, BIWA_NSO_OK, 0) || !channel_wait(14, 0, BIWA_NSO_OK, 5) ||
+        !channel_wait(14, 10, failed, 0)) return false;
+    cpu.x[0] = channel;
+    if (NvnFrame::Driver(&cpu, &context, Call::kClose) != BIWA_NSO_OK ||
+        !wait(sync, 13, 0, failed) || !channel_wait(13, 0, failed, 0)) return false;
+
+    Session isolated;
+    if (isolated.DecodePacket(alt, 64, 64) || !isolated.DecodePacket(key, 64, 64) ||
+        !isolated.DecodePacket(repeat, 64, 64)) return false;
+    const auto invisible = isolated.DecodePacket(hidden, 64, 64);
+    const auto visible = isolated.DecodePacket(alt, 64, 64);
+    if (!invisible || invisible->display || !visible || !visible->display ||
+        invisible->pixels != visible->pixels || Session{}.DecodePacket(alt, 64, 64)) return false;
+
+    // Intra-only 64x64 red. Refresh only AltRef, with reset=2 on
+    // context 2 and then reset=3 on context 3. The tile is unchanged.
+    std::vector<std::uint8_t> intra{
+        0x84, 0xc9, 0x30, 0x68, 0x40, 0x80, 7, 0xe0, 7, 0xe6, 0, 0x70,
+        0x48, 0x38, 0x30, 0, 0, 0, 0x40, 0, 0};
+    intra.insert(intra.end(), tile.begin(), tile.end());
+    for (unsigned reset : {2u, 3u}) {
+        if (reset == 3) {
+            intra[1] = 0xe9;
+            intra[9] = 0xe7;
+        }
+        const auto red = isolated.DecodePacket(intra, 64, 64);
+        const auto refreshed = isolated.DecodePacket(alt, 64, 64);
+        if (!red || red->display || !refreshed || red->pixels != refreshed->pixels ||
+            refreshed->pixels.front() != 81) return false;
+    }
+    // A smaller lossless blue keyframe must replace every old reference.
+    constexpr std::array<std::uint8_t, 44> blue{
+        0x82, 0x49, 0x83, 0x42, 0, 1, 0xf0, 1, 0xf6, 0, 0x38, 0x24, 0x1c, 0x18, 0, 0,
+        0, 0x20, 0, 0, 0x5f, 0x3f, 0xff, 0xff, 0xf3, 0x9c, 0xa0, 0x0c, 0x7f, 0xff, 0xff,
+        0xfe, 0xd9, 0x18, 0x0e, 0x1f, 0xff, 0xff, 0xf1, 0x8a, 0x86, 0x66, 0x90, 0};
+    const auto resized = isolated.DecodePacket(blue, 32, 32);
+    const auto shown = isolated.DecodePacket(alt, 32, 32);
+    if (!resized || !shown || resized->pixels != shown->pixels || shown->pixels.size() != 1536 ||
+        shown->pixels.front() != 41) return false;
+
+    // A guest key reset and an allocation release independently invalidate
+    // stale surface identities, even if the underlying address is reused.
+    Session split_session;
+    const Surface a{0x1000, 0x2000, 64, 64}, b{0x3000, 0x4000, 64, 64};
+    params[0x68] = 1;
+    if (!split_session.DecodeTiles(params, table, tile, a, {}) ||
+        !split_session.DecodeTiles(params, table, tile, b, {})) return false;
+    params[0x68] = 8; // error-resilient inter, previous motion vectors disabled
+    const auto skip = std::span(repeat).last(2);
+    if (split_session.DecodeTiles(params, probs, skip, a, {a, a, a}) ||
+        !split_session.DecodeTiles(params, probs, skip, a, {b, b, b})) return false;
+    split_session.Unmap(0x3000, 0x2000);
+    return !split_session.DecodeTiles(params, probs, skip, a, {b, b, b});
 }
 
 bool TestVp9Keyframe(BiwaNsoContext context) {
@@ -366,7 +538,7 @@ bool TestVp9Keyframe(BiwaNsoContext context) {
     if (!first || first->uncompressed_size != 18 || first->compressed_size != 2 ||
         first->packet.size() != lossless.size() + tile.size() || !std::equal(lossless.begin(), lossless.end(), first->packet.begin()) ||
         !std::equal(tile.begin(), tile.end(), first->packet.begin() + lossless.size())) return false;
-    if (!TestVp9Submit(context, p, table, tile)) {
+    if (!TestVp9Submit(context, p, table, tile, first->packet)) {
         std::cerr << "NVDEC VP9 guest output or completion mismatch\n";
         return false;
     }
@@ -782,6 +954,30 @@ bool InitializeObjects(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestTh
         !Read(&memory, kPoolStorage + 0x1000 + last_texel, &last, sizeof(last)) || last != volume.back() ||
         call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK) {
         std::cerr << "3D texture writes must address Tegra blocks, GOB slices and texels in guest storage\n";
+        return false;
+    }
+
+    // The decoder exports one borrowed NvMap pool handle. Verify size,
+    // byte offset, block height, sRGB encoding and descriptor boundaries.
+    std::array<std::uint32_t, 23> surface{};
+    surface.back() = 0xabcdef12;
+    if (!Write(&memory, volume_data, surface.data(), sizeof(surface)) ||
+        call("nvnTextureBuilderSetDefaults", {texture_builder}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFormat", {texture_builder, 0x38}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 32}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetFlags", {texture_builder, 6}) != BIWA_NSO_OK ||
+        call("nvnTextureBuilderSetStorage", {texture_builder, kPool, 0x1000}) != BIWA_NSO_OK ||
+        call("nvnTextureInitialize", {kTexture, texture_builder}) != BIWA_NSO_OK || cpu.x[0] != 1 ||
+        call("nvnTextureGetNvRmSurfaceNVX", {kTexture, 1, volume_data}) != BIWA_NSO_HOST_CALLBACK_FAILED ||
+        call("nvnTextureGetNvRmSurfaceNVX", {kTexture, 0, kReadOnly}) != BIWA_NSO_MEMORY_FAULT ||
+        call("nvnTextureGetNvRmSurfaceNVX", {kTexture, 0, volume_data}) != BIWA_NSO_OK || !cpu.x[0] ||
+        !Read(&memory, volume_data, surface.data(), sizeof(surface)) ||
+        surface[0] != 48 || surface[1] != 32 || surface[2] != 0x532120 || surface[3] != 2 ||
+        surface[4] != 3 || surface[5] != 192 || !surface[6] || surface[7] != 0x1000 ||
+        surface[8] != 0xfe || surface[9] != 2 || surface[14] != 6144 || surface.back() != 0xabcdef12 ||
+        call("nvnTextureFinalize", {kTexture}) != BIWA_NSO_OK) {
+        std::cerr << "Video surface export mismatch\n";
         return false;
     }
 
@@ -2968,6 +3164,8 @@ int main(int argc, char** argv) {
         .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
+    if (argc == 2 && std::string_view(argv[1]) == "--vp9-only")
+        return TestNvdecPlane() && TestVp9Keyframe(context) ? 0 : 1;
     if (!TestNvdecPlane() || !TestVp9Keyframe(context) || !TestHost1xInspection() ||
         !TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
         std::cerr << "NvMap driver lifecycle or guest memory validation failed\n";

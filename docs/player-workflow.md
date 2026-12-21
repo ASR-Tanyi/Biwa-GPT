@@ -315,6 +315,22 @@ At `d543dc5`, two saved restarts wrote the first VP9 keyframe to block-linear Y 
 
 Both modes then reached the next 1920×1080 VP9 submit with a 32-byte payload, `key_frame=false` and `syncpoint=1 threshold=1`. Both accessed the working thumbnail and left their save trees unchanged. Checked used Vulkan synchronization validation with no reported errors. Decoding interframes needs persistent reference pictures and entropy state. Continuous movie playback, title selection and restoring a player position remain unverified.
 
+### Gameplay reruns and persistent VP9 decoding
+
+Both fresh reruns at `ad0a0c0` passed the previous graphics stops. The explosion is visible at Fastmem present 1788. Checked showed the bomb at 1902 and inventory at 1932. Both runs continued to the room exit and stopped at `main+0x25a088` on `FMINP V0.2S, V0.2S, V1.2S` after 2238 Fastmem presents and 2477 Checked presents. White HUD blocks and vertically inverted menu lettering still reproduce. The pairwise vector lowering at `dbd04cd` passes the vector interpreter comparison. A gameplay run past that instruction is a separate check.
+
+Each NVDEC channel owns a libvpx decoder. Complete VP9 packets carry their own reference indices, refresh flags, visibility, reset mode and entropy context index. The [NVIDIA picture and probability layouts](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/video/nvdec_drv.h) used by the SDK instead supply tile data, three resolved reference surfaces and an updated probability table. The SDK selects the reference to display, including reuse of an existing surface. Biwa never presents an image just because NVDEC decoded it. It writes the block-linear NV12 planes, status and symbol counts before releasing the output fence. Freeing an allocation retires its reference identity. Temporary DMA mappings may change between submissions.
+
+Set `BIWA_TRACE_VP9=1` to log submitted picture information, guest reference addresses and SHA-256 hashes of visible NV12 rectangles to stderr. Keep these diagnostic logs local. To compare a sequence with FFmpeg, account for hidden frames in VP9 superframes. The first two hidden pictures in the title movie are submissions 4 and 9. FFmpeg normally omits both from its displayed output.
+
+At `c693dbb`, the saved launches decoded 11 pictures in Fastmem and 12 in Checked. All displayed hashes matched FFmpeg's native decoder. Both hidden pictures also matched when independently decoded with their display bit set and their intra-only bit removed. Both runs advanced through the transition to submit-time relocations after the eighth picture. These checks cover the start of the movie only. A working thumbnail read does not establish a player-state reload.
+
+The focused regression runs without a game or a Vulkan device.
+
+```sh
+ctest --test-dir build -R '^nvdec_vp9$' --output-on-failure
+```
+
 ### Full RomFS benchmark reference
 
 On Linux x64 with Lavapipe, the pinned game at Biwa `b93a2f9` reached the same dungeon fade image in Checked and Fastmem. The PPM SHA-256 was `316b742de6a6989579db0a239f78685a1310c19736673f3ba525483dd9a5c613`. The two isolated Fastmem runs used two Lavapipe workers, an existing Mesa driver cache, the same saved metadata and neutral input through the endpoint. Both enabled frame dumping, strict IPC and fallback sampling.

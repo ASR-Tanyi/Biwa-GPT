@@ -66,7 +66,7 @@ set(sources
     vpx_util/vpx_write_yuv_frame.c
 )
 list(TRANSFORM sources PREPEND "${libvpx_SOURCE_DIR}/")
-add_library(biwa_vp9_decoder OBJECT config/vpx_config.c ${sources})
+add_library(biwa_vp9_decoder OBJECT nvdec.c config/vpx_config.c ${sources})
 target_include_directories(biwa_vp9_decoder SYSTEM PUBLIC config "${libvpx_SOURCE_DIR}")
 if(NOT WIN32)
     target_compile_definitions(biwa_vp9_decoder PRIVATE _POSIX_C_SOURCE=200809L)

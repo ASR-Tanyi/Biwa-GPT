@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <map>
+#include <memory>
 #include <tuple>
 #include <mutex>
 #include <optional>
@@ -23,6 +24,8 @@
 #include "biwa/runtime/module.h"
 
 namespace biwa::graphics {
+
+namespace vp9 { class Session; }
 
 struct ScriptedInput {
     std::size_t frame;
@@ -42,7 +45,7 @@ class NvnFrame {
 
     static std::span<const BiwaGuestThunk> Thunks();
     static BiwaNsoResult Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context);
-    enum class DriverCall { kOpen, kClose, kIoctl, kFenceWait };
+    enum class DriverCall { kOpen, kClose, kIoctl, kFenceWait, kChannelWait };
     static BiwaNsoResult Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall call);
 
     [[nodiscard]] std::size_t defaulted_attributes() const { return defaulted_attributes_; }
@@ -600,6 +603,7 @@ class NvnFrame {
     template <bool set, bool levels> BiwaNsoResult TextureViewRange(BiwaCpu& cpu, BiwaNsoContext& context);
     template <auto field> BiwaNsoResult SetTextureViewField(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetTextureViewTarget(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult GetNvRmSurface(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult GetZCullStorageSize(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetPackagedTextureLayout(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool alignment> BiwaNsoResult TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -684,6 +688,8 @@ class NvnFrame {
     struct NvMapObject {
         std::uint32_t size;
         std::uint64_t address = 0;
+        std::uint64_t owner_pool = 0;
+        std::uint32_t imports = 0;
     };
     enum class DriverDevice { kNvMap, kControl, kNvdec, kVic };
     struct MediaMapping {
@@ -697,6 +703,7 @@ class NvnFrame {
         std::uint32_t submit_timeout_ms = 0;
         std::uint32_t syncpoint_id = 0;
         std::uint32_t syncpoint_value = 0;
+        std::shared_ptr<vp9::Session> decoder{};
         std::map<std::uint32_t, MediaMapping> mappings{};  // Channel-local DMA address to NvMap object.
     };
     std::map<std::uint32_t, DriverFile> driver_files_;

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace biwa::graphics {
 
@@ -38,9 +40,13 @@ struct Host1xInspection {
     };
     std::optional<Picture> first_vp9;
     std::uint32_t luma = 0, chroma = 0, status = 0;
+    std::array<std::uint32_t, 3> ref_y{}, ref_uv{};
+    std::optional<std::uint32_t> counters;
     std::optional<std::uint32_t> increment;
+    struct Wait { std::uint32_t id, threshold; };
+    std::vector<Wait> waits;
     bool CanSubmitVp9() const {
-        return supported_ && control_ && executes == 1 && first_vp9 && increment && !pending_;
+        return supported_ && control_ && executes == 1 && first_vp9 && increment && !pending_ && !wait_payload_;
     }
 
     std::string_view Feed(std::span<const std::uint32_t> words) {
@@ -95,7 +101,20 @@ struct Host1xInspection {
 
 private:
     void Write(std::uint32_t reg, std::uint32_t value) {
-        if (class_id != 0xf0) {
+        // HOST1X LOAD_SYNCPT_PAYLOAD_32 then WAIT_SYNCPT_32. These
+        // precede the engine execute, often in their own command buffer.
+        if (class_id == 1 && !executes && !pending_) {
+            if (reg == 0x4e && !wait_payload_) {
+                wait_payload_ = value;
+            } else if (reg == 0x50 && wait_payload_) {
+                waits.push_back({value, *wait_payload_});
+                wait_payload_.reset();
+            } else {
+                supported_ = false;
+            }
+            return;
+        }
+        if (class_id != 0xf0 || wait_payload_) {
             supported_ = false;
             return;
         }
@@ -125,11 +144,15 @@ private:
                     if (executes == 0 && codec == 9) first_vp9 = Picture{setup_, input_, probabilities_};
                     ++executes;
                     break;
-                // Reference pictures and scratch buffers. The independent
-                // software keyframe decode requires no reference surfaces.
                 case 0x430 / 4: case 0x434 / 4: case 0x438 / 4:
+                    ref_y[*method_ - 0x430 / 4] = value;
+                    break;
                 case 0x474 / 4: case 0x478 / 4: case 0x47c / 4:
-                case 0x5c4 / 4: case 0x5c8 / 4: case 0x5cc / 4:
+                    ref_uv[*method_ - 0x474 / 4] = value;
+                    break;
+                case 0x5c4 / 4: counters = value; break;
+                // VP9 scratch buffers.
+                case 0x5c8 / 4: case 0x5cc / 4:
                 case 0x5d0 / 4: case 0x5d4 / 4: case 0x5d8 / 4: case 0x5dc / 4:
                     break;
                 default: supported_ = false; break;
@@ -139,6 +162,7 @@ private:
         }
     }
     bool supported_ = true, pending_ = false, control_ = false;
+    std::optional<std::uint32_t> wait_payload_;
     std::optional<std::uint32_t> method_;
     std::optional<std::uint32_t> probabilities_;
     std::uint32_t setup_ = 0, input_ = 0;

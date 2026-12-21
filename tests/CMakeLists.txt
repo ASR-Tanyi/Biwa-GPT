@@ -149,6 +149,7 @@ add_test(NAME boot_coverage_round_trip COMMAND "${CMAKE_COMMAND}"
 
 add_test(NAME guest_thunks COMMAND biwa_guest_thunks_test)
 add_test(NAME nvn_calls COMMAND biwa_nvn_calls_test "${CMAKE_CURRENT_BINARY_DIR}/frame-dump")
+add_test(NAME nvdec_vp9 COMMAND biwa_nvn_calls_test --vp9-only)
 
 add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
     "-DFRAME=$<TARGET_FILE:biwa-demo-frame>"

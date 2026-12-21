@@ -513,6 +513,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnTextureFlushTexels", Invoke<&NvnFrame::VolumeTexels<true>>},
         {"nvnTextureGetWidth", Invoke<&NvnFrame::GetTextureField<&TextureBuilder::width>>},
         {"nvnTextureGetHeight", Invoke<&NvnFrame::GetTextureField<&TextureBuilder::height>>},
+        {"nvnTextureGetNvRmSurfaceNVX", Invoke<&NvnFrame::GetNvRmSurface>},
         {"nvnTextureGetZCullStorageSize", Invoke<&NvnFrame::GetZCullStorageSize>},
         {"nvnTextureGetDepth", Invoke<&NvnFrame::GetTextureField<&TextureBuilder::depth>>},
         {"nvnTextureGetTarget", Invoke<&NvnFrame::GetTextureField<&TextureBuilder::target>>},
@@ -1307,6 +1308,17 @@ BiwaNsoResult NvnFrame::Finalize(BiwaCpu& cpu, BiwaNsoContext&) {
         }
         return Stop(Layout(kind).name, "cannot finalize an unknown or referenced object");
     }
+    if constexpr (kind == Object::kPool) {
+        for (const auto& [handle, allocation] : nvmap_objects_) {
+            if (allocation.owner_pool != address) continue;
+            if (allocation.imports || std::ranges::any_of(driver_files_, [&](const auto& file) {
+                return std::ranges::any_of(file.second.mappings, [&](const auto& mapping) {
+                    return mapping.second.handle == handle;
+                });
+            })) return Stop("nvnMemoryPoolFinalize", "video pool still referenced by media client");
+        }
+        std::erase_if(nvmap_objects_, [&](const auto& item) { return item.second.owner_pool == address; });
+    }
     if constexpr (kind == Object::kWindow) {
         const auto id = std::get<Window>(object->state).id;
         if (id == last_window_) {
@@ -1668,6 +1680,51 @@ BiwaNsoResult NvnFrame::TextureStorage(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 texture.samples, packaged.bits));
     }
     cpu.x[0] = alignment ? layout->alignment : layout->size;
+    return BIWA_NSO_OK;
+}
+
+BiwaNsoResult NvnFrame::GetNvRmSurface(BiwaCpu& cpu, BiwaNsoContext& context) {
+    constexpr auto name = "nvnTextureGetNvRmSurfaceNVX";
+    const auto* image = FindObject(Object::kTexture, cpu.x[0]);
+    if (!image || cpu.x[1]) return Stop(name, "expected a texture without a view");
+    const auto& texture = *std::get<std::shared_ptr<Texture>>(image->state);
+    const auto& t = texture.builder;
+    const auto* pool = FindObject(Object::kPool, t.storage);
+    const auto layout = GuestTextureLayout(t, texture.packaged);
+    if (!pool || !layout || !(t.flags & kTextureVideoDecode) || pool->builder.byte_count_or_offset > UINT32_MAX)
+        return Stop(name, std::format("unsupported NvRm surface {}x{} format={:#x} flags={:#x}",
+                                      t.width, t.height, t.format, t.flags));
+    const auto out = cpu.x[2];
+    // NvRmSurfaceRec is 0x58 bytes. The NvMap handle refers to the pool,
+    // with a separate byte offset for the image. Never export a host pointer.
+    struct Surface {
+        std::uint32_t width, height;
+        std::uint64_t color;
+        std::uint32_t layout, pitch, handle, offset, kind, block_height_log2, scan, second_field;
+        std::uint64_t flags, size;
+        std::uint32_t compression[6];
+    };
+    static_assert(sizeof(Surface) == 0x58);
+    if (!Probe(context, out, sizeof(Surface), true)) return MemoryFault(context, out);
+    auto entry = std::ranges::find_if(nvmap_objects_, [&](const auto& item) {
+        return item.second.owner_pool == t.storage;
+    });
+    const bool create = entry == nvmap_objects_.end();
+    if (create) {
+        if (!next_nvmap_handle_) return Stop(name, "NvMap handles exhausted");
+        entry = nvmap_objects_.emplace(next_nvmap_handle_++, NvMapObject{
+            static_cast<std::uint32_t>(pool->builder.byte_count_or_offset), pool->builder.storage, t.storage}).first;
+    }
+    const Surface surface{
+        t.width, t.height, t.format == kRgba8SrgbFormat ? 0x0200532120ULL : 0x0100532120ULL,
+        3, static_cast<std::uint32_t>(AlignUp(t.width * 4, 64)), entry->first,
+        static_cast<std::uint32_t>(t.offset), 0xfe,
+        static_cast<std::uint32_t>(std::countr_zero(layout->mips[0].gob_height)), 0, 0, 0, layout->size, {}};
+    if (!WriteGuest(context, out, surface)) {
+        if (create) nvmap_objects_.erase(entry);
+        return MemoryFault(context, out);
+    }
+    cpu.x[0] = 1;
     return BIWA_NSO_OK;
 }
 
