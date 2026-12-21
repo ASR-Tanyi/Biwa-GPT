@@ -26,6 +26,7 @@
 #include "biwa/runtime/memory.h"
 #include "support/maxwell_compute.h"
 #include "support/maxwell_sampled.h"
+#include "support/vp9_ivf.h"
 
 namespace {
 
@@ -3184,6 +3185,7 @@ bool TestPlayer() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--vp9-ivf") return biwa::test::HashVp9Stream(argv[2]);
     if (!TestPlayer()) {
         std::cerr << "Window input or frame pacing mismatch\n";
         return 1;

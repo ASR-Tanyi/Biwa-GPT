@@ -351,6 +351,25 @@ The focused regression runs without a game or a Vulkan device.
 ctest --test-dir build -R '^nvdec_vp9$' --output-on-failure
 ```
 
+A follow-up restart with the uninstrumented `81d1727` kit reached present 112 in Checked. Fastmem reproduced the guest memory fault at address `0x10` in `NvOsSemaphoreDestroy`, called from `subsdk1+0x52a58`. Both save copies remained unchanged. Two Fastmem runs and one Checked run with focused diagnostics all passed present 112. They showed a valid semaphore until the guest destroyed it, then cleared the field. This does not explain why an earlier call received a null pointer.
+
+### Full VP9 stream comparison
+
+Use a constant-size, even-dimension 8-bit VP9 video and a local test build. The test reads IVF packets, splits superframes, and passes every picture through one decoder session. It prints a SHA-256 hash for each displayed NV12 rectangle to stdout and the picture totals to stderr. On Linux, compare these hashes to FFmpeg's native VP9 decoder with the following commands in an empty scratch directory. Set `TEST` to the absolute path of `build/tests/biwa_nvn_calls_test` and `VIDEO` to the local input path.
+
+```bash
+set -euo pipefail
+ffmpeg -v error -i "$VIDEO" -map 0:v:0 -c:v copy -f ivf video.ivf
+"$TEST" --vp9-ivf video.ivf > biwa.sha256
+ffmpeg -v error -c:v vp9 -i video.ivf -map 0:v:0 -fps_mode passthrough -pix_fmt nv12 \
+    -f framehash -hash sha256 - | awk '/^0,/ {print $NF}' > ffmpeg.sha256
+cmp biwa.sha256 ffmpeg.sha256
+```
+
+The full two-minute 1920×1080 title movie produced 7,543 pictures, including 338 hidden pictures. All 7,205 displayed NV12 hashes matched the native FFmpeg decode in order. The same display hashes were obtained with grouped packets and with an independently split stream.
+
+The packet comparison runs independently of the guest SDK. Use the saved restart to check the SDK probability buffers, block-linear writes, fences, and transition out of the title.
+
 ### Full RomFS benchmark reference
 
 On Linux x64 with Lavapipe, the pinned game at Biwa `b93a2f9` reached the same dungeon fade image in Checked and Fastmem. The PPM SHA-256 was `316b742de6a6989579db0a239f78685a1310c19736673f3ba525483dd9a5c613`. The two isolated Fastmem runs used two Lavapipe workers, an existing Mesa driver cache, the same saved metadata and neutral input through the endpoint. Both enabled frame dumping, strict IPC and fallback sampling.
