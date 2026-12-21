@@ -110,17 +110,17 @@ bool CheckHintsAndPatches() {
 }
 
 bool CheckLibnxText() {
-    const std::array<std::uint32_t, 14> words{
+    const std::array<std::uint32_t, 15> words{
         0x10000040, kRet,  // ADR X0, 8; RET.
         0x30444f4d, 0, 0, 0, 0, 0, 0,  // The MOD0 magic also decodes as an instruction.
-        0xd503241f, 0xd503245f, 0xd503249f, 0xd50324df, kRet,
+        0xd503241f, 0xd503245f, 0xd503249f, 0xd50324df, 0xd503229f, kRet,
     };
     auto module = MakeText(words);
     module.mod0 = {8, 8 + biwa::nx::Mod0::kSize};
     const auto analysis = Analyze(module, {{.address = 0}, {.address = 0x24}});
     if (analysis.entries.size() != 2 || analysis.entries[1].address != 0x24 ||
-        EmitModule(module, analysis, PortRevision{.module = "main"}).empty()) {
-        std::cerr << "The lifter must skip MOD0 data in .text and lower BTI hints\n";
+        !EmitModule(module, analysis, PortRevision{.module = "main"}).contains("sem_csdb();")) {
+        std::cerr << "The lifter must skip MOD0 data in .text and lower BTI and CSDB hints\n";
         return false;
     }
     return true;

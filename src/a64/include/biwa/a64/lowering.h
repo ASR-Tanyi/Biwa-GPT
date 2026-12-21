@@ -36,6 +36,7 @@
 //     Value ReadFlags();            // NZCV in bits 31..28
 //     Value ReadThreadPointer(bool read_only);
 //     template <class R, class... P, class... A> auto Call(Semantic<R (*)(P...)>, A... args);
+//     void Csdb();                   // consumption of speculative data barrier
 //     void Barrier(unsigned option); // data memory barrier scope and access type
 //     void Discard(Value value);     // preserve side effects when the destination is XZR
 //     void WriteX(unsigned d, Value value);    // discarded for 31
@@ -117,6 +118,7 @@ struct RegisterBackend {
         }
     }
     void WriteThreadPointer(Value value) const { cpu->tpidr_el0 = value.bits; }
+    void Csdb() const { sem_csdb(); }
     void Barrier(unsigned option) const { sem_barrier(option); }
     void Discard(Value) const {}  // The expression has already been evaluated.
     void Commit() const {}
@@ -241,6 +243,7 @@ struct CallWriter {
               std::move(value), ");\n");
     }
     void WriteThreadPointer(Value value) { Write("c->tpidr_el0 = ", kTpidr, std::move(value)); }
+    void Csdb() { text += "sem_csdb();\n"; }
     void Barrier(unsigned option) { text += std::format("sem_barrier({});\n", option); }
     void Discard(const Value& value) { text += std::format("(void){};\n", value.text); }
 
@@ -1722,6 +1725,10 @@ Lowered LowerGeneralRegisterForm(B& b, Op op, std::uint32_t word, std::uint64_t 
         case Op::YIELD:  // Host threads are preemptive, so the processor hint has no guest-visible effect.
             return Lowered::kDone;
         case Op::HINT:
+            if (word == UINT32_C(0xd503229f)) {  // CSDB (HINT #20)
+                b.Csdb();
+                return Lowered::kDone;
+            }
             // Unguarded BTI, XPACLRI without pointer authentication, and CHKFEAT without GCS.
             return (word & UINT32_C(0xffffff3f)) == UINT32_C(0xd503241f) ||
                    word == UINT32_C(0xd50320ff) || word == UINT32_C(0xd503251f)

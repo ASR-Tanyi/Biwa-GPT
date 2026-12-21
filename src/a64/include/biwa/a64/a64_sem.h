@@ -619,6 +619,18 @@ static inline bool sem_bit_is_zero(const BiwaCpu* cpu, unsigned t, unsigned bit)
     return ((sem_x(cpu, t) >> bit) & 1) == 0;
 }
 
+/* CSDB constrains speculative use of data without changing architectural
+   registers or flags. Use the stronger execution barrier on x64. */
+static inline void sem_csdb(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_lfence();
+#elif defined(__aarch64__)
+    __asm__ volatile("hint #20" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 /* DMB and DSB: a host fence as strong as CRm asks (loads, stores, or everything). ISB needs none. */
 static inline void sem_barrier(unsigned crm) {
     switch (crm & 3) {

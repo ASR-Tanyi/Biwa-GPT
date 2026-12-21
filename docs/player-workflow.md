@@ -294,7 +294,7 @@ The following recovery checkpoints narrowed down input and playback issues.
 - At `5d0b2ca`, Checked and Fastmem both reported a 1920×1080 VP9 keyframe with luma and chroma strides of 1920. The 212-byte input range was mapped, but its start did not contain a standard VP9 keyframe prefix. This is a check of the input at the submitted address. It does not determine how much header data the guest supplied separately. A decoder integration needs to account for the Tegra picture parameters before treating this buffer as a complete frame.
 - At `25e7df5`, both restarts reconstructed the first title movie keyframe from the NVDEC picture, probability table and tile payload. The reconstructed packet contained 18 bytes of uncompressed header, 12 bytes of compressed header and 212 bytes of tile data. Its SHA-256 matched the first video packet demuxed from the local WebM. The built-in libvpx decoder produced a 1920×1080 NV12 image whose SHA-256 matched FFmpeg's native VP9 decode in both modes. Both runs read the working thumbnail and left the save directories unchanged. Checked reported no Vulkan synchronization validation errors.
 
-The current decoder check supports independent profile 0 keyframes without segmentation, with even dimensions up to 4096×4096. It reports hashes for the reconstructed packet and the visible NV12 image. The player still stops at NVDEC submit before writing guest surfaces or signaling a fence. Continuous playback, title selection and loading a saved player position remain unverified.
+The decoder check at that revision supports independent profile 0 keyframes without segmentation, with even dimensions up to 4096×4096. It reports hashes for the reconstructed packet and the visible NV12 image. That revision stopped at NVDEC submit before writing guest surfaces or signaling a fence. Continuous playback, title selection and loading a saved player position remain unverified.
 
 For an independent comparison, use the local movie that supplied the first submission. These examples produce only checksums. The player and dev kit do not require FFmpeg.
 
@@ -303,7 +303,17 @@ ffmpeg -v error -i "$movie" -map 0:v:0 -c:v copy -frames:v 1 -f data - | sha256s
 ffmpeg -v error -c:v vp9 -i "$movie" -map 0:v:0 -frames:v 1 -pix_fmt nv12 -f rawvideo - | sha256sum
 ```
 
-With the controller fixes, the fresh Fastmem run at `43fc2d5` using repeated A presses matched the reference image at present 357. A fresh Checked run at `89cf4df` with Plus, A and B presses matched it at present 483. Those matches verify early rendering. Confirmation of player control requires a visible response to input in a controllable scene.
+With the controller fixes, the fresh Fastmem run at `43fc2d5` using repeated A presses matched the reference image at present 357. A fresh Checked run at `89cf4df` with Plus, A and B presses matched it at present 483. Those matches verify early rendering.
+
+### Scripted movement and keyframe completion
+
+In the fresh Checked run at `89cf4df`, the script held B and pushed the left stick fully left at present 1790. The character crossed the room to the left wall and stopped after the stick returned to neutral at 1824. The script pressed A and moved right at 1870. The character took a bomb back toward the center by 1902. Fastmem at `43fc2d5` showed a bomb overhead after A at 1675 and a thrown bomb after the next A at 1690. A prior idle run stayed centered. HUD elements still appeared as white rectangles or inverted text in some captures.
+
+These runs exposed two different graphics stops. The effect shader `c9e2570572f3c5a4` used Maxwell `PSET.AND.AND` to write a register mask. The copy at `main+0x5b100` used `MIRROR_Y` (0x8). At `ad0a0c0` the shader and its fragment partner `542b24b9e27422d5` translate and link, and NVN mirrors the specified texture rectangle independently of presentation origin. Synthetic Vulkan readbacks cover both cases. Fresh reruns matched the reference fade at presents 357 (Fastmem) and 506 (Checked). The earlier action sequences establish scripted control. The fade matches alone do not establish that the new runs passed both gameplay stops.
+
+At `d543dc5`, two saved restarts wrote the first VP9 keyframe to block-linear Y and UV surfaces and progressed through the fence wait and AArch64 CSDB instruction. The driver supports one synchronous keyframe with two GOBs per block, a decoder status record and one completion increment. It reports decoded and intra block counts without hardware performance statistics. The SDK wait checks the published threshold. Pending blocking waits still stop explicitly.
+
+Both modes then reached the next 1920×1080 VP9 submit with a 32-byte payload, `key_frame=false` and `syncpoint=1 threshold=1`. Both accessed the working thumbnail and left their save trees unchanged. Checked used Vulkan synchronization validation with no reported errors. Decoding interframes needs persistent reference pictures and entropy state. Continuous movie playback, title selection and restoring a player position remain unverified.
 
 ### Full RomFS benchmark reference
 

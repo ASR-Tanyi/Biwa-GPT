@@ -1270,6 +1270,19 @@ bool TestFailedFallback(const std::filesystem::path& path, const std::filesystem
             return false;
         }
     }
+    // The guest movie decoder uses HINT #20 (CSDB). Execute precisely
+    // that instruction and keep the adjacent unimplemented hint fail-fast.
+    constexpr std::array<std::uint32_t, 2> hints{0xd503229f, 0xd50322bf};
+    if (image->size() < kFileOffset + sizeof(hints)) return false;
+    std::memcpy(image->data() + kFileOffset, hints.data(), sizeof(hints));
+    BiwaNsoProgram variant = biwa_nso_program;
+    if (!WriteVariant(temporary, *image, variant)) return false;
+    const auto report = biwa::runtime::BootNso(temporary, variant, {.base = kBase});
+    if (!report || report->result != BIWA_NSO_UNSUPPORTED_INSTRUCTION ||
+        report->cpu.pc != kBase + 0xa4 || report->cpu.x[0] != 40) {
+        std::cerr << "CSDB must advance the fallback PC without accepting unrelated hints\n";
+        return false;
+    }
     return true;
 }
 
