@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "astc_formats.h"
+#include "block_linear.h"
 #include "player.h"
 #include "biwa/runtime/display.h"
 #include "biwa/runtime/mem_access.h"
@@ -209,17 +210,6 @@ constexpr unsigned TexelBytes(std::uint32_t format) {
         case kRgba32FloatFormat: return 16;
         default: return 0;
     }
-}
-
-constexpr std::uint64_t BlockLinearOffset(std::uint64_t byte, std::uint64_t row,
-                                           std::uint64_t row_bytes, std::uint64_t gob_height) {
-    const auto block_rows = gob_height * 8;
-    const auto columns = (row_bytes + 63) / 64;
-    const auto block_row = row / block_rows * columns * gob_height * 512;
-    const auto gob_row = row % block_rows / 8 * 512;
-    const auto in_gob = (byte % 64 / 32) * 256 + (row % 8 / 2) * 64 +
-                        (byte % 32 / 16) * 32 + (row % 2) * 16 + byte % 16;
-    return block_row + byte / 64 * gob_height * 512 + gob_row + in_gob;
 }
 
 constexpr FrameColorFormat ColorFormat(std::uint32_t format) {

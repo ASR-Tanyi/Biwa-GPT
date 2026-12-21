@@ -69,7 +69,7 @@ add_library(biwa_graphics STATIC src/graphics/src/maxwell.cpp src/graphics/src/n
     src/graphics/src/vp9.cpp)
 set(cache_version "biwa-${PROJECT_VERSION}-v1")
 foreach(input IN ITEMS src/maxwell.cpp include/biwa/graphics/maxwell.h src/disk_cache.cpp
-                       src/nvn.cpp src/vulkan_frame.cpp src/blit_spirv.h src/position_color_spirv.h)
+                       src/nvn.cpp src/block_linear.h src/vulkan_frame.cpp src/blit_spirv.h src/position_color_spirv.h)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/${input}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
     file(SHA256 "${path}" digest)

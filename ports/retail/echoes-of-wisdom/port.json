@@ -670,6 +670,12 @@
         },
         {
           "module": "sdk",
+          "symbol": "NvRmFenceWait",
+          "callback": "biwa_port_nv_fence_wait",
+          "with_context": true
+        },
+        {
+          "module": "sdk",
           "symbol": "NvOsDrvOpen",
           "callback": "biwa_port_nv_open",
           "with_context": true

@@ -17,6 +17,7 @@
 #include "biwa/core/file.h"
 #include "../src/graphics/src/player.h"
 #include "../src/graphics/src/host1x.h"
+#include "../src/graphics/src/block_linear.h"
 #include "../src/graphics/src/vp9.h"
 #include "../third_party/libvpx/vp9_defaults.h"
 #include "../src/graphics/src/disk_cache.h"
@@ -216,7 +217,125 @@ bool TestNvMap(GuestMemory& memory, BiwaNsoContext context) {
            frame.failure() && frame.failure()->message().contains(other);
 }
 
-bool TestVp9Keyframe() {
+bool TestNvdecPlane() {
+    using namespace biwa::graphics;
+    static_assert(NvdecPlaneBytes(1920, 1080) == 1920 * 1088);
+    static_assert(NvdecPlaneBytes(1920, 540) == 1920 * 544);
+    std::array<std::uint8_t, 4096> output;
+    output.fill(0xee);
+    std::array<std::uint8_t, 70 * 18> input;
+    for (unsigned y = 0; y < 18; ++y)
+        for (unsigned x = 0; x < 70; ++x) input[y * 70 + x] = y * 8 + x;
+    if (TileNvdecPlane(output, 64, input, 70, 18) || TileNvdecPlane(output, 70, input, 70, 18) ||
+        TileNvdecPlane(std::span(output).first(4095), 128, input, 70, 18) ||
+        TileNvdecPlane(output, 128, input, 70, 17) || !TileNvdecPlane(output, 128, input, 70, 18)) return false;
+    return output[0] == 0 && output[16] == 8 && output[32] == 16 && output[64] == 16 &&
+           output[256] == 32 && output[512] == 64 && output[1024] == 64 && output[1030] == 0xee &&
+           output[2048] == 128 && output[3072 + 16 + 5] == 205 && output[3072 + 16 + 6] == 0xee &&
+           output[3072 + 64] == 0xee && output.back() == 0xee;
+}
+
+bool TestVp9Submit(BiwaNsoContext context, biwa::graphics::vp9::Picture params,
+                   const biwa::graphics::vp9::Probabilities& table, std::span<const std::uint8_t> tile) {
+    using Call = NvnFrame::DriverCall;
+    NvnFrame frame(biwa::graphics::FrameMode::kOffscreen);
+    GuestMemory memory;
+    if (!memory.Map(kMemory, 0x1000, GuestAccess::kRead | GuestAccess::kWrite) ||
+        !memory.Map(kResourceStorage, 0x4000, GuestAccess::kRead | GuestAccess::kWrite)) return false;
+    context.state = &memory;
+    context.port_data = &frame;
+    BiwaCpu cpu{};
+    const auto open = [&](const char* path) -> std::uint32_t {
+        cpu.x[0] = kMemory;
+        if (!Write(&memory, kMemory, path, std::strlen(path) + 1) ||
+            NvnFrame::Driver(&cpu, &context, Call::kOpen) != BIWA_NSO_OK) return 0;
+        return static_cast<std::uint32_t>(cpu.x[0]);
+    };
+    const auto map = open("/dev/nvmap"), ctrl = open("/dev/nvhost-ctrl"), channel = open("/dev/nvhost-nvdec");
+    std::array<std::uint32_t, 13> args{};
+    const auto ioctl = [&](unsigned fd, unsigned request, unsigned size, BiwaNsoResult expected = BIWA_NSO_OK) {
+        cpu.x[0] = fd;
+        cpu.x[1] = request;
+        cpu.x[2] = kMemory;
+        cpu.x[3] = size;
+        return Write(&memory, kMemory, args.data(), sizeof(args)) &&
+               NvnFrame::Driver(&cpu, &context, Call::kIoctl) == expected &&
+               (expected != BIWA_NSO_OK || !cpu.x[0]) && Read(&memory, kMemory, args.data(), sizeof(args));
+    };
+    args = {0x4000};
+    if (!map || !ctrl || !channel || !ioctl(map, 0xc0080101, 8)) return false;
+    const auto handle = args[1];
+    args = {handle, 0, 1, 4096, 0, 0, static_cast<unsigned>(kResourceStorage), kResourceStorage >> 32};
+    if (!ioctl(map, 0xc0200104, 32)) return false;
+    args = {map};
+    if (!ioctl(channel, 0x40044801, 4)) return false;
+    args = {};
+    if (!ioctl(channel, 0xc0080002, 8) || !args[1]) return false;
+    const auto sync = args[1];
+    args = {1, 0, 0, handle};
+    if (!ioctl(channel, 0xc0140009, 8)) return false;
+    const auto base = args[4] >> 8;
+    params[0x30] = static_cast<std::uint8_t>(tile.size());
+    params[0x64] = params[0x66] = 64;
+    std::array<std::uint8_t, 0x4000> bytes;
+    bytes.fill(0xa5);
+    std::copy(params.begin(), params.end(), bytes.begin() + 0x100);
+    std::copy(table.begin(), table.end(), bytes.begin() + 0x200);
+    std::copy(tile.begin(), tile.end(), bytes.begin() + 0x1100);
+    if (!Write(&memory, kResourceStorage, bytes.data(), bytes.size())) return false;
+    const auto submit = [&](unsigned uv, unsigned increment, BiwaNsoResult expected) {
+        std::vector<std::uint32_t> stream{0xf0 << 6};
+        const auto method = [&](unsigned offset, unsigned value) {
+            stream.insert(stream.end(), {0x10100002, offset / 4, value});
+        };
+        method(0x200, 9);
+        method(0x400, 0x2059);
+        method(0x404, base + 1);
+        method(0x408, base + 0x11);
+        method(0x5c0, base + 2);
+        method(0x424, base + 0x12);
+        method(0x43c, base + 0x20);
+        method(0x480, base + uv);
+        method(0x300, 0x100);
+        stream.push_back(0x40000100u | increment);
+        args = {1, 0, 1, 1, handle, 0, static_cast<unsigned>(stream.size()), sync, 1, UINT32_MAX, 0, 0, 0xa5a5a5a5};
+        return Write(&memory, kResourceStorage, stream.data(), stream.size() * 4) &&
+               ioctl(channel, 0xc0340001, 8, expected);
+    };
+    const auto threshold = [&](unsigned value) {
+        args = {sync};
+        return ioctl(ctrl, 0xc0080014, 8) && args[1] == value;
+    };
+    constexpr auto failed = BIWA_NSO_HOST_CALLBACK_FAILED;
+    if (!submit(0x39, sync, failed) || args[12] != 0xa5a5a5a5 ||  // chroma crosses allocation end
+        !submit(0x2f, sync, failed) || args[12] != 0xa5a5a5a5 ||  // overlaps luma
+        !submit(0x30, sync + 1, failed) || args[12] != 0xa5a5a5a5 || !threshold(0)) return false;
+    if (!Read(&memory, kResourceStorage, bytes.data(), bytes.size()) ||
+        !std::all_of(bytes.begin() + 0x1200, bytes.end(), [](auto byte) { return byte == 0xa5; })) return false;
+    if (!submit(0x30, sync, BIWA_NSO_OK) || args[12] != 1 || !threshold(1) ||
+        !Read(&memory, kResourceStorage, bytes.data(), bytes.size())) return false;
+    if (bytes[0x1200] != 16 || bytes[0x120c] || bytes[0x1210] != 64 || bytes[0x1238] != 0xa5) return false;
+    for (unsigned i = 0x2000; i < bytes.size(); ++i) {
+        const auto expected = i < 0x3000 ? 81 : i < 0x3800 ? (i % 2 ? 240 : 90) : 0xa5;
+        if (bytes[i] != expected) return false;
+    }
+    const auto wait = [&](unsigned id, unsigned value, unsigned timeout, BiwaNsoResult expected, unsigned result = 0) {
+        const std::array fence{id, value};
+        cpu.x[0] = 0;
+        cpu.x[1] = kMemory;
+        cpu.x[2] = timeout;
+        return Write(&memory, kMemory, fence.data(), sizeof(fence)) &&
+               NvnFrame::Driver(&cpu, &context, Call::kFenceWait) == expected &&
+               (expected != BIWA_NSO_OK || cpu.x[0] == result);
+    };
+    return wait(sync, 1, UINT32_MAX, BIWA_NSO_OK) && wait(sync, 2, 0, BIWA_NSO_OK, 5) &&
+           wait(sync, 2, 10, failed) && wait(0, 0, 0, failed) && wait(sync + 1, 1, 0, failed) &&
+           wait(sync, UINT32_MAX, 0, BIWA_NSO_OK) && threshold(1) &&
+           submit(0x30, sync, BIWA_NSO_OK) && args[12] == 2 && threshold(2) &&
+           wait(sync, 2, 10, BIWA_NSO_OK);
+}
+
+bool TestVp9Keyframe(BiwaNsoContext context) {
     using namespace biwa::graphics::vp9;
     Picture p{};
     p[0x60] = p[0x62] = 64;
@@ -247,6 +366,10 @@ bool TestVp9Keyframe() {
     if (!first || first->uncompressed_size != 18 || first->compressed_size != 2 ||
         first->packet.size() != lossless.size() + tile.size() || !std::equal(lossless.begin(), lossless.end(), first->packet.begin()) ||
         !std::equal(tile.begin(), tile.end(), first->packet.begin() + lossless.size())) return false;
+    if (!TestVp9Submit(context, p, table, tile)) {
+        std::cerr << "NVDEC VP9 guest output or completion mismatch\n";
+        return false;
+    }
     const auto red = DecodeKeyframe(first->packet, 64, 64);
     if (!red || red->size() != 6144 || DecodeKeyframe(first->packet, 32, 64) ||
         DecodeKeyframe(std::span(first->packet).first(4), 64, 64)) return false;
@@ -2140,8 +2263,27 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         }
     }
     if (nvn.initialized_varyings() != initialized + 2 || nvn.folded_varyings() != folded + 3 ||
-        nvn.varying_draws() != linked + 3 ||
-        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code)) return false;
+        nvn.varying_draws() != linked + 3) return false;
+    // ISETP in slot 9 sets P0 false. Check the integer mask by ANDing
+    // it with the bits of 0.25, then check BF directly as a float.
+    for (unsigned variant = 0; variant < 3; ++variant) {
+        auto code = biwa::test::kPartialVaryingVertex;
+        code[10] = 0x50880380e0070005;  // PSET.AND.AND R5, P0, PT, PT
+        if (variant) code[10] |= 1ull << 15;  // !P0
+        if (variant == 2) code[10] |= 1ull << 44;  // BF
+        code[11] = variant == 2 ? 0x50b0000000070f00ull : 0x5c47000000470505ull; // LOP.AND R5, R5, R4
+        code[13] = 0xeff07f8009c7ff05;  // AST 1.w, R5
+        code[14] = 0xe30000000007000f;
+        constexpr std::array<biwa::graphics::Rgba8, 3> expected{{
+            {64, 64, 0, 0}, {96, 64, 0, 64}, {191, 64, 0, 255}}};
+        if (!write_stage(vertex, vertex_header, code) || !Write(&memory, data, stages.data(), sizeof(stages)) ||
+            !call("nvnProgramSetShaders", {program, 2, data}) || !run(257, true) ||
+            !nvn.pixels() || nvn.pixels()->center != expected[variant]) {
+            std::cerr << "PSET vertex output mismatch for variant " << variant << '\n';
+            return false;
+        }
+    }
+    if (!write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code)) return false;
     // Sparse ALD location 7 replaces W with the raw bits from stream 1.
     // Base instance 1 selects W=1. The parent's second stream points at W=0
     // until CallCommands replaces it, leaving stream 0 intact.
@@ -2826,7 +2968,8 @@ int main(int argc, char** argv) {
         .read_counter = [](void*) -> std::uint64_t { return 19200; },
     };
 
-    if (!TestVp9Keyframe() || !TestHost1xInspection() || !TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
+    if (!TestNvdecPlane() || !TestVp9Keyframe(context) || !TestHost1xInspection() ||
+        !TestNvMap(memory, context) || !TestMediaChannels(memory, context)) {
         std::cerr << "NvMap driver lifecycle or guest memory validation failed\n";
         return 1;
     }

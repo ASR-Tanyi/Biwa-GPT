@@ -42,7 +42,7 @@ class NvnFrame {
 
     static std::span<const BiwaGuestThunk> Thunks();
     static BiwaNsoResult Bootstrap(BiwaCpu* cpu, BiwaNsoContext* context);
-    enum class DriverCall { kOpen, kClose, kIoctl };
+    enum class DriverCall { kOpen, kClose, kIoctl, kFenceWait };
     static BiwaNsoResult Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall call);
 
     [[nodiscard]] std::size_t defaulted_attributes() const { return defaulted_attributes_; }
@@ -700,7 +700,7 @@ class NvnFrame {
         std::map<std::uint32_t, MediaMapping> mappings{};  // Channel-local DMA address to NvMap object.
     };
     std::map<std::uint32_t, DriverFile> driver_files_;
-    BiwaNsoResult InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context, const DriverFile& channel,
+    BiwaNsoResult SubmitMedia(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel,
                                      std::string_view path);
     BiwaNsoResult MapMediaBuffers(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel, bool unmap);
     BiwaNsoResult DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, DriverCall call, const char* name);

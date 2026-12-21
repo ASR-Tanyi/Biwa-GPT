@@ -4,6 +4,7 @@
 #include "biwa/runtime/mem_access.h"
 #include "host1x.h"
 #include "vp9.h"
+#include "block_linear.h"
 #include "biwa/core/hex.h"
 #include "biwa/core/sha256.h"
 
@@ -42,7 +43,8 @@ BiwaNsoResult NvnFrame::Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall
     if (!self) return BIWA_NSO_HOST_CALLBACK_FAILED;
     const std::lock_guard lock(self->mutex_);
     const char* name = call == DriverCall::kOpen ? "NvOsDrvOpen" :
-                       call == DriverCall::kClose ? "NvOsDrvClose" : "NvOsDrvIoctl";
+                       call == DriverCall::kClose ? "NvOsDrvClose" :
+                       call == DriverCall::kFenceWait ? "NvRmFenceWait" : "NvOsDrvIoctl";
     auto result = BIWA_NSO_HOST_CALLBACK_FAILED;
     try {
         result = self->DriverRequest(*cpu, *context, call, name);
@@ -55,9 +57,9 @@ BiwaNsoResult NvnFrame::Driver(BiwaCpu* cpu, BiwaNsoContext* context, DriverCall
     return result;
 }
 
-// Inspect the submission and inline commands. No fence writes, counter increments
-// or command buffer changes are permitted before a real engine executes it.
-BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context, const DriverFile& channel,
+// Process one submission while holding the driver lock. Publish the
+// syncpoint only after all writes for the corresponding picture complete.
+BiwaNsoResult NvnFrame::SubmitMedia(BiwaCpu& cpu, BiwaNsoContext& context, DriverFile& channel,
                                            std::string_view path) {
     constexpr auto name = "NvOsDrvIoctl";
     const auto request = static_cast<std::uint32_t>(cpu.x[1]);
@@ -186,11 +188,67 @@ BiwaNsoResult NvnFrame::InspectMediaSubmit(BiwaCpu& cpu, BiwaNsoContext& context
                                        key->compressed_size, ToHex(Sha256Of(std::as_bytes(std::span(key->packet)))));
                 const auto decoded = vp9::DecodeKeyframe(key->packet, dimensions[0], dimensions[1]);
                 if (!decoded) return Stop(name, std::format("NVDEC VP9: {}", decoded.error()));
-                picture += std::format(" nv12_sha256={} surface_format={:#x}",
-                                       ToHex(Sha256Of(std::as_bytes(std::span(*decoded)))), params[0x40]);
+                if (!stream.CanSubmitVp9() || increments != 1 || fences != 1 || params[0x40] != 0)
+                    return Stop(name, std::format("unsupported VP9 submit or surface format {:#x}{}", params[0x40], picture));
+                const auto sync = words.size() - 6;
+                // One OP_DONE increment, no waitbase, no externally supplied fence.
+                if (!channel.syncpoint_id || words[sync] != channel.syncpoint_id || words[sync + 1] != 1 ||
+                    words[sync + 2] != UINT32_MAX || words[sync + 3] || words[sync + 4] ||
+                    *stream.increment != (0x100u | channel.syncpoint_id))
+                    return Stop(name, "unsupported VP9 syncpoint increment");
+
+                const unsigned width = dimensions[0], height = dimensions[1];
+                const auto y_size = NvdecPlaneBytes(dimensions[2], height);
+                const auto uv_size = NvdecPlaneBytes(dimensions[3], height / 2);
+                if (width > dimensions[2] || width > dimensions[3] || !y_size || !uv_size)
+                    return Stop(name, "invalid NVDEC VP9 surface stride");
+                // nvdec_status_s. Report decoded macroblocks and intra 8x8
+                // blocks. Hardware performance statistics are unavailable.
+                std::array<std::uint32_t, 14> status{};
+                status[0] = ((width + 15) / 16) * ((height + 15) / 16);
+                status[4] = ((width + 7) / 8) * ((height + 7) / 8);
+                const auto fence = cpu.x[2] + bytes - 4;
+                struct Range { std::uint64_t address; std::uint32_t size; };
+                const std::array ranges{
+                    Range{resolve(stream.luma, y_size), y_size},
+                    Range{resolve(stream.chroma, uv_size), uv_size},
+                    Range{resolve(stream.status, sizeof(status)), sizeof(status)},
+                    Range{cpu.x[2], bytes}};
+                for (unsigned i = 0; i < ranges.size(); ++i) {
+                    const auto [address, size] = ranges[i];
+                    if (!address) return Stop(name, "unmapped NVDEC VP9 output");
+                    for (unsigned j = 0; j < i; ++j) {
+                        if (address < ranges[j].address + ranges[j].size && ranges[j].address < address + size)
+                            return Stop(name, "overlapping NVDEC VP9 outputs");
+                    }
+                    if (!context.probe(context.state, address, size, true)) return Fault(context, address);
+                }
+                // Preserve unused bytes in partially filled GOBs. Stage both
+                // planes before modifying any guest memory.
+                std::vector<std::uint8_t> y(y_size), uv(uv_size);
+                if (!biwa_checked_read(&context, ranges[0].address, y.data(), y_size))
+                    return Fault(context, ranges[0].address);
+                if (!biwa_checked_read(&context, ranges[1].address, uv.data(), uv_size))
+                    return Fault(context, ranges[1].address);
+                const std::span pixels(*decoded);
+                if (!TileNvdecPlane(y, dimensions[2], pixels.first(width * height), width, height) ||
+                    !TileNvdecPlane(uv, dimensions[3], pixels.subspan(width * height), width, height / 2))
+                    return Stop(name, "invalid decoded NVDEC VP9 plane");
+                const auto threshold = channel.syncpoint_value + 1u;
+                if (!biwa_checked_write(&context, ranges[0].address, y.data(), y_size))
+                    return Fault(context, ranges[0].address);
+                if (!biwa_checked_write(&context, ranges[1].address, uv.data(), uv_size))
+                    return Fault(context, ranges[1].address);
+                if (!biwa_checked_write(&context, ranges[2].address, status.data(), sizeof(status)))
+                    return Fault(context, ranges[2].address);
+                if (!biwa_checked_write(&context, fence, &threshold, sizeof(threshold))) return Fault(context, fence);
+                channel.syncpoint_value = threshold;
+                cpu.x[0] = 0;
+                return BIWA_NSO_OK;
             }
         }
     }
+    picture += std::format(" syncpoint={} threshold={}", channel.syncpoint_id, channel.syncpoint_value);
     return Stop(name, std::format("unsupported {} submit {:#x}: buffers={} words={} relocations={} "
                                   "syncpoint_increments={} fences={} mapped_buffers={} timeout_ms={} "
                                   "last_class={:#x} nvdec_methods={} codec_id={} executes={}{}",
@@ -279,6 +337,26 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
         }
         return Stop(name, "unterminated device path");
     }
+    if (call == DriverCall::kFenceWait) {
+        // NvRmFenceWait(device, {syncpoint, threshold}*, timeout_ms).
+        // Synchronous submissions complete while holding the driver lock.
+        // Never block with the lock held or invent completion for future work.
+        std::array<std::uint32_t, 2> fence;
+        if (!biwa_checked_read(&context, cpu.x[1], fence.data(), sizeof(fence))) return Fault(context, cpu.x[1]);
+        const auto owner = std::ranges::find_if(driver_files_, [&](const auto& item) {
+            return item.second.syncpoint_id == fence[0];
+        });
+        if (!fence[0] || owner == driver_files_.end()) return Stop(name, "unknown nvhost syncpoint");
+        const auto current = owner->second.syncpoint_value;
+        if (current - fence[1] < 0x80000000u) {
+            cpu.x[0] = 0;
+        } else if (static_cast<std::uint32_t>(cpu.x[2]) == 0) {
+            cpu.x[0] = 5;  // NvError_Timeout on an unsatisfied poll
+        } else {
+            return Stop(name, std::format("pending syncpoint {} at {}, waiting for {}", fence[0], current, fence[1]));
+        }
+        return BIWA_NSO_OK;
+    }
     const auto fd = static_cast<std::uint32_t>(cpu.x[0]);
     const auto file = driver_files_.find(fd);
     if (file == driver_files_.end()) return Stop(name, std::format("unknown driver descriptor {}", fd));
@@ -304,7 +382,7 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
         const auto size = static_cast<std::uint32_t>(cpu.x[3]);
         const auto arg = cpu.x[2];
         const auto operation = request & 0xc000ffffu;
-        if (!control && operation == kSubmit) return InspectMediaSubmit(cpu, context, channel, path);
+        if (!control && operation == kSubmit) return SubmitMedia(cpu, context, channel, path);
         if (!control && (operation == kMapBuffer || operation == kUnmapBuffer)) {
             return MapMediaBuffers(cpu, context, channel, operation == kUnmapBuffer);
         }
@@ -318,7 +396,6 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
                     return item.second.syncpoint_id == values[0];
                 });
                 if (!values[0] || owner == driver_files_.end()) return Stop(name, "unknown nvhost syncpoint");
-                // Until a submission is supported the channel remains idle.
                 values[1] = owner->second.syncpoint_value;
             } else {
                 if (!channel.bound_nvmap || values[0] != 0) return Stop(name, "invalid media syncpoint query");

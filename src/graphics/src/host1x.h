@@ -37,6 +37,11 @@ struct Host1xInspection {
         std::optional<std::uint32_t> probabilities;
     };
     std::optional<Picture> first_vp9;
+    std::uint32_t luma = 0, chroma = 0, status = 0;
+    std::optional<std::uint32_t> increment;
+    bool CanSubmitVp9() const {
+        return supported_ && control_ && executes == 1 && first_vp9 && increment && !pending_;
+    }
 
     std::string_view Feed(std::span<const std::uint32_t> words) {
         for (const auto word : words) {
@@ -90,22 +95,50 @@ struct Host1xInspection {
 
 private:
     void Write(std::uint32_t reg, std::uint32_t value) {
-        if (class_id != 0xf0) return;  // NVDEC
-        if (reg == 0x10) {
+        if (class_id != 0xf0) {
+            supported_ = false;
+            return;
+        }
+        if (reg == 0) {  // INCR_SYNCPT after the execute
+            if (increment || executes != 1 || pending_) supported_ = false;
+            increment = value;
+        } else if (reg == 0x10) {
+            if (pending_ || executes) supported_ = false;
             method_ = value;
+            pending_ = true;
         } else if (reg == 0x11 && method_) {
+            if (!pending_ || executes) supported_ = false;
+            pending_ = false;
             ++nvdec_methods;
             // THI method offsets are expressed in 32-bit words.
-            if (*method_ == 0x200 / 4) codec = value;
-            if (*method_ == 0x404 / 4) setup_ = value;
-            if (*method_ == 0x408 / 4) input_ = value;
-            if (*method_ == 0x5c0 / 4) probabilities_ = value;
-            if (*method_ == 0x300 / 4) {
-                if (executes == 0 && codec == 9) first_vp9 = Picture{setup_, input_, probabilities_};
-                ++executes;
+            switch (*method_) {
+                case 0x200 / 4: codec = value; break;
+                case 0x400 / 4: control_ = (value & ~0x2050u) == 9; break;
+                case 0x404 / 4: setup_ = value; break;
+                case 0x408 / 4: input_ = value; break;
+                case 0x424 / 4: status = value; break;
+                case 0x43c / 4: luma = value; break;    // VP9 current picture, index 3
+                case 0x480 / 4: chroma = value; break;
+                case 0x5c0 / 4: probabilities_ = value; break;
+                case 0x300 / 4:
+                    if (value & ~0x100u) supported_ = false;
+                    if (executes == 0 && codec == 9) first_vp9 = Picture{setup_, input_, probabilities_};
+                    ++executes;
+                    break;
+                // Reference pictures and scratch buffers. The independent
+                // software keyframe decode requires no reference surfaces.
+                case 0x430 / 4: case 0x434 / 4: case 0x438 / 4:
+                case 0x474 / 4: case 0x478 / 4: case 0x47c / 4:
+                case 0x5c4 / 4: case 0x5c8 / 4: case 0x5cc / 4:
+                case 0x5d0 / 4: case 0x5d4 / 4: case 0x5d8 / 4: case 0x5dc / 4:
+                    break;
+                default: supported_ = false; break;
             }
+        } else {
+            supported_ = false;
         }
     }
+    bool supported_ = true, pending_ = false, control_ = false;
     std::optional<std::uint32_t> method_;
     std::optional<std::uint32_t> probabilities_;
     std::uint32_t setup_ = 0, input_ = 0;

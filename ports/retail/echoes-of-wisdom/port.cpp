@@ -73,3 +73,8 @@ extern "C" BiwaNsoResult biwa_port_nv_ioctl(BiwaCpu* cpu, BiwaNsoContext* contex
     using Frame = biwa::graphics::NvnFrame;
     return Frame::Driver(cpu, context, Frame::DriverCall::kIoctl);
 }
+
+extern "C" BiwaNsoResult biwa_port_nv_fence_wait(BiwaCpu* cpu, BiwaNsoContext* context) {
+    using Frame = biwa::graphics::NvnFrame;
+    return Frame::Driver(cpu, context, Frame::DriverCall::kFenceWait);
+}
