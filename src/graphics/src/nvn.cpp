@@ -651,6 +651,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnColorStateSetLogicOp", Invoke<&NvnFrame::SetStateFields<ColorState, 0, &ColorState::logic_op>>},
         {"nvnColorStateSetAlphaTest", Invoke<&NvnFrame::SetStateFields<ColorState, 0, &ColorState::alpha_test>>},
         {"nvnCommandBufferBindColorState", Invoke<&NvnFrame::BindState<ColorState, &CommandBuffer::color>>},
+        {"nvnCommandBufferSetAlphaRef", Invoke<&NvnFrame::SetAlphaRef>},
         {"nvnCommandBufferSetBlendColor", Invoke<&NvnFrame::SetBlendColor>},
         {"nvnCommandBufferBindBlendState", Invoke<&NvnFrame::BindBlendState>},
         {"nvnColorStateSetDefaults", Invoke<&NvnFrame::StateDefaults<ColorState>>},
@@ -1885,6 +1886,17 @@ BiwaNsoResult NvnFrame::BindState(BiwaCpu& cpu, BiwaNsoContext& context) {
     return BIWA_NSO_OK;
 }
 
+BiwaNsoResult NvnFrame::SetAlphaRef(BiwaCpu& cpu, BiwaNsoContext&) {
+    auto* state = ActiveCommands(cpu.x[0]);
+    float value;
+    std::memcpy(&value, cpu.v[0], sizeof(value));
+    if (!state || !std::isfinite(value)) {
+        return Stop("nvnCommandBufferSetAlphaRef", "expected a finite reference during recording");
+    }
+    state->alpha_ref = value;
+    return BIWA_NSO_OK;
+}
+
 BiwaNsoResult NvnFrame::SetBlendColor(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto* state = ActiveCommands(cpu.x[0]);
     if (!state) {
@@ -2027,10 +2039,11 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
     const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs,
     std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask, std::uint32_t vertex_output_slots,
-    bool export_color) {
+    bool export_color, unsigned alpha_test) {
     Sha256 key;
     key.Update(std::as_bytes(std::span(source.digest)));
-    const std::array layout{static_cast<unsigned>(source.code_size), unsigned(source.compute.has_value()), unsigned(export_color)};
+    const std::array layout{static_cast<unsigned>(source.code_size), unsigned(source.compute.has_value()),
+                            unsigned(export_color), alpha_test};
     key.Update(std::as_bytes(std::span(layout)));
     key.Update(std::as_bytes(std::span(formats)));
     key.Update(std::as_bytes(std::span(inputs)));
@@ -2056,7 +2069,7 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     if (!result) {
         auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
                                          : TranslateMaxwell(code, constants, inputs, selectors,
-                                                            enabled_attrib_mask, vertex_output_slots, export_color);
+                                                            enabled_attrib_mask, vertex_output_slots, export_color, alpha_test);
         if (!translated) return std::unexpected(std::move(translated).error());
         if (!cache_root_.empty()) renderer_->SaveShader(digest, *translated);
         result = std::move(*translated);
@@ -3433,8 +3446,11 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     const auto& polygon = state->polygon;
     const auto& depth_stencil = state->depth_stencil;
     const auto& multisample = state->multisample;
+    if (!state->color.alpha_test || state->color.alpha_test > 8) return Stop(name, "invalid alpha test");
+    draw.alpha_test = state->color.alpha_test;
+    draw.alpha_ref = state->alpha_ref;
     if (polygon.mode != 2 || polygon.cull_face > 3 || polygon.front_face > 1 || (polygon.offset_enables & ~7u) ||
-        state->color.logic_op != 3 || state->color.alpha_test != 8 || multisample.samples > 1 ||
+        state->color.logic_op != 3 || multisample.samples > 1 ||
         multisample.raster_samples > 1 || (multisample.enables & ~1u)) {
         return Stop(name, "unsupported polygon, color, or multisample state");
     }
@@ -4254,7 +4270,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                                    i == 0 ? selectors.first(selected) : std::span(fragment_selection).first(count),
                                                    i == 0 ? submitted.layout.EnabledAttribMask() : 0,
                                                    i == 1 && submitted.shaders[0] ? submitted.shaders[0]->varying_slots : UINT32_MAX,
-                                                   i != 1 || color.has_value());
+                                                   i != 1 || color.has_value(), i == 1 ? submitted.alpha_test : 8);
                         if (!shader) {
                             // Fingerprint the code without control data or pool-dependent padding.
                             const auto& source = *draw.shaders[i];

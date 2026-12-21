@@ -430,7 +430,8 @@ class Translator {
     Translator(ShaderStage stage, std::span<const std::byte> constants,
                std::optional<MaxwellComputeLayout> compute = {},
                std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {},
-               VertexClasses inputs = {}, std::uint16_t enabled_attrib_mask = 0, bool export_color = true);
+               VertexClasses inputs = {}, std::uint16_t enabled_attrib_mask = 0, bool export_color = true,
+               unsigned alpha_test = 8);
     Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {},
                               std::span<const MaxwellSelector> selectors = {},
                               std::uint32_t vertex_output_slots = UINT32_MAX);
@@ -517,6 +518,7 @@ class Translator {
     Id input_ = 0, vertex_index_ = 0;
     Id input_value_ = 0;
     Id output_ = 0;
+    unsigned alpha_test_ = 8;
     Id glsl_ = 0;
     Id driver_buffer_ = 0;
     Id driver_word_ptr_ = 0;
@@ -598,7 +600,7 @@ class Translator {
 Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
                        std::optional<MaxwellComputeLayout> compute,
                        std::array<MaxwellImageFormat, kMaxwellImageSlots> formats, VertexClasses inputs,
-                       std::uint16_t enabled_attrib_mask, bool export_color)
+                       std::uint16_t enabled_attrib_mask, bool export_color, unsigned alpha_test)
     : stage_(stage), bank_one_(constants.first(std::min<std::size_t>(constants.size(), kMaxwellUniformBytes))),
       compute_(compute), image_formats_(formats),
       main_(NewId()), void_(NewId()), uint_(NewId()), int_(NewId()),
@@ -615,6 +617,7 @@ Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
         return;
     }
     uniform_values_.resize(kGraphicsDriverWords);
+    alpha_test_ = alpha_test;
     // A depth-only draw still needs fragment discard and memory effects.
     // Omit only the color interface and final store, keeping output checks.
     if (stage_ == ShaderStage::kFragment && !export_color) return;
@@ -3338,6 +3341,27 @@ Status Translator::StoreGraphicsOutput() {
         Emit(body_, Op::kSelect, {float_, selected, zero_to_one, output[2], depth});
         output[2] = selected;
     }
+    // Compare the final fragment alpha before depth/stencil updates and
+    // blending, even on depth-only draws. The reference is dynamic.
+    if (stage_ == ShaderStage::kFragment && alpha_test_ != 8) {
+        Id reject;
+        if (alpha_test_ == 1) {  // NEVER
+            reject = Binary(Op::kIEqual, BoolType(), Constant(0), Constant(0));
+        } else {
+            constexpr std::array comparisons{Op::kFOrdLessThan, Op::kFOrdEqual, Op::kFOrdLessThanEqual,
+                                             Op::kFOrdGreaterThan, Op::kFOrdEqual, Op::kFOrdGreaterThanEqual};
+            const auto ref = Bitcast(float_, UniformWord(offsetof(DriverConstants, alpha_ref) / 4));
+            const auto comparison = Binary(comparisons[alpha_test_ - 2], BoolType(), output[3], ref);
+            reject = comparison;  // NOTEQUAL rejects only ordered equality.
+            if (alpha_test_ != 6) {
+                reject = NewId();
+                Emit(body_, Op::kLogicalNot, {BoolType(), reject, comparison});
+            }
+        }
+        const auto merge = BeginIf(reject);
+        Emit(body_, Op::kKill, {});
+        Emit(body_, Op::kLabel, {merge});
+    }
     if (!output_) return {};
     const auto vector = NewId();
     Emit(body_, Op::kCompositeConstruct, {vec4_, vector, output[0], output[1], output[2], output[3]});
@@ -3605,7 +3629,8 @@ std::vector<MaxwellUniformWord> FragmentCubeSelectors(std::span<const std::byte>
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants,
                                        VertexClasses inputs, std::span<const MaxwellSelector> selectors,
                                        std::optional<std::uint16_t> enabled_attrib_mask,
-                                       std::uint32_t vertex_output_slots, bool export_color) {
+                                       std::uint32_t vertex_output_slots, bool export_color, unsigned alpha_test) {
+    if (!alpha_test || alpha_test > 8) return Fail(Errc::kInvalidArgument, "invalid alpha test");
     auto stage = ReadMaxwellStage(image);
     if (!stage) {
         return std::unexpected(std::move(stage.error()));
@@ -3615,7 +3640,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
         return Fail(Errc::kUnsupported, "expected a single RGBA Maxwell fragment output");
     }
     const auto enabled = enabled_attrib_mask.value_or(EnabledAttribMask(inputs));
-    return Translator(*stage, constants, {}, {}, inputs, enabled, export_color)
+    return Translator(*stage, constants, {}, {}, inputs, enabled, export_color, alpha_test)
         .Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors, vertex_output_slots);
 }
 

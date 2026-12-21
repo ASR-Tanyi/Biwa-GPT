@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -1395,6 +1396,13 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr auto depth_texture = kMemory + 0x7000;
     constexpr auto depth_source = kMemory + 0x7100;
     constexpr auto red_texture = kMemory + 0x7200;
+    const auto alpha_ref = [&](float value) {
+        const auto invoke = Find(memory, context, lookup, "nvnCommandBufferSetAlphaRef");
+        cpu = {};
+        cpu.x[0] = command;
+        std::memcpy(cpu.v[0], &value, sizeof(value));
+        return invoke && invoke(&cpu, &context) == BIWA_NSO_OK;
+    };
     const auto clear_depth = [&](float value, std::uint8_t stencil) {
         const auto invoke = Find(memory, context, lookup, "nvnCommandBufferClearDepthStencil");
         cpu = {};
@@ -1529,6 +1537,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferBindChannelMaskState", {command, channels}) ||
         !call("nvnChannelMaskStateSetDefaults", {channels}) ||
         !call("nvnColorStateSetDefaults", {color}) ||
+        alpha_ref(std::numeric_limits<float>::infinity()) || !alpha_ref(0.75f) ||
         !call("nvnColorStateSetBlendEnable", {color, 0, 1}) ||
         !call("nvnCommandBufferBindColorState", {command, color}) ||
         !call("nvnColorStateSetDefaults", {color}) ||
@@ -2061,6 +2070,19 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
     bool indexed_banks = false;
+    unsigned alpha_compare = 8;
+    float reference = 0;
+    const auto bind_alpha = [&](std::uint64_t command) {
+        constexpr auto color = kMemory + 0xac0;
+        if (!call("nvnColorStateSetDefaults", {color}) ||
+            !call("nvnColorStateSetAlphaTest", {color, alpha_compare}) ||
+            !call("nvnCommandBufferBindColorState", {command, color})) return false;
+        const auto invoke = Find(memory, context, lookup, "nvnCommandBufferSetAlphaRef");
+        cpu = {};
+        cpu.x[0] = command;
+        std::memcpy(cpu.v[0], &reference, sizeof(reference));
+        return invoke && invoke(&cpu, &context) == BIWA_NSO_OK;
+    };
     bool expect_cube_mismatch = false;
     enum class SelectorBinding { kLocal, kCaller, kInherit, kClear };
     auto selector_binding = SelectorBinding::kLocal;
@@ -2078,6 +2100,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
             !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, active_depth, 0}) ||
             !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
+            !bind_alpha(draw_command) ||
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
             !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
             !call("nvnCommandBufferBindVertexStreamState", {secondary, sparse ? 2u : 1u, sparse ? bindings : stream}) ||
@@ -2477,6 +2500,24 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             !nvn.pixels() || nvn.pixels()->center != expected[variant]) {
             std::cerr << "PSET vertex output mismatch for variant " << variant << '\n';
             return false;
+        }
+        // Variant 1 writes alpha 0.25. Change the reference without
+        // recompiling the guest program. Bit i means reference i passes.
+        if (variant == 1) {
+            constexpr std::array refs{0.f, 0.25f, 0.58f};
+            constexpr std::array masks{0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u};
+            for (unsigned test = 1; test <= masks.size(); ++test) {
+                alpha_compare = test;
+                for (unsigned i = 0; i < refs.size(); ++i) {
+                    reference = refs[i];
+                    const auto pixel = (masks[test - 1] & (1u << i)) ? expected[1] :
+                                       biwa::graphics::Rgba8{32, 0, 0, 255};
+                    if (!run(257, true) || !nvn.pixels() || nvn.pixels()->center != pixel) {
+                        std::cerr << "Alpha compare " << test << " failed at reference " << reference << '\n';
+                        return false;
+                    }
+                }
+            }
         }
     }
     if (!write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code)) return false;

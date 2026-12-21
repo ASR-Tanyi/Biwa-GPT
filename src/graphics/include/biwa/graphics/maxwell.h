@@ -29,7 +29,7 @@ inline constexpr unsigned kMaxwellStorageSlots = 16;
 // Compute c[0] has 16 UBOs followed by 16 SSBOs.
 inline constexpr unsigned kMaxwellBufferSlots = 2 * kMaxwellStorageSlots;
 inline constexpr unsigned kGraphicsStorageBinding = 2 * kMaxwellSampledSlots;
-inline constexpr unsigned kGraphicsBufferBase = 3;
+inline constexpr unsigned kGraphicsBufferBase = 4;
 inline constexpr unsigned kGraphicsDriverWords = kGraphicsBufferBase + 4 * kMaxwellStorageSlots;
 inline constexpr unsigned kMaxwellBufferBase = 2 + kMaxwellImageSlots;
 inline constexpr unsigned kMaxwellComputeDriverWords = kMaxwellBufferBase + 4 * kMaxwellBufferSlots;
@@ -112,6 +112,7 @@ struct DriverConstants {
     std::uint32_t base_instance;
     std::uint32_t frame_height;
     std::uint32_t first_vertex;
+    float alpha_ref;
 };
 static_assert(sizeof(DriverConstants) == kGraphicsBufferBase * sizeof(std::uint32_t));
 
@@ -143,7 +144,8 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        VertexClasses inputs = kPositionInput,
                                        std::span<const MaxwellSelector> selectors = {},
                                        std::optional<std::uint16_t> enabled_attrib_mask = {},
-                                       std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true);
+                                       std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true,
+                                       unsigned alpha_test = 8);
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,

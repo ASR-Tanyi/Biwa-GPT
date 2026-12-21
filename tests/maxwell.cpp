@@ -688,13 +688,13 @@ bool CheckVaryingLink(const char* path, char** dumps) {
         return TranslateMaxwell(image);
     };
     auto fs = biwa::test::kVaryingFragment;
-    const auto fragment = [&](unsigned modes, std::uint32_t slots) {
+    const auto fragment = [&](unsigned modes, std::uint32_t slots, unsigned test = 8) {
         auto header = biwa::test::kSampledFragment.header;
         header[6] = modes << 8;
         std::array<std::byte, kMaxwellHeaderSize + sizeof(fs)> image{};
         std::memcpy(image.data(), header.data(), sizeof(header));
         std::memcpy(image.data() + kMaxwellHeaderSize, fs.data(), sizeof(fs));
-        return TranslateMaxwell(image, {}, {}, {}, {}, slots);
+        return TranslateMaxwell(image, {}, {}, {}, {}, slots, true, test);
     };
     const auto conditional = vertex();
     vs[10] |= UINT64_C(7) << 16;  // Unconditional W store.
@@ -719,7 +719,9 @@ bool CheckVaryingLink(const char* path, char** dumps) {
     if (!conditional || !complete || !partial || !absent || partial->varying_slots != 2 ||
         partial->varyings[7] || !conditional->varyings[7] || conditional->definite_outputs[7] ||
         !complete->definite_outputs[7] || absent->varying_slots) return false;
-    const auto linked = fragment(0xaa, partial->varying_slots);
+    // The linked dump goes through spirv-val, including the discard path.
+    const auto linked = fragment(0xaa, partial->varying_slots, 5);
+    if (fragment(0xaa, 0, 0) || fragment(0xaa, 0, 9)) return false;
     const auto folded = fragment(0xaa, absent->varying_slots);
     const auto flat = fragment(0x55, complete->varying_slots);
     if (!linked || !folded || !flat || linked->varying_slots != 2 || linked->folded_inputs.any() ||

@@ -212,6 +212,8 @@ struct FrameDraw {
     FrameRasterState raster{};
     FrameColorState color{};
     FrameClearColor blend_constants{};
+    unsigned alpha_test = 8;
+    float alpha_ref = 0;
     std::optional<FrameIndices> indices;
     bool zero_to_one_depth = false;
     std::array<std::vector<std::uint32_t>, 2> uniform_words{};

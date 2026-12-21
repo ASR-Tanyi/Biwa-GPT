@@ -495,6 +495,7 @@ class NvnFrame {
         PolygonState polygon = PolygonState::Defaults();
         std::array<BlendState, 8> blends{};
         FrameClearColor blend_constants{};
+        float alpha_ref = 0;
         FrameDepthBias polygon_offset;
         bool depth_clamp = false;
         bool rasterizer_discard = false;
@@ -550,6 +551,7 @@ class NvnFrame {
     BiwaNsoResult BindVertexState(BiwaCpu& cpu, BiwaNsoContext& context);
     template <typename State, State CommandBuffer::*field>
     BiwaNsoResult BindState(BiwaCpu& cpu, BiwaNsoContext& context);
+    BiwaNsoResult SetAlphaRef(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetBlendColor(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindBlendState(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult SetChannelMask(BiwaCpu& cpu, BiwaNsoContext& context);
@@ -615,7 +617,7 @@ class NvnFrame {
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {},
         std::span<const MaxwellSelector> selectors = {}, std::uint16_t enabled_attrib_mask = 0,
-        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true);
+        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true, unsigned alpha_test = 8);
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>
