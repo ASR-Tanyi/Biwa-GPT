@@ -1,0 +1,42 @@
+# Use a copy of the opening Suthorn Ruins autosave in slot 00, file 01.
+# Advance the title and open the first save and its confirmation dialog.
+1 A
+6 -
+13 A
+18 -
+25 A
+30 -
+37 A
+42 -
+49 A
+54 -
+61 A
+66 -
+73 A
+78 -
+85 A
+90 -
+97 A
+102 -
+109 A
+114 -
+121 A
+126 -
+133 A
+138 -
+# The default is cancel. Choose the other option and confirm.
+162 Up
+168 -
+180 A
+185 -
+# After loading, try movement, an action and the inventory.
+700 - -32767 0 0 0
+735 -
+760 A
+765 -
+780 - 32767 0 0 0
+815 -
+850 Plus
+855 -
+885 B
+890 -

@@ -238,7 +238,7 @@ install(FILES ports/homebrew/libnx-probe/main.c ports/homebrew/libnx-probe/port.
     DESTINATION ports/homebrew/libnx-probe)
 install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
 install(FILES ports/retail/echoes-of-wisdom/port.json ports/retail/echoes-of-wisdom/port.cpp
-    DESTINATION ports/retail/echoes-of-wisdom)
+    ports/retail/echoes-of-wisdom/reload.txt DESTINATION ports/retail/echoes-of-wisdom)
 install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)
 install(FILES "${biwa_frame_fixture}" DESTINATION examples/first-frame/exefs RENAME main)
 

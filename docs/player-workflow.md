@@ -317,13 +317,33 @@ Both modes then reached the next 1920×1080 VP9 submit with a 32-byte payload, `
 
 ### Gameplay reruns and persistent VP9 decoding
 
-Both fresh reruns at `ad0a0c0` passed the previous graphics stops. The explosion is visible at Fastmem present 1788. Checked showed the bomb at 1902 and inventory at 1932. Both runs continued to the room exit and stopped at `main+0x25a088` on `FMINP V0.2S, V0.2S, V1.2S` after 2238 Fastmem presents and 2477 Checked presents. White HUD blocks and vertically inverted menu lettering still reproduce. The pairwise vector lowering at `dbd04cd` passes the vector interpreter comparison. A gameplay run past that instruction is a separate check.
+Both fresh reruns at `ad0a0c0` passed the previous graphics stops. The explosion is visible at Fastmem present 1788. Checked showed the bomb at 1902 and inventory at 1932. Both runs continued to the room exit and stopped at `main+0x25a088` on `FMINP V0.2S, V0.2S, V1.2S` after 2238 Fastmem presents and 2477 Checked presents. White HUD blocks and vertically inverted menu lettering still reproduce. The pairwise vector lowering at `dbd04cd` passes the vector interpreter comparison. Fresh reruns with that fix reached the requested 2,800 presents in both memory modes. Both fallback profiles sampled instructions beyond the failing pairwise minimum in the same basic block. Both sets of captures show the character reaching the door, a bomb explosion at present 2580 and inventory at 2670. The white HUD rectangles and inverted inventory text persist.
 
 Each NVDEC channel owns a libvpx decoder. Complete VP9 packets carry their own reference indices, refresh flags, visibility, reset mode and entropy context index. The [NVIDIA picture and probability layouts](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/video/nvdec_drv.h) used by the SDK instead supply tile data, three resolved reference surfaces and an updated probability table. The SDK selects the reference to display, including reuse of an existing surface. Biwa never presents an image just because NVDEC decoded it. It writes the block-linear NV12 planes, status and symbol counts before releasing the output fence. Freeing an allocation retires its reference identity. Temporary DMA mappings may change between submissions.
 
 Set `BIWA_TRACE_VP9=1` to log submitted picture information, guest reference addresses and SHA-256 hashes of visible NV12 rectangles to stderr. Keep these diagnostic logs local. To compare a sequence with FFmpeg, account for hidden frames in VP9 superframes. The first two hidden pictures in the title movie are submissions 4 and 9. FFmpeg normally omits both from its displayed output.
 
 At `c693dbb`, the saved launches decoded 11 pictures in Fastmem and 12 in Checked. All displayed hashes matched FFmpeg's native decoder. Both hidden pictures also matched when independently decoded with their display bit set and their intra-only bit removed. Both runs advanced through the transition to submit-time relocations after the eighth picture. These checks cover the start of the movie only. A working thumbnail read does not establish a player-state reload.
+
+At `e37c851`, both saved restarts passed the title movie, channel waits, UTC calendar conversion and save-selector alpha test. The Fastmem run decoded 338 pictures including 20 hidden pictures. Checked decoded 222 including 15 hidden pictures. Every displayed picture in each run matched the corresponding independent FFmpeg NV12 hash. The runs interrupted the movie with scripted input. These checks cover decoding through the transition to the save selector, not the full two-minute movie or the movie background on screen.
+
+The Suthorn Ruins thumbnail, hearts and equipment appeared in both save selectors. Some menu lettering was missing and the title logo was inverted. Repeated A presses cycled between the slot list and the confirmation dialog. Neither run read the working player or map data before reaching its block limit. Earlier restarts also intermittently faulted in `NvOsSemaphoreDestroy` at movie teardown.
+
+NVN draws now compare fragment alpha against the reference supplied with the draw. The Vulkan regression exercises all eight comparisons at three thresholds with the same guest shader. The linked SPIR-V validation fixture includes a GREATER comparison and discard.
+
+The kit includes [reload.txt](../ports/retail/echoes-of-wisdom/reload.txt) for the opening Suthorn Ruins autosave. Use a separate copy of the save root for each launch. For example, run the following from the kit directory, replacing the game and RomFS paths with your own.
+
+```powershell
+.\game\echoes-of-wisdom.exe --offscreen --strict-ipc --romfs .\romfs.bin --save-dir .\save-copy --input-script .\ports\retail\echoes-of-wisdom\reload.txt --dump-frames .\reload-frames --frame-limit 960
+```
+
+Add `--fastmem` for the other memory mode. The script presses Up at present 162 and A at 180. Repeated A presses alone accepted the default cancel option. Menu timing varies with the host. Check that the confirmation dialog is visible before the Up press and allow time for the loading fade.
+
+### Verified player reload
+
+On Linux with Lavapipe, the same input events opened the working copies of `slot00/file01/maps.bin` and `main.bin` in both modes after confirmation. Both loaded the player at the south doorway in the overhead Suthorn Ruins room. The room was visible by present 540 in Fastmem and 699 in Checked. The left-stick input from 700 to 735 moved the player from the doorway to the left wall in both runs. Checked also showed a bomb after A, movement back toward the center, and inventory after Plus. The save roots remained identical to their respective source copies through these checks. The HUD still includes white rectangles and some lettering is vertically inverted.
+
+Fastmem decoded 286 title pictures, including 18 hidden pictures. Checked decoded 239, including 16 hidden pictures. The first 239 decoded NV12 hashes agreed across modes, including hidden frames. All 268 displayed Fastmem pictures and 223 displayed Checked pictures matched FFmpeg. The two runs included additional logging of decoder lifetime events. The logging was removed from the kit. The earlier intermittent null semaphore fault at movie teardown remains unresolved. These results establish a successful reload in each mode without establishing reliability across all launches.
 
 The focused regression runs without a game or a Vulkan device.
 
