@@ -1056,6 +1056,7 @@ Lowered SystemRegister(B& b, Op op, std::uint32_t word) {
 
 inline std::optional<unsigned> FpBinaryKind(Op op) {
     switch (op) {
+        case Op::FADDP_vec_2:
         case Op::FADD_float:
         case Op::FADD_2: return SEM_VF_ADD;
         case Op::FSUB_float:
@@ -1067,12 +1068,16 @@ inline std::optional<unsigned> FpBinaryKind(Op op) {
         case Op::FMUL_vec_2: return SEM_VF_MUL;
         case Op::FDIV_float:
         case Op::FDIV_2: return SEM_VF_DIV;
+        case Op::FMAXP_vec_2:
         case Op::FMAX_float:
         case Op::FMAX_2: return SEM_VF_MAX;
+        case Op::FMINP_vec_2:
         case Op::FMIN_float:
         case Op::FMIN_2: return SEM_VF_MIN;
+        case Op::FMAXNMP_vec_2:
         case Op::FMAXNM_float:
         case Op::FMAXNM_2: return SEM_VF_MAXNM;
+        case Op::FMINNMP_vec_2:
         case Op::FMINNM_float:
         case Op::FMINNM_2: return SEM_VF_MINNM;
         case Op::FCMEQ_reg_2:
@@ -1367,6 +1372,10 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
         case Op::FMLA_vec_2:
         case Op::FMLS_vec_2:
         case Op::FADDP_vec_2:
+        case Op::FMINP_vec_2:
+        case Op::FMAXP_vec_2:
+        case Op::FMINNMP_vec_2:
+        case Op::FMAXNMP_vec_2:
         case Op::FRECPS_2:
         case Op::FRECPS_4:
         case Op::FRSQRTS_2:
@@ -1381,10 +1390,12 @@ Lowered LowerFpRegisterForm(B& b, Op op, std::uint32_t word) {
             if (op == Op::FMLA_vec_2 || op == Op::FMLS_vec_2) {
                 b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_accumulate_exact), biwa_fp_accumulate_exact,
                                     dbl, lanes, op == Op::FMLS_vec_2, a, c, b.ReadV(d)));
-            } else if (op == Op::FADDP_vec_2) {
+            } else if (const auto pair = FpBinaryKind(op)) {
+                // Take the even and odd lanes of Vn:Vm before writing Vd,
+                // which may alias either input. Keep MIN and MINNM distinct.
                 const auto lo = b.Call(BIWA_SEM(sem_vector_permute), SEM_UZP1, q, dbl ? 3u : 2u, a, c);
                 const auto hi = b.Call(BIWA_SEM(sem_vector_permute), SEM_UZP2, q, dbl ? 3u : 2u, a, c);
-                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_fast), biwa_fp_binary_exact, SEM_VF_ADD, dbl, lanes, lo, hi));
+                b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_fast), biwa_fp_binary_exact, *pair, dbl, lanes, lo, hi));
             } else {
                 const unsigned kind = op == Op::FRECPS_2 || op == Op::FRECPS_4 ? SEM_VF_RECPS : SEM_VF_RSQRTS;
                 b.WriteV(d, b.FpCall(BIWA_SEM(biwa_fp_binary_exact), biwa_fp_binary_exact, kind, dbl, lanes, a, c));

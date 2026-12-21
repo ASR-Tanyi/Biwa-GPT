@@ -301,10 +301,13 @@ def fp_words(rng):
         for sample in range(5):
             d, n = code_registers(rng, sample)
             m = d if sample % 2 else n
-            for form in (0x0E20CC00, 0x0EA0CC00, 0x2E20D400, 0x0EA0FC00):
+            for form in (0x0E20CC00, 0x0EA0CC00, 0x2E20D400, 0x0EA0FC00,
+                         0x2E20F400, 0x2EA0F400, 0x2E20C400, 0x2EA0C400):
                 yield form | (q << 30) | (dbl << 22) | (m << 16) | (n << 5) | d
             yield 0x2EA1D800 | (q << 30) | (dbl << 22) | (n << 5) | d
     yield from (0xD53B4402, 0xD53B4422, 0xD51B4402, 0xD51B4422)  # MRS/MSR FPCR and FPSR.
+
+    yield 0x2EA1F400  # FMINP V0.2S, V0.2S, V1.2S
 
     # Indexed FP multiply and accumulate. The selected element may be in the upper half
     # even for 2S, and the destination can alias either vector or the indexed source.
