@@ -707,6 +707,18 @@
       ],
       "patches": [
         {
+          "module": "subsdk1",
+          "offset": "0x477a8",
+          "expected": ["0x94002a3a"],
+          "replacement": ["0x9400004f"]
+        },
+        {
+          "module": "subsdk1",
+          "offset": "0x478e4",
+          "expected": ["0x00000000", "0x00000000", "0x00000000"],
+          "replacement": ["0xb9400288", "0x34fff6c8", "0x140029e9"]
+        },
+        {
           "module": "main",
           "offset": "0x360ad8",
           "expected": ["0x926ba900"],

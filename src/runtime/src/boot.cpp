@@ -114,7 +114,6 @@ struct CachedInstruction {
     std::uint32_t word = 0;
     std::optional<Op> op;
     bool covered = false;
-    bool lifecycle = false;
 };
 
 struct DispatchState {
@@ -718,46 +717,6 @@ BiwaNsoResult Fallback(BiwaCpu* cpu, BiwaNsoContext* context, bool new_entry) {
             return BIWA_NSO_MEMORY_FAULT;
         }
         entry = {.pc = pc, .word = word, .op = a64::Decode(word)};
-        if (state.execution.history) {
-            const auto site = pc - context->base;
-            entry.lifecycle = (site == 0x1a478 && word == 0x940cb6ba) ||
-                (site == 0x1db40 && word == 0xa9ba7bfd) || (site == 0x1e0ec && word == 0xb9011e74) ||
-                (site == 0x1d250 && word == 0xd63f0100) || (site == 0x1d284 && word == 0x940cab77) ||
-                (site == 0x4ff28 && word == 0x34000080) ||
-                (site == 0x52090 && word == 0xd10303ff) || (site == 0x52140 && word == 0xb9406268) ||
-                (site == 0x52554 && word == 0xf94003e0) || (site == 0x5296c && word == 0xf94007f4) ||
-                (site == 0x52a58 && word == 0x940bd546) || (site == 0x52a64 && word == 0xf900027f);
-        }
-    }
-    if (entry.lifecycle && pc - context->base < 0x40000) {
-        const auto site = pc - context->base;
-        const auto obj = cpu->x[site == 0x1a478 ? 20 : site == 0x1db40 ? 0 : 19];
-        uint64_t state_pair=0;
-        context->read(context->state,obj+0x11c,&state_pair,8);
-        uint64_t args=cpu->x[1];
-        if (site == 0x1a478) args = (cpu->x[22] << 32) | (uint32_t)cpu->x[21];
-        if (site == 0x1e0ec) args = cpu->x[20];
-        if (site == 0x1d250) args = (cpu->x[2] << 32) | (uint32_t)cpu->x[3];
-        FaultHistory::Add(FaultHistory::Movie,"command",*cpu,site,obj,state_pair,args);
-        if (site == 0x1a478) {
-            uint64_t fp=cpu->x[29], stack[4]{};
-            for (auto& v:stack) {
-                uint64_t pair[2]{};
-                if (!context->read(context->state,fp,pair,16)) break;
-                fp=pair[0];
-                v=pair[1]-context->base;
-            }
-            FaultHistory::Add(FaultHistory::Movie,"caller",*cpu,stack[0],stack[1],stack[2],stack[3]);
-        }
-    } else if (entry.lifecycle) {
-        const auto site = pc - context->base;
-        const auto obj = cpu->x[site == 0x4ff28 ? 25 : site == 0x52090 ? 0 : 19];
-        std::array<uint64_t,2> head{};
-        uint64_t sem=0;
-        context->read(context->state,obj,head.data(),16);
-        context->read(context->state,obj+0x4c58,&sem,8);
-        FaultHistory::Add(FaultHistory::Movie,"movie",*cpu,site,obj,head[1],sem);
-        FaultHistory::Add(FaultHistory::Movie,"movie-state",*cpu,head[0],cpu->x[0],cpu->sp,cpu->x[20]);
     }
     const auto result = StepChecked(*cpu, *context, entry.word, entry.op);
     if (result == BIWA_NSO_OK || result == BIWA_NSO_SUPERVISOR_CALL) {
@@ -1285,8 +1244,6 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         execution.threads.Stop();
     }
     execution.threads.JoinWorkers();
-    if (execution.history && !execution.worker_stop && std::getenv("BIWA_HISTORY_SUCCESS"))
-        execution.history->Dump(report.cpu);
     if (execution.worker_error) {
         std::rethrow_exception(execution.worker_error);
     }

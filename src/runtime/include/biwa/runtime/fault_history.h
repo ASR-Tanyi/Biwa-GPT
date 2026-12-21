@@ -20,11 +20,11 @@ class FaultHistory {
         std::array<Entry, 256> entries{};
         size_t cursor = 0;
     };
-    std::array<Ring, 6> rings_{};
+    std::array<Ring, 5> rings_{};
     std::mutex mutex_;
     uint64_t serial_ = 0;
 public:
-    enum Kind { Svc, Ipc, Audio, Media, Wake, Movie };
+    enum Kind { Svc, Ipc, Audio, Media, Wake };
     static inline thread_local FaultHistory* current = nullptr;
     struct Scope {
         FaultHistory* previous = current;
