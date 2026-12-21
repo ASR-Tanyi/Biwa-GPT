@@ -288,6 +288,19 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         clocks[id] = reply[3];
     }
     using namespace std::chrono;
+    auto calendar = kGetSet;
+    calendar[6] = 101;
+    calendar[8] = 1709210096;  // 2024-02-29 12:34:56 UTC
+    if (!send(clocks[3], calendar) || !response(0, 14) || reply[8] != 0x1d0207e8 ||
+        reply[9] != 0x0038220c || reply[10] != 4 || reply[11] != 59 ||
+        reply[12] != 0x00435455 || reply[13] || reply[14] || reply[15]) {
+        return Failure("The console calendar must return leap day with UTC additional info");
+    }
+    calendar[8] = calendar[9] = UINT32_MAX;
+    if (!send(clocks[3], calendar) || !response(0, 14) || reply[8] != 0x1f0c07b1 ||
+        reply[9] != 0x003b3b17 || reply[10] != 3 || reply[11] != 364) {
+        return Failure("Negative POSIX time must round down to the preceding calendar date");
+    }
     const auto before = floor<seconds>(system_clock::now()).time_since_epoch().count();
     if (!send(clocks[0], kGetLanguage) || !response(0, 8)) {
         return Failure("The user system clock must reply with a POSIX timestamp");

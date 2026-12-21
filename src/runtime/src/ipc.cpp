@@ -83,7 +83,7 @@ struct IpcReply {
     std::uint32_t result = 0;
     std::uint32_t move_handle = 0;
     std::uint32_t copy_handle = 0;
-    std::array<std::uint32_t, 4> payload{};
+    std::array<std::uint32_t, 8> payload{};
     std::size_t payload_words = 0;
     std::optional<bool> registration{};
     std::optional<NewDomainObject> new_object{};
@@ -1445,6 +1445,31 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchTime(IpcService service, con
     // The headless runtime opens the five standard interfaces and supplies the system clocks.
     constexpr std::array services{IpcService::kSystemClock, IpcService::kSystemClock, IpcService::kSteadyClock,
                                   IpcService::kTimeZone, IpcService::kSystemClock};
+    if (service == IpcService::kTimeZone && request.command == 101) {  // ToCalendarTimeWithMyRule
+        if (request.sends_pid || request.payload_bytes != 8) return std::unexpected(kInvalidArgument);
+        // The virtual console uses UTC. Keep save timestamps independent of
+        // the host time zone and floor negative times to the preceding day.
+        using namespace std::chrono;
+        const auto raw = request.payload[0] | (std::uint64_t{request.payload[1]} << 32);
+        const sys_seconds instant{seconds{std::bit_cast<std::int64_t>(raw)}};
+        if (instant < sys_days{year{1}/January/1} || instant >= sys_days{year::max()/December/31} + days{1})
+            return std::unexpected(kOutOfRange);
+        const auto date = floor<days>(instant);
+        const year_month_day ymd{date};
+        const hh_mm_ss clock{instant - date};
+        const auto day_of_year = (date - sys_days{ymd.year()/January/1}).count();
+        // CalendarTime (8 bytes) followed by CalendarAdditionalInfo (24).
+        // Both day indices are zero-based. UTC has no DST or offset.
+        return IpcReply{.payload = {
+                            static_cast<unsigned>(static_cast<int>(ymd.year())) |
+                                (static_cast<unsigned>(ymd.month()) << 16) | (static_cast<unsigned>(ymd.day()) << 24),
+                            static_cast<unsigned>(clock.hours().count()) |
+                                (static_cast<unsigned>(clock.minutes().count()) << 8) |
+                                (static_cast<unsigned>(clock.seconds().count()) << 16),
+                            weekday{date}.c_encoding(), static_cast<unsigned>(day_of_year),
+                            0x00435455, 0, 0, 0},  // "UTC"
+                        .payload_words = 8};
+    }
     const bool open = service == IpcService::kTime && request.command < services.size();
     const bool shared = service == IpcService::kTime && request.command == 20;
     const bool get_time = service == IpcService::kSystemClock && request.command == 0;
