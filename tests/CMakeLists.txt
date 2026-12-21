@@ -199,3 +199,8 @@ if(NOT CMAKE_CROSSCOMPILING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/workspace_build.cmake")
     endif()
 endif()
+
+add_executable(biwa_echoes_movie_test echoes_movie.cpp)
+target_link_libraries(biwa_echoes_movie_test PRIVATE biwa_lift biwa_a64)
+add_test(NAME echoes_movie_retry COMMAND biwa_echoes_movie_test
+    "${PROJECT_SOURCE_DIR}/ports/retail/echoes-of-wisdom/port.json")
