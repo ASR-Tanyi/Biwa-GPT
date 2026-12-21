@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "biwa/runtime/fault_history.h"
 #include "threads.h"
 
 #include <algorithm>
@@ -74,6 +75,17 @@ GuestThreads::GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootOptions
 GuestThreads::~GuestThreads() {
     Stop();
     JoinWorkers();
+}
+
+void GuestThreads::DumpStates() {
+    const std::lock_guard lock(mutex_);
+    static constexpr const char* names[]{"created","running","sleep","join","mutex","condition","exit"};
+    for (size_t i=0;i<threads_.size();++i) {
+        auto& t=threads_[i];
+        if (t.state==State::kExited) continue;
+        std::fputs(std::format("thread {:x} tlr={:x} {} mutex={:x} cond={:x} joins={}\n",
+            t.handle,main_tlr_+i*kPageSize,names[unsigned(t.state)],t.mutex,t.condition,t.join_count).c_str(),stderr);
+    }
 }
 
 void GuestThreads::Stop() {
@@ -385,6 +397,7 @@ BiwaNsoResult GuestThreads::Lock(Thread& thread) {
 }
 
 void GuestThreads::Wake(Thread& thread, std::uint32_t result) {
+    FaultHistory::Add(FaultHistory::Wake,"wake",*thread.cpu,thread.handle,unsigned(thread.state),thread.condition,result);
     thread.state = State::kRunnable;
     thread.deadline = Clock::time_point::max();
     thread.join_count = 0;

@@ -23,6 +23,7 @@ class GuestThreads {
     ~GuestThreads();
 
     void SetRunner(std::function<void(BiwaCpu&)> runner) { runner_ = std::move(runner); }
+    void DumpStates();
     void Stop();
     void JoinWorkers();
     void WaitAfterMainExit();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "biwa/runtime/fault_history.h"
 #include "biwa/graphics/nvn.h"
 #include "biwa/runtime/mem_access.h"
 #include "host1x.h"
@@ -138,6 +139,7 @@ BiwaNsoResult NvnFrame::SubmitMedia(BiwaCpu& cpu, BiwaNsoContext& context, Drive
         const auto threshold = channel.syncpoint_value + 1u;
         if (!biwa_checked_write(&context, fence, &threshold, sizeof(threshold))) return Fault(context, fence);
         channel.syncpoint_value = threshold;
+        runtime::FaultHistory::Add(runtime::FaultHistory::Media,"nvdec",cpu,channel.syncpoint_id,threshold,fence);
         cpu.x[0] = 0;
         return BIWA_NSO_OK;
     };
@@ -464,6 +466,7 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
         });
         if (!fence[0] || owner == driver_files_.end()) return Stop(name, "unknown nvhost syncpoint");
         const auto current = owner->second.syncpoint_value;
+        runtime::FaultHistory::Add(runtime::FaultHistory::Media,"fence",cpu,fence[0],fence[1],current,timeout);
         if (current - fence[1] < 0x80000000u) {
             cpu.x[0] = 0;
         } else if (!timeout) {
@@ -478,6 +481,7 @@ BiwaNsoResult NvnFrame::DriverRequest(BiwaCpu& cpu, BiwaNsoContext& context, Dri
     if (file == driver_files_.end()) return Stop(name, std::format("unknown driver descriptor {}", fd));
     auto& channel = file->second;
     if (call == DriverCall::kClose) {
+        runtime::FaultHistory::Add(runtime::FaultHistory::Media,"close",cpu,fd,channel.syncpoint_id,channel.syncpoint_value);
         if (fd == nvmap_fd_) {
             nvmap_objects_.clear();
             nvmap_fd_ = 0;
