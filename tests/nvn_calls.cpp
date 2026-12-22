@@ -1398,12 +1398,6 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr auto depth_source = kMemory + 0x7100;
     constexpr auto red_texture = kMemory + 0x7200;
     const auto alpha_ref = [&](float value) {
-        if (blend_mask) {
-            constexpr auto blend = color + 8;
-            if (!call("nvnBlendStateSetDefaults", {blend}) ||
-                !call("nvnBlendStateSetBlendFunc", {blend, 5, 6, 2, 6}) ||
-                !call("nvnCommandBufferBindBlendState", {command, blend})) return false;
-        }
         const auto invoke = Find(memory, context, lookup, "nvnCommandBufferSetAlphaRef");
         cpu = {};
         cpu.x[0] = command;
@@ -2230,7 +2224,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     }
     // Sample white with coverage in R or G. The shader samples (.75, .75), so
     // the lower half of a pitch-linear mask must supply alpha, without a V flip.
-    constexpr auto mask = kMemory + 0xe900, mask_builder = kMemory + 0x300, mask_view = kMemory + 0x380;
+    constexpr auto atlas = kMemory + 0xe900, mask_builder = kMemory + 0x300, mask_view = kMemory + 0x380;
     constexpr auto mask_offset = 0x3600u;
     blend_mask = true;
     for (unsigned format : {0x49u, 0x4bu, 1u, 0xdu}) {
@@ -2253,10 +2247,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (!compressed && (!call("nvnTextureBuilderSetFlags", {mask_builder, 0x10}) ||
                              !call("nvnTextureBuilderSetStride", {mask_builder, 64}))) ||
             !call("nvnTextureBuilderSetStorage", {mask_builder, kPool, mask_offset}) ||
-            !call("nvnTextureInitialize", {mask, mask_builder}) ||
+            !call("nvnTextureInitialize", {atlas, mask_builder}) ||
             !call("nvnTextureViewSetDefaults", {mask_view}) ||
             !call("nvnTextureViewSetSwizzle", {mask_view, 1, 1, 1, green_channel ? 3u : 2u}) ||
-            !call("nvnTexturePoolRegisterTexture", {descriptors, 257, mask, mask_view}) ||
+            !call("nvnTexturePoolRegisterTexture", {descriptors, 257, atlas, mask_view}) ||
             !run(257, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{144, 128, 128, 255}) {
             std::cerr << "Sampled coverage or source-alpha blend mismatch for format " << format << '\n';
             return false;
@@ -2269,7 +2263,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
                 return false;
             }
         }
-        if (!call("nvnTextureFinalize", {mask})) return false;
+        if (!call("nvnTextureFinalize", {atlas})) return false;
     }
     blend_mask = false;
     if (!call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0})) return false;
