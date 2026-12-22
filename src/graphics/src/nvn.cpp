@@ -10,6 +10,8 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <fstream>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <new>
@@ -4426,6 +4428,29 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     detail += std::format(", UBO {}+{:#x} positive={}", sel.word.slot, sel.word.offset, sel.value);
                                 }
                                 return Stop("nvnQueueSubmitCommands", detail);
+                            }
+                            // Temporary recovery probe. Record guest data independently of Vulkan residency.
+                            if (const char* path = std::getenv("BIWA_HUD"); path && i == 1 && frames_ % 60 == 0) {
+                                const auto& t = *binding.texture;
+                                const auto& f = submitted.color.factors;
+                                const auto root = std::filesystem::path(path);
+                                const auto& src = *draw.shaders[i];
+                                const auto hash = Sha256Of(std::span(src.image).first(src.code_size));
+                                std::ofstream(root / "draws.txt", std::ios::app) << std::format(
+                                    "{} {} {} {} {:02x}{:02x}{:02x} {} {} {}x{} {:x} {:x} {} {:x} {} {} {} {} {} {}\n",
+                                    frames_ + 1, color.value_or(0), draws.size(), slot, hash[0], hash[1], hash[2],
+                                    submitted.indices ? submitted.indices->count : submitted.vertex_count,
+                                    t.id, t.extent.width, t.extent.height, t.format, t.builder.flags, t.packaged.present,
+                                    binding.view.swizzle, submitted.color.blend_enable, f[0], f[1], f[2], f[3], submitted.alpha_test);
+                                if ((t.format == 1 || t.format == 13 || t.format == 0x49 || t.format == 0x4b ||
+                                     (!t.packaged.present && t.format == 0x25)) && !t.has_contents) {
+                                    const auto file = root / std::format("{}-{}.raw", frames_ + 1, t.id);
+                                    if (!std::filesystem::exists(file)) {
+                                        auto data = sampled->load(sampled->first_level, sampled->layer);
+                                        if (data) std::ofstream(file, std::ios::binary).write(
+                                            reinterpret_cast<const char*>(data->data()), data->size());
+                                    }
+                                }
                             }
                             submitted.sampled[i].push_back(std::move(*sampled));
                         }
