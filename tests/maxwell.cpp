@@ -630,7 +630,7 @@ bool Check(const char* path, ShaderStage stage, const char* dump) {
         return false;
     }
     if (shader->stage != stage || !shader->reads_base_instance ||
-        shader->reads_frame_height != (stage == ShaderStage::kFragment) || shader->spirv.front() != 0x07230203 ||
+        shader->reads_frame_height || shader->spirv.front() != 0x07230203 ||
         shader->uniform_words.size() != (stage == ShaderStage::kFragment ? 1u : 0u) ||
         shader->indexed_uniform_slots != (stage == ShaderStage::kFragment ? std::vector<unsigned>{0} : std::vector<unsigned>{}) ||
         shader->varyings.count() != 3 || !shader->varyings[0] || !shader->varyings[4] || !shader->varyings[8] ||

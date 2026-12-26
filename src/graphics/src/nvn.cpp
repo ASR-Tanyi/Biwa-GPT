@@ -4450,7 +4450,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 }
                             }
                             // Temporary recovery probe. Record guest data independently of Vulkan residency.
-                            if (const char* path = std::getenv("BIWA_HUD"); path && i == 1 && frames_ % 60 == 0) {
+                            if (const char* path = std::getenv("BIWA_HUD"); path && i == 1 && frames_ % 30 == 0) {
                                 const auto& t = *binding.texture;
                                 const auto& f = submitted.color.factors;
                                 const auto root = std::filesystem::path(path);
@@ -4462,7 +4462,29 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     submitted.indices ? submitted.indices->count : submitted.vertex_count,
                                     t.id, t.extent.width, t.extent.height, t.format, t.builder.flags, t.packaged.present,
                                     binding.view.swizzle, submitted.color.blend_enable, f[0], f[1], f[2], f[3], submitted.alpha_test);
-                                if ((t.format == 1 || t.format == 13 || t.format == 0x49 || t.format == 0x4b ||
+                                if (color.value_or(0) <= 4 && !slot) {
+                                    const auto save = [&](const auto& data, std::string name) {
+                                        const auto bytes = std::as_bytes(std::span(data));
+                                        if (bytes.size()) std::ofstream(root / std::format("{}-{}-{}", frames_ + 1, draws.size(), name),
+                                            std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                                    };
+                                    for (unsigned n = 0; n < 2; ++n) {
+                                        save(draw.shaders[n]->image, std::format("{}.guest",n));
+                                        const auto& program = n ? **shader : *submitted.shaders[n];
+                                        save(program.spirv, std::format("{}.spv",n));
+                                        save(submitted.uniform_words[n], std::format("{}.uniforms",n));
+                                        save(program.uniform_words, std::format("{}.words",n));
+                                    }
+                                    for(unsigned n=0;n<submitted.indexed_uniforms.size();++n)
+                                        save(submitted.indexed_uniforms[n],std::format("{}.indexed",n));
+                                    for(unsigned n=0;n<submitted.layout.bindings.size();++n) {
+                                        const auto& stream=submitted.layout.bindings[n];
+                                        if (!stream.end) continue;
+                                        const auto size=stream.Size(submitted.vertex_count,submitted.base_instance,submitted.instance_count);
+                                        save(std::span(vertices).subspan(submitted.vertex_offsets[n],size),std::format("{}.vertices",n));
+                                    }
+                                }
+                                if ((color.value_or(0) <= 4 || t.format == 1 || t.format == 13 || t.format == 0x49 || t.format == 0x4b ||
                                      (!t.packaged.present && t.format == 0x25)) && !t.has_contents) {
                                     const auto file = root / std::format("{}-{}.raw", frames_ + 1, t.id);
                                     if (!std::filesystem::exists(file)) {

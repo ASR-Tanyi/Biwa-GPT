@@ -198,7 +198,9 @@ VkBlendFactor BlendFactor(std::uint8_t value) {
 VkViewport DrawViewport(const FrameRasterState& state, VkExtent2D extent) {
     const auto rect = state.viewport.value_or(
         FrameViewport{0.f, 0.f, static_cast<float>(extent.width), static_cast<float>(extent.height)});
-    return {rect.x, static_cast<float>(extent.height) - rect.y, rect.width, -rect.height,
+    // Guest row zero is also texture row zero. The presentation blit
+    // handles the lower-left origin after all rendering and sampling.
+    return {rect.x, rect.y, rect.width, rect.height,
             state.depth_range[0], state.depth_range[1]};
 }
 
@@ -207,7 +209,7 @@ VkRect2D DrawScissor(const FrameRasterState& state, VkExtent2D extent) {
         return {{0, 0}, extent};
     }
     const auto& rect = *state.scissor;
-    const auto top = std::int64_t{extent.height} - rect.y - rect.height;
+    const auto top = std::int64_t{rect.y};
     const auto x = std::clamp<std::int64_t>(rect.x, 0, extent.width);
     const auto y = std::clamp<std::int64_t>(top, 0, extent.height);
     const auto right = std::clamp<std::int64_t>(std::int64_t{rect.x} + rect.width, x, extent.width);
@@ -2582,7 +2584,7 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
         vk.CmdSetScissor(commands, 0, 1, &scissor);
         vk.CmdSetBlendConstants(commands, draw.blend_constants.data());
         vk.CmdSetCullMode(commands, raster.cull_face);
-        vk.CmdSetFrontFace(commands, raster.counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+        vk.CmdSetFrontFace(commands, raster.counter_clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
         vk.CmdSetPrimitiveTopology(commands, kTriangleTopologies[raster.primitive - 4]);
         vk.CmdSetRasterizerDiscardEnable(commands, raster.rasterizer_discard);
         vk.CmdSetDepthTestEnable(commands, raster.depth_test);
@@ -3144,10 +3146,10 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
             !std::ranges::all_of(raster.depth_range, [](float z) { return z >= 0.f && z <= 1.f; }) ||
             !std::isfinite(viewport.x) || !std::isfinite(viewport.y) ||
             !std::isfinite(viewport.width) || !std::isfinite(viewport.height) ||
-            viewport.width <= 0 || viewport.height >= 0 || viewport.width > limits.maxViewportDimensions[0] ||
-            -viewport.height > limits.maxViewportDimensions[1] ||
+            viewport.width <= 0 || viewport.height <= 0 || viewport.width > limits.maxViewportDimensions[0] ||
+            viewport.height > limits.maxViewportDimensions[1] ||
             viewport.x < limits.viewportBoundsRange[0] || viewport.x + viewport.width > limits.viewportBoundsRange[1] ||
-            viewport.y + viewport.height < limits.viewportBoundsRange[0] || viewport.y > limits.viewportBoundsRange[1]) {
+            viewport.y < limits.viewportBoundsRange[0] || viewport.y + viewport.height > limits.viewportBoundsRange[1]) {
             return Fail(Errc::kInvalidArgument, "invalid raster state for the Vulkan color target");
         }
         for (auto stencil : raster.stencil) {
