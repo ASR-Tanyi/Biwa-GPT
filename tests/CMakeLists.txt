@@ -159,7 +159,6 @@ add_test(NAME frame_readback COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(frame_readback PROPERTIES SKIP_REGULAR_EXPRESSION "Biwa Vulkan test skipped:")
 
 add_test(NAME maxwell_translation COMMAND biwa_maxwell_test "${maxwell_vertex}" "${maxwell_fragment}")
-# The lower-left triangle flips to the bottom of the presented image. The top-left pixel is clear.
 # The second triangle at (-1,+1) covers the presented top-left pixel.
 # Base instance 1 uses red 0.25 and alpha 0.5 before the uniform changes.
 add_test(NAME maxwell_frame COMMAND "${CMAKE_COMMAND}"
