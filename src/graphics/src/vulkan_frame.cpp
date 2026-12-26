@@ -2042,7 +2042,7 @@ struct VulkanFrame::Impl::DrawBatch {
     Impl& owner;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     using SamplerKey = std::tuple<std::uint8_t, std::uint8_t, std::array<std::uint8_t, 3>,
-                                  float, float, float, float, VkBorderColor>;
+                                  float, float, float, float, VkBorderColor, std::uint8_t>;
     std::map<SamplerKey, VkSampler> samplers;
     std::map<ImageAllocation*, ImageAllocation> snapshots;
 };
@@ -2329,7 +2329,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 sampler.maxAnisotropy = std::min(bound.anisotropy, limits.maxSamplerAnisotropy);
             }
             const DrawBatch::SamplerKey key{bound.min_filter, bound.mag_filter, bound.wrap, sampler.mipLodBias,
-                sampler.minLod, sampler.maxLod, sampler.maxAnisotropy, sampler.borderColor};
+                sampler.minLod, sampler.maxLod, sampler.maxAnisotropy, sampler.borderColor, bound.compare_func};
             const auto [cached, inserted] = batch.samplers.try_emplace(key, VK_NULL_HANDLE);
             if (inserted) {
                 auto created = VkCheck(vk.CreateSampler(device, &sampler, nullptr, &cached->second),
