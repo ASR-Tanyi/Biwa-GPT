@@ -2047,7 +2047,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnSamplerBuilderSetDevice", {sampler_builder, kDevice}) ||
         !call("nvnSamplerInitialize", {sampler, sampler_builder}) ||
         !call("nvnTexturePoolInitialize", {descriptors, kPool, 0, 258}) ||
-        !call("nvnSamplerPoolInitialize", {samplers, shader_pool, 0x2800, 257}) ||
+        !call("nvnSamplerPoolInitialize", {samplers, shader_pool, 0x2800, 258}) ||
         !call("nvnSamplerPoolRegisterSampler", {samplers, 256, sampler}) ||
         !call("nvnVertexAttribStateSetDefaults", {attrib}) ||
         !call("nvnVertexAttribStateSetFormat", {attrib, 0x16, 0}) ||
@@ -2071,13 +2071,23 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
     bool indexed_banks = false;
+    constexpr auto shadow_program = kMemory + 0xec00;
+    bool shadow_first = false;
+    bool blend_mask = false;
     unsigned alpha_compare = 8;
     float reference = 0;
     const auto bind_alpha = [&](std::uint64_t command) {
         constexpr auto color = kMemory + 0xac0;
         if (!call("nvnColorStateSetDefaults", {color}) ||
             !call("nvnColorStateSetAlphaTest", {color, alpha_compare}) ||
+            !call("nvnColorStateSetBlendEnable", {color, 0, blend_mask}) ||
             !call("nvnCommandBufferBindColorState", {command, color})) return false;
+        if (blend_mask) {
+            constexpr auto blend = color + 8;
+            if (!call("nvnBlendStateSetDefaults", {blend}) ||
+                !call("nvnBlendStateSetBlendFunc", {blend, 5, 6, 2, 6}) ||
+                !call("nvnCommandBufferBindBlendState", {command, blend})) return false;
+        }
         const auto invoke = Find(memory, context, lookup, "nvnCommandBufferSetAlphaRef");
         cpu = {};
         cpu.x[0] = command;
@@ -2140,6 +2150,13 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
             !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
+            (shadow_first && (
+                !call("nvnCommandBufferBindProgram", {kCommand, shadow_program, 2}) ||
+                !call("nvnDeviceGetTextureHandle", {kDevice, 256, 257}) ||
+                !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, cpu.x[0]}) ||
+                !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) ||
+                !call("nvnCommandBufferBindProgram", {kCommand, program, 2}) ||
+                !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, texture_handle}))) ||
             (clear_gpu && !sparse && !(indexed_draw
                 ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
                 : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
@@ -2214,6 +2231,51 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment constant texel offset mismatch\n";
         return false;
     }
+    // Sample white with coverage in R or G. The shader samples (.75, .75), so
+    // the lower half of a pitch-linear mask must supply alpha, without a V flip.
+    constexpr auto atlas = kMemory + 0xe900, mask_builder = kMemory + 0x300, mask_view = kMemory + 0x380;
+    constexpr auto mask_offset = 0x3600u;
+    blend_mask = true;
+    for (unsigned format : {0x49u, 0x4bu, 1u, 0xdu}) {
+        const bool compressed = format >= 0x49;
+        const bool green_channel = format == 0x4b || format == 0xd;
+        std::array<std::uint8_t, 512> pixels{};
+        if (compressed) {
+            // BC4 and BC5 use the first endpoint for selector zero.
+            pixels[green_channel ? 8 : 0] = 128;
+        } else {
+            for (unsigned y = 2; y < 4; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    pixels[y * 64 + (green_channel ? 2 * x + 1 : x)] = 128;
+        }
+        if (!Write(&memory, kPoolStorage + mask_offset, pixels.data(), pixels.size()) ||
+            !call("nvnTextureBuilderSetDefaults", {mask_builder}) ||
+            !call("nvnTextureBuilderSetDevice", {mask_builder, kDevice}) ||
+            !call("nvnTextureBuilderSetSize2D", {mask_builder, 4, 4}) ||
+            !call("nvnTextureBuilderSetFormat", {mask_builder, format}) ||
+            (!compressed && (!call("nvnTextureBuilderSetFlags", {mask_builder, 0x10}) ||
+                             !call("nvnTextureBuilderSetStride", {mask_builder, 64}))) ||
+            !call("nvnTextureBuilderSetStorage", {mask_builder, kPool, mask_offset}) ||
+            !call("nvnTextureInitialize", {atlas, mask_builder}) ||
+            !call("nvnTextureViewSetDefaults", {mask_view}) ||
+            !call("nvnTextureViewSetSwizzle", {mask_view, 1, 1, 1, green_channel ? 3u : 2u}) ||
+            !call("nvnTexturePoolRegisterTexture", {descriptors, 257, atlas, mask_view}) ||
+            !run(257, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{144, 128, 128, 255}) {
+            std::cerr << "Sampled coverage or source-alpha blend mismatch for format " << format << '\n';
+            return false;
+        }
+        if (!compressed) {
+            pixels.fill(0);
+            if (!Write(&memory, kPoolStorage + mask_offset, pixels.data(), pixels.size()) ||
+                !run(257, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) {
+                std::cerr << "Mapped atlas update was not visible after resubmission\n";
+                return false;
+            }
+        }
+        if (!call("nvnTextureFinalize", {atlas})) return false;
+    }
+    blend_mask = false;
+    if (!call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0})) return false;
     // Two identical triangles share a stream. ClipDistance = VertexIndex - 3
     // must clip the first and keep the second after the stream is rebased.
     constexpr auto index_code = std::to_array<std::uint64_t>({
@@ -2781,6 +2843,11 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shadow comparison mismatch\n";
         return false;
     }
+    // Keep the shadow program and sampler live while installing the raw depth
+    // reader. Both draws use identical filtering and addressing in one batch.
+    if (!call("nvnProgramInitialize", {shadow_program, kDevice}) ||
+        !call("nvnProgramSetShaders", {shadow_program, 2, data}) ||
+        !call("nvnSamplerPoolRegisterSampler", {samplers, 257, compare_sampler})) return false;
     // Read the same cleared depth image as a regular sampler2D without a comparison.
     constexpr auto depth_sampler = kMemory + 0xeb00;
     if (!call("nvnSamplerBuilderSetCompare", {sampler_builder, 0, 2}) ||
@@ -2792,6 +2859,13 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment depth read mismatch\n";
         return false;
     }
+    shadow_first = true;
+    if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255}) {
+        std::cerr << "Raw sample incorrectly reused a comparison sampler in the same submission\n";
+        return false;
+    }
+    shadow_first = false;
+    if (!call("nvnProgramFinalize", {shadow_program})) return false;
     active_depth = 0;
     if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255} ||
         !call("nvnTextureFinalize", {shadow})) {

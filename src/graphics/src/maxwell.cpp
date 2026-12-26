@@ -973,12 +973,7 @@ Id Translator::FragmentCoordinate(unsigned component) {
     }
     const auto physical = NewId();
     Emit(body_, Op::kCompositeExtract, {float_, physical, input_value_, component});
-    if (component != 1) {
-        return physical;
-    }
-    const auto height = NewId();
-    Emit(body_, Op::kConvertUToF, {float_, height, UniformWord(1)});
-    return Binary(Op::kFSub, float_, height, physical);
+    return physical;
 }
 
 Id Translator::Binary(Op op, Id type, Id left, Id right) {

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <set>
 #include <sstream>
 #include <cstring>
 #include <deque>
@@ -3716,6 +3717,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     // Validate the complete batch and snapshot guest buffers before executing GPU work.
     std::map<Texture*, std::optional<KnownClear>> staged;
+    std::set<Texture*> sampled_linear;
     std::vector<FrameCommand> work;
     std::vector<std::byte> vertices;
     std::vector<FrameDraw> draws;
@@ -3761,6 +3763,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
         updates.clear();
         timestamps.clear();
         staged.clear();
+        sampled_linear.clear();
         storage_bound.clear();
         storage_dirty.clear();
         return BIWA_NSO_OK;
@@ -4426,6 +4429,23 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     detail += std::format(", UBO {}+{:#x} positive={}", sel.word.slot, sel.word.offset, sel.value);
                                 }
                                 return Stop("nvnQueueSubmitCommands", detail);
+                            }
+                            // A mapped linear image can change between submissions without
+                            // a new descriptor or an explicit copy. UploadTexture reuses
+                            // unchanged contents. Never replace a GPU writer's pixels.
+                            auto& image = *binding.texture;
+                            if ((image.builder.flags & kTextureLinear) && !sampled->depth &&
+                                !image.has_contents && !staged.contains(&image) && sampled_linear.insert(&image).second) {
+                                auto upload = sampled->load(0, 0).and_then([&](auto&& pixels) {
+                                    return OpenRenderer().and_then([&] {
+                                        return renderer_->UploadTexture({image.id, image.extent, sampled->format,
+                                                                         0, 0, image.extent}, pixels);
+                                    });
+                                });
+                                if (!upload) {
+                                    failure_ = std::move(upload.error()).WithContext("linear sampled texture");
+                                    return BIWA_NSO_HOST_CALLBACK_FAILED;
+                                }
                             }
                             submitted.sampled[i].push_back(std::move(*sampled));
                         }
