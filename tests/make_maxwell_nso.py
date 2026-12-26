@@ -73,7 +73,7 @@ def shaders():
         ]),
     )
     # The fragment stage uses original instructions for the same pixel test.
-    # Y and the embedded constant exercise the driver and shader-local buffers.
+    # Y reads the fragment position directly. The embedded constant exercises shader-local storage.
     fragment = shader(
         [0x00065462, 0, 0, 0, 0x000ff000, 0xb0000000, 0x00010302, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf, 0],
         bundle([
