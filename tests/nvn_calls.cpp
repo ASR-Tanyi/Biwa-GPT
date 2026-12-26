@@ -2047,7 +2047,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !call("nvnSamplerBuilderSetDevice", {sampler_builder, kDevice}) ||
         !call("nvnSamplerInitialize", {sampler, sampler_builder}) ||
         !call("nvnTexturePoolInitialize", {descriptors, kPool, 0, 258}) ||
-        !call("nvnSamplerPoolInitialize", {samplers, shader_pool, 0x2800, 257}) ||
+        !call("nvnSamplerPoolInitialize", {samplers, shader_pool, 0x2800, 258}) ||
         !call("nvnSamplerPoolRegisterSampler", {samplers, 256, sampler}) ||
         !call("nvnVertexAttribStateSetDefaults", {attrib}) ||
         !call("nvnVertexAttribStateSetFormat", {attrib, 0x16, 0}) ||
@@ -2071,6 +2071,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
     bool indexed_banks = false;
+    constexpr auto shadow_program = kMemory + 0xec00;
+    bool shadow_first = false;
     bool blend_mask = false;
     unsigned alpha_compare = 8;
     float reference = 0;
@@ -2148,6 +2150,13 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
             !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
+            (shadow_first && (
+                !call("nvnCommandBufferBindProgram", {kCommand, shadow_program, 2}) ||
+                !call("nvnDeviceGetTextureHandle", {kDevice, 256, 257}) ||
+                !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, cpu.x[0]}) ||
+                !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) ||
+                !call("nvnCommandBufferBindProgram", {kCommand, program, 2}) ||
+                !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, texture_handle}))) ||
             (clear_gpu && !sparse && !(indexed_draw
                 ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
                 : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
@@ -2834,6 +2843,11 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shadow comparison mismatch\n";
         return false;
     }
+    // Keep the shadow program and sampler live while installing the raw depth
+    // reader. Both draws use identical filtering and addressing in one batch.
+    if (!call("nvnProgramInitialize", {shadow_program, kDevice}) ||
+        !call("nvnProgramSetShaders", {shadow_program, 2, data}) ||
+        !call("nvnSamplerPoolRegisterSampler", {samplers, 257, compare_sampler})) return false;
     // Read the same cleared depth image as a regular sampler2D without a comparison.
     constexpr auto depth_sampler = kMemory + 0xeb00;
     if (!call("nvnSamplerBuilderSetCompare", {sampler_builder, 0, 2}) ||
@@ -2845,6 +2859,13 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment depth read mismatch\n";
         return false;
     }
+    shadow_first = true;
+    if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255}) {
+        std::cerr << "Raw sample incorrectly reused a comparison sampler in the same submission\n";
+        return false;
+    }
+    shadow_first = false;
+    if (!call("nvnProgramFinalize", {shadow_program})) return false;
     active_depth = 0;
     if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255} ||
         !call("nvnTextureFinalize", {shadow})) {
