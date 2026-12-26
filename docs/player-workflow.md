@@ -353,6 +353,14 @@ ctest --test-dir build -R '^nvdec_vp9$' --output-on-failure
 
 A follow-up restart with the uninstrumented `81d1727` kit reached present 112 in Checked. Fastmem reproduced the guest memory fault at address `0x10` in `NvOsSemaphoreDestroy`, called from `subsdk1+0x52a58`. Both save copies remained unchanged. Two Fastmem runs and one Checked run with focused diagnostics all passed present 112. They showed a valid semaphore until the guest destroyed it, then cleared the field. This does not explain why an earlier call received a null pointer.
 
+### HUD and movie shutdown checks
+
+At `f440441`, both memory modes reached present 1240 with unchanged save copies on Lavapipe. For this replay, A at 155, 200 and 243 opened the slot confirmation, Up at 275 selected Yes and A at 300 confirmed. Gameplay inputs started at 1040. Check both rows of hearts, the Y/X/A equipment icons and the Place and Toss prompts over the room. The Key Items screen should show the complete upright sword description and both inline Y prompts. These frames used the bundled fonts. Other private-use symbols may require the optional extended font.
+
+The movie worker can retry the Idle to Loaded transition after decoder release succeeds and other cleanup remains pending. The release routine destroys the decoder semaphore and clears its handle. The caller clears the ownership flag on success. The pinned `subsdk1` patch checks that flag before release on each attempt. An unowned decoder proceeds directly to port cleanup. A failed release retains its existing error path, and a new session can acquire and release its own decoder.
+
+Run `ctest --test-dir build -R '^echoes_movie_retry$' --output-on-failure` to exercise the patched control flow with synthetic state. For a saved restart, confirm the save picker appears after interrupting the title movie. A frame limit alone can expire before the transition.
+
 ### Full VP9 stream comparison
 
 Use a constant-size, even-dimension 8-bit VP9 video and a local test build. The test reads IVF packets, splits superframes, and passes every picture through one decoder session. It prints a SHA-256 hash for each displayed NV12 rectangle to stdout and the picture totals to stderr. On Linux, compare these hashes to FFmpeg's native VP9 decoder with the following commands in an empty scratch directory. Set `TEST` to the absolute path of `build/tests/biwa_nvn_calls_test` and `VIDEO` to the local input path.

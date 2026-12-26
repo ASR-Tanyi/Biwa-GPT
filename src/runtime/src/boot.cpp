@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "biwa/runtime/fault_history.h"
 #include "biwa/runtime/boot.h"
 
 #include <algorithm>
@@ -104,7 +103,6 @@ struct Execution {
     std::optional<Stop> worker_stop;
     std::exception_ptr worker_error;
     GuestThreads threads;
-    std::unique_ptr<FaultHistory> history = std::getenv("BIWA_FAULT_HISTORY") ? std::make_unique<FaultHistory>() : nullptr;
 };
 
 // Boot maps NSO text RX after patching. No guest service changes or
@@ -565,8 +563,6 @@ BiwaNsoResult HandleSvc(BiwaCpu* cpu, DispatchState& state, std::uint16_t number
             const auto result = execution.ipc.SendSyncRequest(execution.memory, session, cpu->tpidrro_el0,
                                                                &call);
             cpu->x[0] = result;
-            FaultHistory::Add(call.service.starts_with("aud") ? FaultHistory::Audio : FaultHistory::Ipc,
-                              call.service, *cpu, session, call.command.value_or(UINT32_MAX), result, call.result.value_or(0));
             if (call.event_schedule_changed) {
                 execution.threads.RefreshEventWaits();
             }
@@ -621,9 +617,7 @@ BiwaNsoResult SupervisorCall(BiwaCpu* cpu, BiwaNsoContext* context, std::uint16_
     if (trace.recording() && number == 0x18) {  // WaitSynchronization can block indefinitely.
         trace.Svc(*cpu, number, arguments, std::nullopt);
     }
-    FaultHistory::Add(FaultHistory::Svc, "svc", *cpu, number, cpu->x[0], cpu->x[1], cpu->x[3]);
     const auto result = HandleSvc(cpu, state, number);
-    FaultHistory::Add(FaultHistory::Svc, "return", *cpu, number, cpu->x[0], cpu->x[1], result);
     trace.Svc(*cpu, number, arguments, result);
     if (result == BIWA_NSO_SUPERVISOR_CALL) {
         state.diagnosed = true;
@@ -1202,7 +1196,6 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     std::stop_callback close(options.window_close, [&execution] { execution.threads.Stop(); });
     constexpr auto return_pc = UINT64_MAX - 3;
     execution.threads.SetRunner([&](BiwaCpu& cpu) {
-        FaultHistory::Scope worker_history(execution.history.get());
         DispatchState state{execution, &cpu};
         auto context = MakeContext(state, process->modules.front().base);
         try {
@@ -1210,10 +1203,6 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
             const std::lock_guard lock(execution.state_mutex);
             execution.interpreted += state.interpreted;
             if (result != BIWA_NSO_OK && result != BIWA_NSO_THREAD_EXIT && !biwa_nso_stopped(&execution.control)) {
-                if (execution.history && result == BIWA_NSO_MEMORY_FAULT) {
-                    execution.threads.DumpStates();
-                    execution.history->Dump(cpu);
-                }
                 execution.worker_stop.emplace(cpu, result, context.fault_address, context.svc, state.diagnosed);
                 execution.threads.Stop();
             }
@@ -1225,17 +1214,12 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
             }
         }
     });
-    FaultHistory::Scope main_history(execution.history.get());
     DispatchState state{execution, options.cooperative_threads ? nullptr : &report.cpu};
     auto context = MakeContext(state, process->modules.front().base);
     BiwaNsoStartup startup{.initializers = process->initializers.data(), .count = process->initializers.size(),
                            .entry_module = process->entry_module};
     report.result = biwa_nso_execute_startup(process->modules.data(), process->modules.size(), &report.cpu, &context,
                                             return_pc, options.cooperative_threads ? options.max_blocks : 0, &startup);
-    if (execution.history && report.result == BIWA_NSO_MEMORY_FAULT) {
-        execution.threads.DumpStates();
-        execution.history->Dump(report.cpu);
-    }
     if (report.result == BIWA_NSO_THREAD_EXIT) {
         execution.threads.WaitAfterMainExit();
     }
