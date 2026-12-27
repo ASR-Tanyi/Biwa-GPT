@@ -277,8 +277,9 @@ std::string_view ServiceName(IpcService service) {
         "pl:u", "pl:u/KSharedMemory",
         "audren:u", "audren:u/IAudioRenderer", "audren:u/KReadableEvent", "KTransferMemory", "audren:u/IAudioDevice",
         "fsp-srv/IFileSystem", "fsp-srv/IFile", "fsp-srv/IDirectory", "mm:u",
+        "audout:u", "audout:u/IAudioOut", "audout:u/KReadableEvent",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kMultimedia) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kAudioOutEvent) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -670,6 +671,32 @@ Ipc::Ipc(std::uint32_t bootstrap_thread_handle, std::array<char, 8> language_cod
       process_id_(process_id),
       bootstrap_thread_handle_(bootstrap_thread_handle) {}
 
+bool Ipc::StartAudio(const std::filesystem::path& path, bool playback) {
+    if (!audio.Open(path, playback)) return false;
+    // Keep feeding the endpoint even when audout queues a long buffer and
+    // waits for its completion without making any further service calls.
+    if (playback || !path.empty()) {
+        audio_worker_ = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                AudioClock::time_point next;
+                {
+                    std::lock_guard lock(mutex_);
+                    audio.Advance(AudioClock::now());
+                    next = audio.Next();
+                }
+                std::this_thread::sleep_until(next);
+            }
+        });
+    }
+    return true;
+}
+
+bool Ipc::FinishAudio() {
+    audio_worker_ = {};
+    audio.Advance(AudioClock::now());
+    return audio.Finish();
+}
+
 Ipc::Session* Ipc::Find(std::uint32_t handle) {
     const auto session = std::ranges::find(sessions_, handle, &Session::handle);
     return handle != 0 && session != sessions_.end() ? &*session : nullptr;
@@ -730,6 +757,7 @@ bool Ipc::CloseLocked(std::uint32_t handle) {
 void Ipc::Detach(Session& session) {
     auto* const object = std::exchange(session.object, nullptr);
     if (object && std::ranges::find(sessions_, object, &Session::object) == sessions_.end()) {
+        if (object->renderer || object->out) audio.Advance(AudioClock::now());
         if (object->domain) {
             CloseDomainObjects(object->id);
         }
@@ -756,6 +784,10 @@ std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
         session->object->service == IpcService::kAudioRendererEvent) {
         return IpcEvent{IpcService::kAudioRendererEvent, session->object->renderer_event};
     }
+    if (handle && session != sessions_.end() && session->object &&
+        session->object->service == IpcService::kAudioOutEvent) {
+        return IpcEvent{IpcService::kAudioOutEvent, {}, {}, session->object->out_event};
+    }
     if (handle && session != sessions_.end() && session->object && session->object->event_signal) {
         return IpcEvent{IpcService::kManualResetEvent, {}, session->object->event_signal};
     }
@@ -768,6 +800,7 @@ std::chrono::steady_clock::time_point Ipc::EventDeadline(const IpcEvent& event) 
     if (event.kind == IpcService::kDisplayVsyncEvent) {
         return vsync_deadline_;
     }
+    if (const auto out = event.out.lock()) return out->Deadline(audio.Next());
     if (const auto audio = event.renderer.lock()) {
         return audio->EventDeadline();
     }
@@ -789,7 +822,13 @@ std::uint32_t Ipc::ClearEvent(std::uint32_t handle, bool reset) {
         return 0;
     }
     const auto now = std::chrono::steady_clock::now();
+    if (session->object->service == IpcService::kAudioOutEvent) {
+        audio.Advance(now);
+        auto out = session->object->out_event.lock();
+        return out && std::exchange(out->signalled, false) ? 0 : reset ? kInvalidState : 0;
+    }
     if (session->object->service == IpcService::kAudioRendererEvent) {
+        audio.Advance(now);
         const auto audio = session->object->renderer_event.lock();
         return audio && audio->ClearEvent(now) ? 0 : reset ? kInvalidState : 0;
     }
@@ -2134,6 +2173,123 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchFonts(const IpcRequest& requ
     return IpcReply{.payload = {command == 2 ? entry.size : entry.offset}, .payload_words = 1};
 }
 
+std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioOut(SessionObject &session, const IpcRequest &request,
+                                                             GuestMemory &memory, IpcCall *call) {
+    const auto command = request.command;
+    const auto words = request.payload;
+    const auto *output = request.Output();
+    const auto invalid = std::unexpected(kInvalidArgument);
+    const auto scalar = [](std::uint32_t value) { return IpcReply{.payload = {value}, .payload_words = 1}; };
+    const auto changed = [&] {
+        if (call) call->event_schedule_changed = true;
+    };
+    audio.Advance(AudioClock::now());
+    if (session.service == IpcService::kAudioOutManager) {
+        constexpr char name[0x100] = "DeviceOut";
+        const bool opening = command == 1 || command == 3;
+        if (!opening && command != 0 && command != 2) return IpcReply{.result = kUnknownCommand};
+        if (!output || opening != request.sends_pid) return invalid;
+        if (!opening && (!words.empty() || !request.copied_handles.empty())) return invalid;
+        if (opening && (words.size() != 4 || request.copied_handles.size() != 1 ||
+                        request.copied_handles[0] != kCurrentProcessHandle))
+            return invalid;
+        if (output->size < sizeof(name)) return opening ? IpcReply{.result = kInvalidSize} : scalar(0);
+        if (!memory.Write(output->address, std::as_bytes(std::span(name))))
+            return std::unexpected(kInvalidCurrentMemory);
+        if (!opening) return scalar(1);
+        const unsigned count = words[1] & 0xffff;
+        if ((words[0] && words[0] != 48000) || (count && count != 1 && count != 2 && count != 6)) return invalid;
+        auto out = std::make_shared<AudioOut>();
+        out->channels = count ? count : 2;
+        auto opened = Open(IpcService::kAudioOut);
+        if (opened.handle) {
+            audio.outputs.push_back(out);
+            Find(opened.handle)->object->out = out;
+        }
+        return IpcReply{.result = opened.result,
+                        .move_handle = opened.handle,
+                        .payload = {48000, out->channels, 2, 1},
+                        .payload_words = 4};
+    }
+    if (!session.out || request.sends_pid || !request.copied_handles.empty()) return invalid;
+    auto &out = *session.out;
+    const bool append = command == 3 || command == 7;
+    if (words.size() != (append || command == 6 ? 2u : command == 12 ? 1u : 0u)) return invalid;
+    if (append) {
+        std::array<std::uint64_t, 5> descriptor{};
+        std::uint64_t address = 0;
+        if (request.send_alias_words.size() == kMapAliasWords) {
+            const auto buffer = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+            if (buffer.size == sizeof(descriptor)) address = buffer.address;
+        }
+        if (!address && request.send_pointer_words.size() == kPointerWords) {
+            const auto buffer = DecodePointer(request.send_pointer_words.first<kPointerWords>());
+            if (buffer.size == sizeof(descriptor)) address = buffer.address;
+        }
+        if (!address || !memory.Read(address, std::as_writable_bytes(std::span(descriptor)))) return invalid;
+        const auto [next, data, capacity, size, offset] = descriptor;
+        const auto tag = ReadU64(words, 0);
+        if (!data || !size || size % (2 * out.channels) || size > 4 * 1024 * 1024 || offset > capacity ||
+            size > capacity - offset || data > UINT64_MAX - capacity ||
+            out.pending.size() + out.released.size() >= 32 ||
+            std::ranges::find(out.pending, tag, &AudioOut::Buffer::tag) != out.pending.end())
+            return invalid;
+        AudioOut::Buffer buffer{tag, std::vector<std::int16_t>(size / 2)};
+        if (!memory.Read(data + offset, std::as_writable_bytes(std::span(buffer.samples))))
+            return std::unexpected(kInvalidCurrentMemory);
+        out.pending.push_back(std::move(buffer));
+        changed();
+        return IpcReply{};
+    }
+    switch (command) {
+    case 0:
+        return scalar(!out.running);
+    case 1:
+    case 2:
+        out.running = command == 1;
+        changed();
+        return IpcReply{};
+    case 4: {
+        auto event = Open(IpcService::kAudioOutEvent);
+        if (event.handle) Find(event.handle)->object->out_event = session.out;
+        return IpcReply{.result = event.result, .copy_handle = event.handle};
+    }
+    case 5:
+    case 8: {
+        if (!output) return invalid;
+        const auto count = std::min<std::size_t>(out.released.size(), output->size / 8);
+        const std::vector<std::uint64_t> tags(out.released.begin(), out.released.begin() + count);
+        if (count && !memory.Write(output->address, std::as_bytes(std::span(tags))))
+            return std::unexpected(kInvalidCurrentMemory);
+        out.released.erase(out.released.begin(), out.released.begin() + count);
+        return scalar(count);
+    }
+    case 6:
+        return scalar(std::ranges::find(out.pending, ReadU64(words, 0), &AudioOut::Buffer::tag) != out.pending.end());
+    case 9:
+        return scalar(out.pending.size());
+    case 10:
+        return IpcReply{.payload = {std::uint32_t(out.played), std::uint32_t(out.played >> 32)}, .payload_words = 2};
+    case 11: {
+        const bool flushed = !out.pending.empty();
+        while (!out.pending.empty())
+            out.Release();
+        changed();
+        return scalar(flushed);
+    }
+    case 12: {
+        const auto volume = std::bit_cast<float>(words[0]);
+        if (!std::isfinite(volume)) return invalid;
+        out.volume = std::clamp(volume, 0.f, 128.f);
+        return IpcReply{};
+    }
+    case 13:
+        return scalar(std::bit_cast<unsigned>(out.volume));
+    default:
+        return IpcReply{.result = kUnknownCommand};
+    }
+}
+
 std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioManager(
     const IpcRequest& request, const GuestMemory& memory) {
     if (request.command == 4) {  // GetAudioDeviceServiceWithRevisionInfo
@@ -2185,6 +2341,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioManager(
         auto renderer = std::make_shared<HeadlessAudioRenderer>(*config);
         const auto opened = Open(IpcService::kAudioRenderer);
         if (opened.handle) {
+            audio.renderers.push_back(renderer);
             Find(opened.handle)->object->renderer = std::move(renderer);
         }
         return IpcReply{.result = opened.result, .move_handle = opened.handle};
@@ -2239,10 +2396,11 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioDevice(const IpcRequest
             if (!std::isfinite(volume)) {
                 return std::unexpected(kInvalidArgument);
             }
-            audio_device_volume_ = std::clamp(volume, 0.0f, 128.0f);
+            audio.Advance(AudioClock::now());
+            audio.volume = std::clamp(volume, 0.0f, 128.0f);
             return IpcReply{};
         }
-        return IpcReply{.payload = {std::bit_cast<std::uint32_t>(audio_device_volume_)}, .payload_words = 1};
+        return IpcReply{.payload = {std::bit_cast<std::uint32_t>(audio.volume)}, .payload_words = 1};
     }
     return IpcReply{.result = kUnknownCommand};
 }
@@ -2252,16 +2410,17 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioRenderer(
     if (!session.renderer) {
         return std::unexpected(kResultInvalidHandle);
     }
-    auto& audio = *session.renderer;
     const auto now = HeadlessAudioRenderer::Clock::now();
+    audio.Advance(now);
+    auto& renderer = *session.renderer;
     const auto command = request.command;
     const bool setter = command == 8 || command == 12;
     if (request.sends_pid || request.payload.size() != static_cast<unsigned>(setter)) {
         return std::unexpected(kInvalidArgument);
     }
     if (command <= 3) {
-        const std::array values{audio.config.sample_rate, audio.config.sample_count, audio.config.mix_buffers,
-                                audio.Running() ? 0u : 1u};
+        const std::array values{renderer.config.sample_rate, renderer.config.sample_count, renderer.config.mix_buffers,
+                                renderer.Running() ? 0u : 1u};
         return IpcReply{.payload = {values[command]}, .payload_words = 1};
     }
     if (command == 4 || command == 10) {
@@ -2284,7 +2443,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioRenderer(
                 return std::unexpected(kInvalidCurrentMemory);
             }
             const auto& output = request.receive_buffers[0];
-            const auto reply = audio.Update(memory, bytes, output.size, now);
+            const auto reply = renderer.Update(memory, bytes, output.size, now);
             if (!reply) {
                 return IpcReply{.result = reply.error()};
             }
@@ -2299,9 +2458,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioRenderer(
     }
     if (command == 5 || command == 6) {
         if (command == 5) {
-            audio.Start(now);
+            renderer.Start(audio.Next() - kAudioPeriod);
         } else {
-            audio.Stop(now);
+            renderer.Stop(now);
         }
         if (call) {
             call->event_schedule_changed = true;
@@ -2320,20 +2479,20 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchAudioRenderer(
             if (request.payload[0] == 0 || request.payload[0] > 100) {
                 return std::unexpected(kInvalidArgument);
             }
-            audio.time_limit = request.payload[0];
+            renderer.time_limit = request.payload[0];
             return IpcReply{};
         case 9:
-            return IpcReply{.payload = {audio.time_limit}, .payload_words = 1};
+            return IpcReply{.payload = {renderer.time_limit}, .payload_words = 1};
         case 12: {
             const auto value = std::bit_cast<float>(request.payload[0]);
             if (!(value >= 0 && value <= 2)) {
                 return std::unexpected(kInvalidArgument);
             }
-            audio.voice_drop = value;
+            renderer.voice_drop = value;
             return IpcReply{};
         }
         case 13:
-            return IpcReply{.payload = {std::bit_cast<std::uint32_t>(audio.voice_drop)}, .payload_words = 1};
+            return IpcReply{.payload = {std::bit_cast<std::uint32_t>(renderer.voice_drop)}, .payload_words = 1};
         default:
             return IpcReply{.result = kUnknownCommand};
     }
@@ -2535,7 +2694,8 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
     if (request.input_object && !(service == IpcService::kLibraryApplet && request.command == 100)) {
         return std::unexpected(kUnsupported);
     }
-    if (!request.copied_handles.empty() &&
+    const bool audio_out = service == IpcService::kAudioOutManager || service == IpcService::kAudioOut;
+    if (!request.copied_handles.empty() && !audio_out &&
         ((service != IpcService::kAppletRoot && service != IpcService::kAudioRendererManager) || request.command != 0)) {
         return std::unexpected(kUnsupported);
     }
@@ -2546,7 +2706,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
     const bool audio_device_volume = service == IpcService::kAudioDevice &&
                                      (request.command == kSetAudioDeviceVolume || request.command == kGetAudioDeviceVolume);
     const bool save_send = service == IpcService::kSaveFilesystem || service == IpcService::kSaveFile;
-    if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update && !save_send &&
+    if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update && !audio_out && !save_send &&
         !audio_device_volume && !(service == IpcService::kAppletStorageAccessor && request.command == 10) &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
         !(service == IpcService::kHid && (request.command == kSetSupportedNpadIds ||
@@ -2575,7 +2735,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         const bool audio_device_receive = service == IpcService::kAudioDevice &&
                                           request.command == kListAudioDeviceNames && output->mode == kMapAliasNormal;
         if (!settings_receive && !storage_receive && !save_receive && !applet_receive && !display_receive && !font_receive &&
-            !audio_device_receive && !audio_update) {
+            !audio_device_receive && !audio_update && !audio_out) {
             return std::unexpected(kUnsupported);
         }
         if (output->size != 0 &&
@@ -2695,6 +2855,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             return DispatchHid(request, memory);
         case IpcService::kPlatformFonts:
             return DispatchFonts(request, memory);
+        case IpcService::kAudioOutManager:
+        case IpcService::kAudioOut:
+            return DispatchAudioOut(session, request, memory, call);
         case IpcService::kAudioRendererManager:
             return DispatchAudioManager(request, memory);
         case IpcService::kAudioRenderer:
@@ -2727,6 +2890,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kManualResetEvent:
         case IpcService::kAppletLaunchableEvent:
         case IpcService::kDisplayVsyncEvent:
+        case IpcService::kAudioOutEvent:
         case IpcService::kAudioRendererEvent:
         case IpcService::kTransferMemory:
             return std::unexpected(kResultInvalidHandle);
@@ -2908,6 +3072,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                 case kPlatformFontsName:
                     connection = Open(IpcService::kPlatformFonts);
                     break;
+                case UINT64_C(0x753a74756f647561):  // "audout:u"
+                    connection = Open(IpcService::kAudioOutManager);
+                    break;
                 case kAudioRendererName:
                     connection = Open(IpcService::kAudioRendererManager);
                     break;
@@ -2941,7 +3108,8 @@ std::uint32_t Ipc::SendSyncRequest(GuestMemory& memory, std::uint32_t handle, st
     if (session->service == IpcService::kIdleEvent || session->service == IpcService::kAppletMessageEvent ||
         session->service == IpcService::kAppletLaunchableEvent || session->service == IpcService::kManualResetEvent ||
         session->service == IpcService::kDisplayVsyncEvent ||
-        session->service == IpcService::kAudioRendererEvent || session->service == IpcService::kTransferMemory ||
+        session->service == IpcService::kAudioRendererEvent || session->service == IpcService::kAudioOutEvent ||
+        session->service == IpcService::kTransferMemory ||
         IsSharedMemory(session->service)) {
         return kResultInvalidHandle;
     }

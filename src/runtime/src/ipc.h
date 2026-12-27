@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "biwa/nx/storage.h"
 #include "biwa/runtime/module.h"
@@ -59,13 +60,14 @@ enum class IpcService {
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
     kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory, kAudioRendererManager,
     kAudioRenderer, kAudioRendererEvent, kTransferMemory, kAudioDevice, kSaveFilesystem, kSaveFile, kSaveDirectory,
-    kMultimedia,
+    kMultimedia, kAudioOutManager, kAudioOut, kAudioOutEvent,
 };
 
 struct IpcEvent {
     IpcService kind;
     std::weak_ptr<HeadlessAudioRenderer> renderer;
     std::shared_ptr<bool> event_signal{};
+    std::weak_ptr<AudioOut> out{};
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -90,6 +92,8 @@ struct IpcCall {
 // Sessions belong to one headless process and are shared by all its loaded modules.
 class Ipc {
    public:
+    bool StartAudio(const std::filesystem::path& path, bool playback);
+    bool FinishAudio();
     struct Connection {
         std::uint32_t result;
         std::uint32_t handle = 0;
@@ -120,6 +124,8 @@ class Ipc {
         IpcService service = IpcService::kManager;
         bool registered = false;
         bool domain = false;
+        std::shared_ptr<AudioOut> out;
+        std::weak_ptr<AudioOut> out_event;
         std::shared_ptr<HeadlessAudioRenderer> renderer;
         std::weak_ptr<HeadlessAudioRenderer> renderer_event;
         std::shared_ptr<bool> event_signal{};
@@ -188,6 +194,8 @@ class Ipc {
         SessionObject& session, const IpcRequest& request, GuestMemory& memory, IpcCall* call);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioDevice(
         const IpcRequest& request, GuestMemory& memory);
+    [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchAudioOut(
+        SessionObject& session, const IpcRequest& request, GuestMemory& memory, IpcCall* call);
     [[nodiscard]] const SharedFonts& Fonts() const;
     [[nodiscard]] bool PublishNpad(GuestMemory& memory);
     [[nodiscard]] std::expected<IpcReply, std::uint32_t> DispatchBinder(const IpcRequest& request, const GuestMemory& memory);
@@ -218,7 +226,6 @@ class Ipc {
     NpadLifo npad_lifo_;
     std::uint64_t npad_sample_number_ = 0;
     std::uint32_t npad_hold_type_ = 0;
-    float audio_device_volume_ = 1.0f;
     std::set<std::uint64_t> hid_mappings_;
     std::set<std::uint64_t> font_mappings_;
     bool initial_focus_pending_ = true;
@@ -226,6 +233,8 @@ class Ipc {
     bool display_open_ = false;
     std::chrono::steady_clock::time_point vsync_deadline_{};
     std::array<Layer, 2> layers_{};
+    AudioMixer audio;
+    std::jthread audio_worker_;  // Joined before session state or the mixer is destroyed.
 };
 
 }  // namespace biwa::runtime

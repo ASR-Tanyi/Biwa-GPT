@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -135,10 +136,89 @@ bool CheckUpdates() {
            Load<std::uint32_t>(*detached, kVoiceOutput + 8) == 1 && !renderer.ClearEvent(start + 32ms);
 }
 
+// The PCM voice runs at half rate with half gain. A second renderer decodes
+// predictor 1 (y[n-1] + signed nibble * 16), mixed with an audout impulse.
+bool CheckMixer() {
+    using namespace biwa::runtime;
+    GuestMemory memory;
+    if (!memory.Map(kSamples, 0x1000, GuestAccess::kRead | GuestAccess::kWrite)) return false;
+    std::array<std::byte, 0x1000> data{};
+    Store(data, 0, std::array<std::int16_t, 3>{1000, 3000, -1000});
+    Store(data, 0x100, std::array<unsigned char, 8>{0x14, 0x1f, 0x87});
+    Store(data, 0x204, std::int16_t{2048});
+    Store(data, 0x302, std::int16_t{100});
+    if (!memory.Write(kSamples, data)) return false;
+    constexpr std::array<std::uint32_t, 13> words{48000, 240, 4, 0, 1, 1, 1, 0, 1, 0, 0, 0, kRev15};
+    const auto start = AudioClock::time_point{} + 1s;
+    AudioMixer mixer;
+    auto pcm = std::make_shared<HeadlessAudioRenderer>(*AudioRendererConfig::Parse(words));
+    auto adpcm = std::make_shared<HeadlessAudioRenderer>(pcm->config);
+    auto input = Packet();
+    Store(input, kVoiceInput + 11, std::uint8_t{2});
+    Store(input, kVoiceInput + 12, 24000u);
+    Store(input, kVoiceInput + 0x18, 1u);
+    Store(input, kVoiceInput + 0x20, 0.5f);
+    Store(input, kVoiceInput + 0x80, std::uint64_t{6});
+    Store(input, kVoiceInput + 0x8c, 3u);
+    Store(input, kVoiceInput - 0x70 + 4, 1.f);
+    if (!pcm->Update(memory, input, 4096, start)) return false;
+    Store(input, kVoiceInput + 11, std::uint8_t{6});
+    Store(input, kVoiceInput + 12, 48000u);
+    Store(input, kVoiceInput + 0x20, 1.f);
+    Store(input, kVoiceInput + 0x60, kSamples + 0x200);
+    Store(input, kVoiceInput + 0x68, std::uint64_t{32});
+    Store(input, kVoiceInput + 0x78, kSamples + 0x100);
+    Store(input, kVoiceInput + 0x80, std::uint64_t{8});
+    Store(input, kVoiceInput + 0x8c, 4u);
+    Store(input, kVoiceInput + 0x98, kSamples + 0x300);
+    Store(input, kVoiceInput + 0xa0, std::uint64_t{6});
+    Store(input, kVoiceInput - 0x70 + 8, 1.f);
+    if (!adpcm->Update(memory, input, 4096, start)) return false;
+    pcm->Start(start);
+    adpcm->Start(start);
+    mixer.renderers = {pcm, adpcm};
+    auto out = std::make_shared<AudioOut>();
+    out->running = true;
+    out->pending.push_back({41, {400, -400}});
+    out->pending.push_back({42, std::vector<std::int16_t>(480)});
+    mixer.outputs.push_back(out);
+    const auto path =
+        std::filesystem::path("audio-mix-" + std::to_string(AudioClock::now().time_since_epoch().count()) + ".wav");
+    if (!mixer.Open(path, false)) return false;
+    mixer.Advance(start);
+    mixer.Advance(start + 4ms);
+    if (out->played || out->Deadline(mixer.Next()) != start + 5ms) return false;
+    mixer.Advance(start + 5ms);
+    if (out->played != 240 || !out->signalled || out->released.size() != 1 || out->released.front() != 41) return false;
+    out->signalled = false;
+    if (out->Deadline(mixer.Next()) != start + 10ms) return false;
+    mixer.Advance(start + 11ms);
+    if (!mixer.Finish() || out->played != 241 || out->released.back() != 42 || !out->pending.empty()) return false;
+    std::ifstream file(path, std::ios::binary);
+    std::array<std::byte, 44 + 2 * sizeof(PcmBlock)> bytes{};
+    file.read(reinterpret_cast<char *>(bytes.data()), bytes.size());
+    file.close();
+    std::filesystem::remove(path);
+    const auto first = Load<PcmBlock>(bytes, 44);
+    constexpr std::array<std::int16_t, 12> expected{1016, -284, 1100, 100, 1472, -28, 584, 84, -500, 0, -500, 0};
+    AudioBlock loud{};
+    loud[0] = 2;
+    loud[1] = -3;
+    const auto limited = Quantize(loud, 1);
+    std::array<float, 2> stereo{};
+    Downmix(stereo.data(), std::array<float, 6>{0, 1, 1, 0, 1, 0}, 1);
+    return file && Load<unsigned>(bytes, 4) == bytes.size() - 8 && Load<unsigned>(bytes, 24) == 48000 &&
+           Load<unsigned>(bytes, 40) == bytes.size() - 44 &&
+           std::ranges::equal(expected, std::span(first).first(expected.size())) &&
+           Load<PcmBlock>(bytes, 44 + sizeof(PcmBlock)) == PcmBlock{} && limited[0] > 30000 && limited[0] < 32767 &&
+           limited[1] < -30000 && limited[1] > -32768 && stereo[0] > 1.41f && stereo[0] < 1.42f && stereo[1] > 1.70f &&
+           stereo[1] < 1.71f;
+}
+
 }  // namespace
 
 int main() {
-    if (!CheckWorkSizes() || !CheckUpdates()) {
+    if (!CheckWorkSizes() || !CheckUpdates() || !CheckMixer()) {
         std::cerr << "Audio renderer sizing, update layout, frame event, or voice progress mismatch\n";
         return 1;
     }

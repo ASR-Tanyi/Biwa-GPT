@@ -516,6 +516,38 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("Stopping the renderer must stop its frame event");
     }
 
+    auto get_audout = kGetSet;
+    get_audout[8] = 0x6f647561;
+    get_audout[9] = 0x753a7475;
+    if (!send(manager, get_audout) || !moved()) return Failure("SM must open audout:u");
+    const auto outputs = reply[3];
+    std::array<std::uint32_t, 24> open_out{
+        0x01100004, 0x8000000c, 3, 0, 0, biwa::runtime::kCurrentProcessHandle, 0, 0, 0, 0, 0, 0, kSfci, 0, 1, 0, 48000, 2};
+    std::ranges::copy(std::span(audio_name_alias).subspan(2), open_out.begin() + 9);
+    if (!send(outputs, open_out) || !response(0, 0x80000008) || reply[8] != 48000 || reply[9] != 2 || reply[10] != 2)
+        return Failure("OpenAudioOut must negotiate PCM16 stereo");
+    const auto out_handle = reply[3];
+    audio_call[6] = 4;
+    if (!send(out_handle, audio_call) || !response(0, 0x80000004) || reply[2] != 2)
+        return Failure("AudioOut must return a buffer event");
+    const auto released_event = reply[3];
+    const std::array<std::uint64_t, 5> descriptor{0, audio_names_address + 64, 8, 4, 4};
+    const auto append =
+        BindReceive(std::array<std::uint32_t, 15>{0x00100004, 10, 0, 0, 0, 0, 0, 0, kSfci, 0, 3, 0, 37, 0, 0},
+                    audio_names_address, sizeof(descriptor));
+    audio_call[6] = 1;
+    if (!context->write(context->state, audio_names_address, descriptor.data(), sizeof(descriptor)) ||
+        !context->write(context->state, handles_address, &released_event, sizeof(released_event)) ||
+        !send(out_handle, append) || !response(0) || !wait_frame(0, 0xea01) || !send(out_handle, audio_call) ||
+        !response(0) || !wait_frame(1000000000, 0) || !with_handle(0x17, released_event, 0))
+        return Failure("AudioOut must signal only after playback consumes the submitted tag");
+    std::uint64_t tag = 0;
+    if (!send(out_handle, BindReceive(kGetLanguages, audio_names_address, 8)) || !response(0, 7) || reply[8] != 1 ||
+        !context->read(context->state, audio_names_address, &tag, sizeof(tag)) || tag != 37 ||
+        !with_handle(kCloseHandle, released_event, 0) || !with_handle(kCloseHandle, out_handle, 0) ||
+        !with_handle(kCloseHandle, outputs, 0))
+        return Failure("AudioOut buffer release mismatch");
+
     auto get_account = kGetSet;
     get_account[8] = 0x3a636361;
     get_account[9] = 0x3075;  // "acc:u0"
@@ -1730,9 +1762,19 @@ int main(int argc, char** argv) {
     for (int run = 0; run < 2; ++run) {
         options.trace_output = run == 0 ? &trace : nullptr;
         options.fastmem = run == 1;
+        // Exercise real timer shutdown with the same IPC script under TSan.
+        options.dump_audio = std::string(argv[2]) + "." +
+                             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav";
         const auto boot = biwa::runtime::BootNso(argv[1], program, options);
         if (!boot || boot->result != BIWA_NSO_SUPERVISOR_CALL || boot->svc != biwa::runtime::kSvcExitProcess) {
             std::cerr << "The IPC sequence must reach ExitProcess\n";
+            return 1;
+        }
+        const auto size = std::filesystem::file_size(options.dump_audio);
+        std::filesystem::remove(options.dump_audio);
+        options.dump_audio.clear();
+        if (size < 44 + 960 || (size - 44) % 960 != 0) {
+            std::cerr << "The audio clock must flush complete 5 ms stereo blocks before returning\n";
             return 1;
         }
     }

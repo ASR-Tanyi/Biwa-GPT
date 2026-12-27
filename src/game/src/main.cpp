@@ -45,7 +45,7 @@ struct LaunchOptions {
     bool strict_ipc = false;
     bool ephemeral_save = false;
     std::filesystem::path trace;
-    std::filesystem::path dump_frames;
+    std::filesystem::path dump_frames, dump_audio;
     std::filesystem::path input_script;
     std::filesystem::path cache_directory;
     std::filesystem::path fallback_profile;
@@ -143,6 +143,8 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     }
     runtime::BootOptions options;
     // The player does not consume the complete set of interpreted branch targets.
+    options.dump_audio = launch.dump_audio;
+    options.audio_playback = launch.mode == FrameMode::kWindow;
     options.collect_coverage = false;
     options.contiguous_modules = true;
     options.identity.thread_handle = runtime::kMainThreadHandle;
@@ -286,7 +288,7 @@ int main(int argc, char** argv) {
         bool offscreen = false;
         const auto usage = [&] {
             std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--block-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
+                      << "       [--dump-audio <new.wav>] [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--block-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
                       << "       [--cache-dir <directory>] [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
@@ -296,6 +298,7 @@ int main(int argc, char** argv) {
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
             {"--shared-fonts", &options.shared_fonts}, {"--dump-frames", &options.dump_frames},
+            {"--dump-audio", &options.dump_audio},
             {"--save-dir", &options.save_directory}, {"--input-script", &options.input_script},
             {"--profile-fallback", &options.fallback_profile}, {"--cache-dir", &options.cache_directory},
         };

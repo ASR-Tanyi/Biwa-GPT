@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "audio_mixer.h"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -51,10 +52,18 @@ class HeadlessAudioRenderer {
     std::uint32_t time_limit = 100;
     float voice_drop = 1.0f;
 
-    std::expected<std::vector<std::byte>, std::uint32_t> Update(
-        const GuestMemory& memory, std::span<const std::byte> input, std::uint64_t output_size, Clock::time_point now);
+    std::expected<std::vector<std::byte>, std::uint32_t> Update(const GuestMemory& memory,
+                                                                std::span<const std::byte> input,
+                                                                std::uint64_t output_size, Clock::time_point now);
 
    private:
+    friend class AudioMixer;
+    struct Mix {
+        unsigned channels = 0;
+        unsigned destination = 0;
+        float gain = 1;
+        std::array<float, 24 * 24> matrix{};
+    };
     struct Pool {
         std::uint64_t address = 0;
         std::uint64_t size = 0;
@@ -65,6 +74,9 @@ class HeadlessAudioRenderer {
         std::uint32_t loop_samples = 0;
         std::int32_t repeats = 0;
         bool end_of_stream = false;
+        unsigned end = 0, loop_end = 0;
+        bool looping = false;
+        std::vector<std::int16_t> pcm;
     };
     struct Voice {
         std::array<Wave, 4> waves{};
@@ -77,13 +89,25 @@ class HeadlessAudioRenderer {
         bool used = false;
         bool playing = false;
         bool reset_at_loop = false;
+        unsigned channels = 0;
+        std::array<std::array<float, 2>, 6> gains{};
+        std::array<std::int16_t, 2> history{};
     };
 
-    void Advance(Clock::time_point now);
-    void AdvanceVoice(Voice& voice, std::uint64_t frames);
+    void Advance(Clock::time_point now, AudioBlock* block = nullptr);
+    void AdvanceVoice(Voice& voice, std::uint64_t samples);
+    void Render(Voice& voice, AudioBlock& block);
+    void Routes(Voice& voice, std::span<const std::byte> data, std::span<const std::byte> channels);
+    void UpdateMixes(std::span<const std::byte> mixes, std::span<const std::byte> sinks);
+    void Decode(const GuestMemory& memory, Voice& voice, Wave& wave, std::span<const std::byte> data,
+                std::span<const std::byte> descriptor, unsigned begin, unsigned end);
     std::uint32_t UpdatePool(const GuestMemory& memory, Pool& pool, std::span<const std::byte> bytes);
-    void UpdateVoice(Voice& voice, std::span<const std::byte> bytes);
+    void UpdateVoice(const GuestMemory& memory, Voice& voice, std::span<const std::byte> bytes);
 
+    std::vector<Mix> mixes_;
+    std::array<unsigned, 6> sink_{0, 1, 2, 3, 4, 5};
+    unsigned sink_channels_ = 2;
+    bool logged_effect_ = false;
     std::vector<Pool> pools_;
     std::vector<Voice> voices_;
     bool running_ = false;

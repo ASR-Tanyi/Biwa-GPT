@@ -87,6 +87,8 @@ struct BootOptions {
     std::ostream* trace_output = nullptr;  // One JSON object per line, including successful calls.
     bool collect_coverage = true;
     std::ostream* fallback_profile = nullptr;
+    std::filesystem::path dump_audio{};
+    bool audio_playback = false;
     std::stop_token window_close{};
     bool strict_ipc = false;  // Stop on unknown IPC calls, unsupported HIPC layouts, or RomFS failures.
 };

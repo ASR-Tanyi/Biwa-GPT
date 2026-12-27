@@ -1190,6 +1190,8 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         .coverage = {},
         .threads = GuestThreads(process->memory, report.cpu, options, execution.control, execution.ipc),
     };
+    if (!execution.ipc.StartAudio(options.dump_audio, options.audio_playback))
+        return Fail(Errc::kIo, "Cannot create audio dump. Choose a new writable WAV file.");
     // Closing the window also wakes guest threads blocked on Horizon waits.
     // Unregister before destroying execution. Never terminate a host thread
     // during a filesystem operation or commit uncommitted save data on exit.
@@ -1228,6 +1230,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         execution.threads.Stop();
     }
     execution.threads.JoinWorkers();
+    if (!execution.ipc.FinishAudio()) return Fail(Errc::kIo, "Could not finish audio dump");
     if (execution.worker_error) {
         std::rethrow_exception(execution.worker_error);
     }

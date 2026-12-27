@@ -120,6 +120,16 @@ Use the Windows x64 dev kit, a Vulkan 1.3 driver, CMake 3.28 or later, Ninja and
 4. The commands use disposable saves. For a persistence test replace `--ephemeral-save` with `--save-dir .\eow-test-save` on both runs and reopen after a guest save completes. Use an isolated directory.
 5. Report the kit commit, GPU, driver, resolution, refresh rate, controller, title readings, last action and corresponding log. For a reproducible stop, add `--trace .\eow-stop.jsonl` before the stderr redirection. Detailed tracing can be large and affect timing. Keep game data, keys and saves private.
 
+### Audio output
+
+On Windows, a windowed launch uses the default WASAPI render endpoint. A missing endpoint leaves the game running silently. `--offscreen` bypasses the device. Add `--dump-audio <new.wav>` to either mode to write the same 48 kHz stereo PCM16 mix. Choose a new file for each run. The WAV follows elapsed playback time, including loading and pauses. A slow headless replay can produce a long recording. Allow about 11 MiB per minute and keep captures outside the repository.
+
+```sh
+./eow-play/echoes-of-wisdom --offscreen --strict-ipc --romfs /path/to/romfs.bin --save-dir ./save-copy --dump-audio ./movie.wav --frame-limit 245
+```
+
+For a saved reload, add the input script and extend the limit through gameplay. Check the movie and room intervals separately. The final audio summary counts frames from `audout:u` specifically. Renderer voices can be audible even when that count is zero. Run `ctest --test-dir build -R '^(audio_renderer|boot_ipc)$' --output-on-failure` for synthetic decoding, mixing, buffer event and shutdown checks.
+
 ### Echoes of Wisdom bring-up
 
 The kit includes a bring-up port for the five ExeFS modules at EOWAnalysis revision `77a53f5`. The profile pins their contents and starts the title's own `rtld`. It lifts the loader and selected startup paths in the main program and SDK. The remaining guest code uses checked interpretation. [EOWAnalysis ExeFS](https://github.com/ASR-Tanyi/EOWAnalysis/tree/77a53f5357421108be7fad7112355db1a5f936f5/ExeFS)

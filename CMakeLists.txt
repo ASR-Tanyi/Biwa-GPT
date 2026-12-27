@@ -50,13 +50,17 @@ add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c 
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
-add_library(biwa_boot STATIC src/runtime/src/audio_renderer.cpp src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
+add_library(biwa_boot STATIC src/runtime/src/audio_mixer.cpp src/runtime/src/audio_renderer.cpp src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
     src/runtime/src/save_data.cpp
     src/runtime/src/shared_fonts.cpp src/runtime/src/threads.cpp src/runtime/src/trace.cpp)
 set_source_files_properties(src/runtime/src/memory.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
 set_source_files_properties(src/runtime/src/shared_fonts.cpp PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/shared_fonts/BiwaSharedSans.ttf;${CMAKE_CURRENT_SOURCE_DIR}/third_party/shared_fonts/NotoSansSymbols2-Regular.ttf")
 target_link_libraries(biwa_boot PUBLIC biwa_runtime biwa_core PRIVATE biwa_module biwa_a64 biwa_nx Threads::Threads)
+
+if(WIN32)
+    target_link_libraries(biwa_boot PRIVATE ole32 uuid)
+endif()
 
 add_library(biwa_lift STATIC
     src/lift/src/emitter.cpp src/lift/src/entries.cpp src/lift/src/functions.cpp
