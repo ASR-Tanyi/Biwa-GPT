@@ -1230,7 +1230,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         execution.threads.Stop();
     }
     execution.threads.JoinWorkers();
-    if (!execution.ipc.FinishAudio()) return Fail(Errc::kIo, "Could not finish audio dump");
+    if (!execution.ipc.FinishAudio(report.audio)) return Fail(Errc::kIo, "Could not finish audio dump");
     if (execution.worker_error) {
         std::rethrow_exception(execution.worker_error);
     }

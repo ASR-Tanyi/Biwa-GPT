@@ -43,10 +43,11 @@ struct LaunchOptions {
     FrameMode mode = kDefaultMode;
     bool fastmem = false;
     bool strict_ipc = false;
+    bool stats = false;
     bool ephemeral_save = false;
     std::filesystem::path trace;
     std::filesystem::path dump_frames, dump_audio;
-    std::filesystem::path input_script;
+    std::filesystem::path input_script, controls;
     std::filesystem::path cache_directory;
     std::filesystem::path fallback_profile;
     std::size_t frame_limit = 0;
@@ -88,6 +89,8 @@ Result<nx::StoragePtr> OpenRomfs(const std::filesystem::path& data, const Worksp
     const auto bundled = workspace.romfs ? data / "romfs.bin" : std::filesystem::path{};
     const auto& image = launch.romfs.empty() ? bundled : launch.romfs;
     const auto aliases_trace = [&](const auto& path) { return SameFile(launch.trace, path); };
+    if (aliases_trace(launch.controls) || SameFile(launch.capture_romfs, launch.controls))
+        return Fail(Errc::kInvalidArgument, "Use separate paths for controls, trace and capture");
     if (aliases_trace(launch.input_script) || SameFile(launch.capture_romfs, launch.input_script)) {
         return Fail(Errc::kInvalidArgument, "Use separate paths for the input script, trace and capture");
     }
@@ -196,6 +199,16 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     }
     options.companions = companions;
     NvnFrame nvn(launch.mode, kPortPipeline, launch.dump_frames);
+    if (!launch.controls.empty()) {
+        std::ifstream input(launch.controls);
+        const auto config = graphics::ReadInputConfig(input);
+        if (!config) {
+            std::cerr << launch.controls << ": " << config.error() << '\n';
+            return 1;
+        }
+        nvn.SetInputConfig(*config);
+    }
+    if (launch.stats) nvn.EnableStats(std::cerr);
     nvn.SetCacheDirectory(launch.cache_directory);
     nvn.StopOnFrame(launch.stop_hash);
     nvn.SetPlayback(std::move(script), launch.frame_limit);
@@ -211,6 +224,14 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     options.thunk_base = UINT64_C(0x7fff100000);
     options.thunks = NvnFrame::Thunks();
     const auto report = runtime::BootNso(exefs / "main", *kGamePrograms.front(), options);
+    nvn.WriteSummary();
+    if (launch.stats && report) {
+        const auto& audio = report->audio;
+        const auto state = !options.audio_playback ? "bypassed" : audio.started ? "started" : "unavailable";
+        std::cerr << std::format("Stats WASAPI={} callbacks={} max_gap_ms={:.2f} blocks={} underruns={} dropped={}\n",
+                                 state, audio.callbacks, audio.max_gap_ms, audio.blocks, audio.underruns,
+                                 audio.dropped_blocks);
+    }
     if (options.fallback_profile && !profile.flush()) {
         std::cerr << "Could not finish writing the fallback profile\n";
     }
@@ -288,8 +309,8 @@ int main(int argc, char** argv) {
         biwa::game::LaunchOptions options;
         bool offscreen = false;
         const auto usage = [&] {
-            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--fastmem] [--trace <file>] [--strict-ipc]\n"
-                      << "       [--dump-audio <new.wav>] [--dump-frames <directory>] [--input-script <file>] [--frame-limit <n>] [--block-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
+            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--stats] [--fastmem] [--trace <file>] [--strict-ipc]\n"
+                      << "       [--dump-audio <new.wav>] [--dump-frames <directory>] [--input-script <file>] [--controls <file>] [--frame-limit <n>] [--block-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
                       << "       [--cache-dir <directory>] [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
                       << "                            [--include-prefix <RomFS path>]...]\n"
@@ -299,7 +320,7 @@ int main(int argc, char** argv) {
         const std::pair<std::string_view, std::filesystem::path*> paths[] = {
             {"--trace", &options.trace}, {"--romfs", &options.romfs}, {"--capture-romfs", &options.capture_romfs},
             {"--shared-fonts", &options.shared_fonts}, {"--dump-frames", &options.dump_frames},
-            {"--dump-audio", &options.dump_audio},
+            {"--dump-audio", &options.dump_audio}, {"--controls", &options.controls},
             {"--save-dir", &options.save_directory}, {"--input-script", &options.input_script},
             {"--profile-fallback", &options.fallback_profile}, {"--cache-dir", &options.cache_directory},
         };
@@ -323,6 +344,8 @@ int main(int argc, char** argv) {
                 if (!(option == "--frame-limit" ? parse_limit(options.frame_limit) : parse_limit(options.block_limit))) {
                     return usage();
                 }
+            } else if (option == "--stats" && !options.stats) {
+                options.stats = true;
             } else if (option == "--fastmem" && !options.fastmem) {
                 options.fastmem = true;
             } else if (option == "--strict-ipc" && !options.strict_ipc) {

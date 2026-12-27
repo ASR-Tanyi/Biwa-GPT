@@ -1,0 +1,50 @@
+# Opening Suthorn Ruins autosave, slot 00 file 01. Use a disposable copy.
+# Title and load confirmation. The reference image is at present 295.
+155 A
+161 -
+200 A
+206 -
+243 A
+249 -
+275 Up
+280 -
+300 A
+306 -
+# Leave time for Checked loading. Open the inventory and cycle tabs.
+1350 Plus
+1356 -
+1410 R
+1416 -
+1460 R
+1466 -
+1510 B
+1516 -
+# Try the map, back out and take the north corridor.
+1560 Minus
+1566 -
+1620 B
+1626 -
+1660 - 0 32767 0 0
+1840 A 0 32767 0 0
+1846 - 0 32767 0 0
+1980 -
+2010 A
+2016 -
+2050 - 0 32767 0 0
+2150 -
+2170 Plus
+2176 -
+2220 R
+2226 -
+2270 B
+2276 -
+# At the lower landing, throw the bomb and move into the next corridor.
+2330 A 0 32767 0 0
+2336 - 0 32767 0 0
+2400 Y 0 32767 0 0
+2406 - 0 32767 0 0
+2450 Y 0 32767 0 0
+2456 - 0 32767 0 0
+2500 - -17000 28000 0 0
+2540 - 0 32767 0 0
+2590 -

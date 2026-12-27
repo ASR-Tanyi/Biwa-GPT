@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <set>
 #include <sstream>
@@ -40,6 +41,7 @@ constexpr bool IsLayered(std::uint32_t target) {
 constexpr std::uint32_t kR8UnormFormat = 0x01;
 constexpr std::uint32_t kR32FloatFormat = 0x0a;
 constexpr std::uint32_t kRg8UnormFormat = 0x0d;
+constexpr std::uint32_t kRg8SnormFormat = 0x0e;
 constexpr std::uint32_t kRgba8Format = 0x25;
 constexpr std::uint32_t kRgba32FloatFormat = 0x2e;
 constexpr std::uint32_t kDepth24Stencil8Format = 0x35;
@@ -47,6 +49,7 @@ constexpr std::uint32_t kRgba8SrgbFormat = 0x38;
 constexpr std::uint32_t kRgb565UnormFormat = 0x3c;
 constexpr std::uint32_t kR11G11B10FloatFormat = 0x3f;
 constexpr std::uint32_t kBc1RgbaUnorm = 0x42;
+constexpr std::uint32_t kBc3Unorm = 0x44;
 constexpr std::uint32_t kBc1RgbaSrgb = 0x46;
 constexpr std::uint32_t kBc3Srgb = 0x48;
 constexpr std::uint32_t kBc4Unorm = 0x49;
@@ -175,7 +178,7 @@ constexpr bool IsRgba8(std::uint32_t format) {
 
 constexpr bool IsColorTarget(std::uint32_t format) {
     return IsRgba8(format) || format == kR11G11B10FloatFormat || format == kR8UnormFormat ||
-           format == kRg8UnormFormat || format == kRgb565UnormFormat ||
+           format == kRg8UnormFormat || format == kRg8SnormFormat || format == kRgb565UnormFormat ||
            format == kR32FloatFormat || format == kRgba32FloatFormat;
 }
 
@@ -189,6 +192,7 @@ constexpr unsigned CompressedBytes(std::uint32_t format) {
         case kBc1RgbaUnorm:
         case kBc1RgbaSrgb:
         case kBc4Unorm: return 8;
+        case kBc3Unorm:
         case kBc3Srgb:
         case kBc5Unorm:
         case kBc5Snorm:
@@ -202,6 +206,7 @@ constexpr unsigned TexelBytes(std::uint32_t format) {
     switch (format) {
         case kR8UnormFormat: return 1;
         case kRg8UnormFormat:
+        case kRg8SnormFormat:
         case kRgb565UnormFormat: return 2;
         case kRgba8Format:
         case kRgba8SrgbFormat:
@@ -218,6 +223,8 @@ constexpr FrameColorFormat ColorFormat(std::uint32_t format) {
     switch (format) {
         case kBc1RgbaUnorm: return FrameColorFormat::kBc1Unorm;
         case kBc1RgbaSrgb: return FrameColorFormat::kBc1Srgb;
+        case kRg8SnormFormat: return FrameColorFormat::kRg8Snorm;
+        case kBc3Unorm: return FrameColorFormat::kBc3Unorm;
         case kBc3Srgb: return FrameColorFormat::kBc3Srgb;
         case kBc4Unorm: return FrameColorFormat::kBc4Unorm;
         case kBc5Unorm: return FrameColorFormat::kBc5Unorm;
@@ -303,11 +310,59 @@ BiwaNsoResult MemoryFault(BiwaNsoContext& context, std::uint64_t address) {
     return BIWA_NSO_MEMORY_FAULT;
 }
 
+constexpr std::array<std::string_view, 26> kControls{
+    "A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down",
+    "LLeft", "LDown", "RLeft", "RDown", "LRight", "LUp", "RRight", "RUp", "LeftDeadzone", "RightDeadzone"};
+
 }  // namespace
 
+Result<InputConfig> ReadInputConfig(std::istream& input) {
+    InputConfig config;
+    std::array<bool, kControls.size()> seen{};
+    std::size_t number = 0;
+    std::string line;
+    while (std::getline(input, line)) {
+        ++number;
+        std::istringstream row(line.substr(0, line.find('#')));
+        std::string name, value, extra;
+        if (!(row >> name)) continue;
+        const auto it = std::ranges::find(kControls, name);
+        const auto slot = static_cast<std::size_t>(it - kControls.begin());
+        if (it == kControls.end() || seen[slot] || !(row >> value) || row >> extra)
+            return Failf(Errc::kInvalidArgument, "controls line {} needs a unique control and one value", number);
+        seen[slot] = true;
+        const auto decimal = [](std::string_view text) {
+            int n = -1;
+            const auto end = text.data() + text.size();
+            const auto [ptr, ec] = std::from_chars(text.data(), end, n);
+            return ec == std::errc{} && ptr == end ? n : -1;
+        };
+        if (slot >= config.keys.size()) {
+            const int dead = decimal(value);
+            if (dead < 0 || dead >= 32767)
+                return Failf(Errc::kInvalidArgument, "controls line {} needs a deadzone in [0,32766]", number);
+            config.deadzones[slot - config.keys.size()] = dead;
+            continue;
+        }
+        constexpr std::pair<std::string_view, int> named[]{
+            {"None", 0}, {"Enter", 13}, {"Backspace", 8}, {"Space", 32}, {"Tab", 9},
+            {"Left", 37}, {"Up", 38}, {"Right", 39}, {"Down", 40}};
+        int key = -1;
+        if (value.size() == 1 && ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= '0' && value[0] <= '9')))
+            key = value[0];
+        else if (value.starts_with("VK")) key = decimal(std::string_view(value).substr(2));
+        else for (const auto& [label, code] : named) if (label == value) key = code;
+        if (key < 0 || key > 254 || (!key && value != "None"))
+            return Failf(Errc::kInvalidArgument, "controls line {} has invalid key '{}'", number, value);
+        config.keys[slot] = static_cast<std::uint8_t>(key);
+    }
+    if (input.bad() || !std::ranges::any_of(seen, [](bool set) { return set; }))
+        return Fail(Errc::kInvalidArgument, "empty or unreadable controls file");
+    return config;
+}
+
 Result<std::vector<ScriptedInput>> ReadInputScript(std::istream& input) {
-    constexpr std::array<std::string_view, 16> buttons{
-        "A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down"};
+    constexpr auto buttons = std::span(kControls).first<16>();
     std::vector<ScriptedInput> script;
     std::string line;
     std::size_t number = 0;
@@ -2798,6 +2853,7 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
     const auto format = view.format ? view.format : texture.format;
     const auto& sampler = binding.sampler;
     const auto bc1 = [](auto f) { return f == kBc1RgbaUnorm || f == kBc1RgbaSrgb; };
+    const auto bc3 = [](auto f) { return f == kBc3Unorm || f == kBc3Srgb; };
     const auto bc7 = [](auto f) { return f == kBc7Unorm || f == kBc7Srgb; };
     const bool depth = texture.format == kDepth24Stencil8Format && format == texture.format;
     const bool raw_depth = depth && target == kTexture2D && view.layers == 1 && !sampler.compare_mode;
@@ -2807,7 +2863,8 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
     const bool cube = target == kTextureCube && view.layers == 6 && texture.extent.width == texture.extent.height;
     const bool color = (cube || target == kTexture2DArray || (target == kTexture2D && view.layers == 1)) && !sampler.compare_mode &&
         (CompatibleColorView(texture.format, format) || (format == texture.format && CompressedBytes(format)) ||
-         (bc1(texture.format) && bc1(format)) || (bc7(texture.format) && bc7(format)));
+         (bc1(texture.format) && bc1(format)) || (bc3(texture.format) && bc3(format)) ||
+         (bc7(texture.format) && bc7(format)));
     if ((!raw_depth && !shadow && !color) || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
         !view.layers || !view.levels || view.depth_stencil_mode || sampler.reduction) {
         return Failf(Errc::kUnsupported, "sampled slot {} has unsupported format {:#x}, view {:#x}, target {:#x}, "
@@ -4547,6 +4604,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     pixels_ = *result;
     ++frames_;
+    if (stats_output_) RecordPresent();
     window.next_texture = (window.active_texture + 1) % window.textures.size();
     window.acquired = false;
     window.acquiring_queue = 0;
@@ -4557,7 +4615,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
             last_window_retired_ = false;
         }
         last_window_ = window.id;
-        pad = renderer_->PollWindow();
+        pad = renderer_->PollWindow(input_config_);
         if (!pad) return BIWA_NSO_WINDOW_CLOSED;
     }
     if (!script_.empty()) {
@@ -4575,6 +4633,39 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
     }
     matched_frame_ = stop_hash_ && renderer_->LastDumpMatches(*stop_hash_);
     return matched_frame_ || frames_ == frame_limit_ ? BIWA_NSO_WINDOW_CLOSED : BIWA_NSO_OK;
+}
+
+void NvnFrame::RecordPresent() {
+    const auto now = std::chrono::steady_clock::now();
+    if (frames_ > 1) {
+        const auto ms = std::chrono::duration<double, std::milli>(now - last_present_).count();
+        intervals_ms_.push_back(static_cast<float>(ms));
+        interval_ms_ += ms;
+        elapsed_ms_ += ms;
+    }
+    last_present_ = now;
+    if (interval_ms_ >= 1000) {
+        WriteStats(false);
+        previous_stats_ = renderer_->render_stats();
+        interval_start_ = intervals_ms_.size();
+        interval_ms_ = 0;
+    }
+}
+
+void NvnFrame::WriteSummary() const {
+    if (stats_output_) WriteStats(true);
+}
+
+void NvnFrame::WriteStats(bool summary) const {
+    const auto stats = renderer_ ? renderer_->render_stats() : RenderStats{};
+    const auto base = summary ? RenderStats{} : previous_stats_;
+    const auto samples = std::span(intervals_ms_).subspan(summary ? 0 : interval_start_);
+    const double ms = summary ? elapsed_ms_ : interval_ms_;
+    *stats_output_ << std::format("Stats {} frame={} fps={:.2f} p99_ms={:.2f} passes={} barriers={} "
+                                  "pipelines={} pipeline_ms={:.2f}\n",
+                                  summary ? "summary" : "interval", frames_, ms ? 1000 * samples.size() / ms : 0.,
+                                  FrameP99(samples), stats.passes - base.passes, stats.barriers - base.barriers,
+                                  stats.pipelines - base.pipelines, stats.pipeline_ms - base.pipeline_ms);
 }
 
 BiwaNsoResult NvnFrame::Stop(std::string_view operation, std::string_view reason) {

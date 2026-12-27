@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "audio_renderer.h"
+#include "biwa/runtime/boot.h"
 #include "biwa/runtime/memory.h"
 
 namespace {
@@ -150,6 +151,17 @@ bool CheckMixer() {
     if (!memory.Write(kSamples, data)) return false;
     constexpr std::array<std::uint32_t, 13> words{48000, 240, 4, 0, 1, 1, 1, 0, 1, 0, 0, 0, kRev15};
     const auto start = AudioClock::time_point{} + 1s;
+    AudioOutputStats stats;
+    EndpointMonitor endpoint;
+    endpoint.Callback(stats, start, 0);
+    endpoint.Filled();
+    endpoint.Callback(stats, start + 10ms, 240);
+    endpoint.Callback(stats, start + 42ms, 0);
+    endpoint.Callback(stats, start + 52ms, 0);
+    if (stats.callbacks != 4 || stats.underruns != 1 || stats.max_gap_ms != 32) return false;
+    endpoint.Filled();
+    endpoint.Callback(stats, start + 62ms, 0);
+    if (stats.underruns != 2) return false;
     AudioMixer mixer;
     auto pcm = std::make_shared<HeadlessAudioRenderer>(*AudioRendererConfig::Parse(words));
     auto adpcm = std::make_shared<HeadlessAudioRenderer>(pcm->config);

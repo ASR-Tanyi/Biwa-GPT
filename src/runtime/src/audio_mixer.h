@@ -18,6 +18,17 @@ using AudioBlock = std::array<float, 240 * 2>;
 using PcmBlock = std::array<std::int16_t, 240 * 2>;
 class HeadlessAudioRenderer;
 class AudioDevice;
+struct AudioOutputStats;
+
+// Count one drain per refill, excluding startup and repeated empty callbacks.
+class EndpointMonitor {
+   public:
+    void Callback(AudioOutputStats& stats, AudioClock::time_point now, unsigned padding);
+    void Filled() { armed_ = true; }
+   private:
+    AudioClock::time_point last_{};
+    bool armed_ = false;
+};
 
 void Downmix(float* stereo, std::span<const float> channels, float gain);
 PcmBlock Quantize(const AudioBlock& block, float volume);
@@ -48,7 +59,7 @@ class AudioMixer {
     AudioMixer();
     ~AudioMixer();
     bool Open(const std::filesystem::path& path, bool playback);
-    bool Finish();
+    bool Finish(AudioOutputStats* stats = nullptr);
     void Advance(AudioClock::time_point now);
     AudioClock::time_point Next() const { return next_; }
     std::vector<std::weak_ptr<HeadlessAudioRenderer>> renderers;

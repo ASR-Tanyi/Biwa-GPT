@@ -1759,6 +1759,8 @@ bool TestCache(const std::filesystem::path& directory) {
             if (!rendered || !*rendered || (*rendered)->center != color) return false;
         }
         if (frame->cache_stats().buffer_bytes_reused != sizeof(triangle)) return false;
+        const auto counts = frame->render_stats();
+        if (counts.passes != 3 || !counts.barriers || !counts.pipelines || counts.pipeline_ms < 0) return false;
     }
     std::filesystem::remove_all(root);
     return true;
@@ -2408,6 +2410,22 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Sampling the packaged BC3 mip lost its block data or alpha\n";
         return false;
     }
+    // Green endpoint 32/63 distinguishes a linear BC3 mip from its sRGB view.
+    constexpr std::array bc3_mid{UINT64_C(0x8080), UINT64_C(0x04000400)};
+    if (!call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 512 + 48, bc3_mid.data(), sizeof(bc3_mid)) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x44}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTextureViewSetFormat", {view, 0x44}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels() || std::abs(nvn.pixels()->center[1] - 130) > 1 ||
+        nvn.pixels()->center[3] != 128 || !call("nvnTextureViewSetFormat", {view, 0x48}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels() || std::abs(nvn.pixels()->center[1] - 57) > 1 ||
+        nvn.pixels()->center[3] != 128) {
+        std::cerr << "BC3 linear and sRGB views must preserve alpha and convert green\n";
+        return false;
+    }
     // The RG8 base mip occupies two GOBs. Fill the next GOB with RG texels to verify mip selection.
     std::array<std::array<std::uint8_t, 2>, 256> rg;
     rg.fill({73, 151});
@@ -2426,6 +2444,17 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             }
         }
         std::cerr << '\n';
+        return false;
+    }
+    // A negative R clamps to zero on the UNORM target, while +127 is full green.
+    rg.fill({192, 127});
+    if (!call("nvnTextureFinalize", {packaged}) ||
+        !Write(&memory, packaged_storage + 1024, rg.data(), sizeof(rg)) ||
+        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x0e}) ||
+        !call("nvnTextureInitialize", {packaged, texture_builder}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, packaged, view}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) {
+        std::cerr << "Unexpected RG8 SNORM mip sample\n";
         return false;
     }
     // Mode 6 with identical endpoints gives RGBA (129, 65, 33, 255) in each 4x4 block.
@@ -3270,6 +3299,24 @@ bool TestPlayer() {
     if (dead.buttons || std::ranges::any_of(dead.sticks, [](int value) { return value != 0; }) ||
         !(full.buttons & (1u << 9)) || full.sticks[0] != 32767 || full.sticks[1] != -32767 ||
         full.sticks[2] != 32767 || full.sticks[3] != -32767) return false;
+    std::istringstream controls("A Space # override K\nLeft None\nLUp VK38\nLeftDeadzone 0\nRightDeadzone 32766\n");
+    const auto config = ReadInputConfig(controls);
+    if (!config) return false;
+    const auto remapped = MapPlayerInput(true, {0, 0, 0, {123, 0, -32767, 32766}},
+                                         [](int key) { return key == 32 || key == 38; }, *config);
+    if (!(remapped.buttons & 1) || remapped.sticks[0] != 123 || remapped.sticks[1] != 32767 ||
+        remapped.sticks[2] != -32767 || remapped.sticks[3] || MapPlayerInput(true, {}, down, *config).buttons) return false;
+    for (const auto text : {"", "Z Space", "A VK256", "A VK0", "B A\nB B", "X 1 2", "RUp",
+                            "RightDeadzone -1", "LeftDeadzone 32767", "LeftDeadzone 20x"}) {
+        std::istringstream invalid(text);
+        if (ReadInputConfig(invalid)) return false;
+    }
+    std::array<float, 100> intervals{};
+    intervals.fill(16);
+    intervals[0] = 1000;
+    intervals[55] = 20;
+    if (FrameP99({}) != 0 || FrameP99(intervals) != 20 ||
+        FrameP99(std::span(intervals).first(99)) != 1000) return false;
     FramePacer pacer;
     constexpr auto period = biwa::runtime::kVsyncPeriod;
     const FramePacer::Time t{period};

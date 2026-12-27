@@ -417,9 +417,6 @@ Root Trace(const std::vector<Insn>& slice, std::size_t before, unsigned reg) {
     return root;
 }
 
-// The number of table entries the bounds check before slice[load] allows: a CMP with an
-// immediate of the index register (or of one it was copied or masked from), then a B.cond that
-// leaves the table code for larger indices.
 // The index of the last slice instruction before slice[before] that `match` accepts.
 template <class Match>
 std::optional<std::size_t> Last(const std::vector<Insn>& slice, std::size_t before, Match match) {
@@ -431,6 +428,28 @@ std::optional<std::size_t> Last(const std::vector<Insn>& slice, std::size_t befo
     return std::nullopt;
 }
 
+// A switch on the high bits of an unsigned byte needs no CMP. Require the
+// exact LDRB -> LSR definition chain in straight-line code. A signed load,
+// a wider source or a clobber cannot establish this bound.
+std::optional<std::uint64_t> ByteIndexBound(const std::vector<Insn>& slice, std::size_t load, unsigned index) {
+    const auto shift = Writer(slice, load, index);
+    if (!shift || index == 31) return std::nullopt;
+    const auto& lsr = slice[*shift];
+    if ((lsr.word & 0xffe0fc00) != 0x53007c00 || lsr.Rn() == 31) return std::nullopt;  // UBFM Wd, Wn, #n, #31
+    const auto bits = (lsr.word >> 16) & 31;
+    if (!bits || bits >= 8) return std::nullopt;
+    const auto source = Writer(slice, *shift, lsr.Rn());
+    if (!source || (slice[*source].word & 0xffc00000) != 0x39400000) return std::nullopt;  // LDRB (unsigned offset)
+    for (auto i = *source + 1; i < load; ++i) {
+        const auto& insn = slice[i];
+        if (Classify(insn.op, insn.word, insn.at).flow != Flow::kNext || insn.op == Op::BLR) return std::nullopt;
+    }
+    return 256u >> bits;
+}
+
+// The number of table entries the bounds check before slice[load] allows: a CMP with an
+// immediate of the index register (or of one it was copied or masked from), then a B.cond that
+// leaves the table code for larger indices.
 std::optional<std::uint64_t> Bound(const std::vector<Insn>& slice, std::size_t load, unsigned index) {
     const std::optional<std::size_t> b = Last(slice, load, [](const Insn& i) { return i.op == Op::B_cond; });
     if (!b) {
@@ -516,7 +535,8 @@ std::optional<JumpTable> MatchJumpTable(const Code& code, std::uint64_t at) {
         }
         const std::optional<std::uint64_t> table = Constant(slice, *load, ldr.Rn());
         const std::optional<std::uint64_t> base = Constant(slice, *add, base_reg);
-        const std::optional<std::uint64_t> count = Bound(slice, *load, ldr.Rm());
+        auto count = Bound(slice, *load, ldr.Rm());
+        if (!count) count = ByteIndexBound(slice, *load, ldr.Rm());
         if (!table || !base || !count || *count == 0 || *count > 0x10000) {
             continue;
         }

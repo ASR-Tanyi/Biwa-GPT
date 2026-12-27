@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -26,6 +27,8 @@
 namespace biwa::graphics {
 
 namespace vp9 { class Session; }
+
+Result<InputConfig> ReadInputConfig(std::istream& input);
 
 struct ScriptedInput {
     std::size_t frame;
@@ -60,6 +63,9 @@ class NvnFrame {
     CacheStats cache_stats() const { return renderer_ ? renderer_->cache_stats() : CacheStats{}; }
     void StopOnFrame(std::optional<Sha256Digest> hash) { stop_hash_ = hash; }
     bool matched_frame() const { return matched_frame_; }
+    void EnableStats(std::ostream& stream) { stats_output_ = &stream; }
+    void WriteSummary() const;
+    void SetInputConfig(const InputConfig& config) { input_config_ = config; }
     void SetPlayback(std::vector<ScriptedInput> script, std::size_t frame_limit);
     Status StartWindow(bool fastmem, std::stop_source close);
     void WaitForClose();
@@ -719,6 +725,7 @@ class NvnFrame {
     std::mutex mutex_;
     OptionalComputeCube optional_compute_cube_ = nullptr;
     bool zero_cube_uploaded_ = false;
+    InputConfig input_config_;
     std::vector<ScriptedInput> script_;
     std::size_t next_input_ = 0;
     std::size_t frame_limit_ = 0;
@@ -743,6 +750,14 @@ class NvnFrame {
     std::uint64_t next_handle_ = 1;
     std::map<std::uint64_t, Recording> recordings_;
     std::size_t frames_ = 0;
+    void RecordPresent();
+    void WriteStats(bool summary) const;
+    std::ostream* stats_output_ = nullptr;
+    std::chrono::steady_clock::time_point last_present_{};
+    std::vector<float> intervals_ms_;
+    std::size_t interval_start_ = 0;
+    double interval_ms_ = 0, elapsed_ms_ = 0;
+    RenderStats previous_stats_{};
     std::size_t defaulted_attributes_ = 0;
     std::size_t defaulted_draws_ = 0;
     std::size_t initialized_varyings_ = 0;

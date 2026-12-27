@@ -691,10 +691,10 @@ bool Ipc::StartAudio(const std::filesystem::path& path, bool playback) {
     return true;
 }
 
-bool Ipc::FinishAudio() {
+bool Ipc::FinishAudio(AudioOutputStats& stats) {
     audio_worker_ = {};
     audio.Advance(AudioClock::now());
-    return audio.Finish();
+    return audio.Finish(&stats);
 }
 
 Ipc::Session* Ipc::Find(std::uint32_t handle) {

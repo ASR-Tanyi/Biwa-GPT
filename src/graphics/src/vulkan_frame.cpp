@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <compare>
 #include <cmath>
 #include <cstring>
@@ -81,11 +82,13 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
         case FrameColorFormat::kR11G11B10Float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
         case FrameColorFormat::kR8Unorm: return VK_FORMAT_R8_UNORM;
         case FrameColorFormat::kRg8Unorm: return VK_FORMAT_R8G8_UNORM;
+        case FrameColorFormat::kRg8Snorm: return VK_FORMAT_R8G8_SNORM;
         case FrameColorFormat::kRgb565Unorm: return VK_FORMAT_B5G6R5_UNORM_PACK16;  // NVN puts red in bits 0–4.
         case FrameColorFormat::kR32Float: return VK_FORMAT_R32_SFLOAT;
         case FrameColorFormat::kRgba32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
         case FrameColorFormat::kBc1Unorm: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
         case FrameColorFormat::kBc1Srgb: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        case FrameColorFormat::kBc3Unorm: return VK_FORMAT_BC3_UNORM_BLOCK;
         case FrameColorFormat::kBc3Srgb: return VK_FORMAT_BC3_SRGB_BLOCK;
         case FrameColorFormat::kBc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
         case FrameColorFormat::kBc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
@@ -106,6 +109,7 @@ constexpr VkFormat ColorFormat(FrameColorFormat format) {
 constexpr std::array kMutableViewFormats{
     kColorFormats,
     std::array{VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK},
+    std::array{VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK},
     std::array{VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK},
 };
 
@@ -129,6 +133,7 @@ unsigned CompressedBytes(VkFormat format) {
         case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
         case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
         case VK_FORMAT_BC4_UNORM_BLOCK: return 8;
+        case VK_FORMAT_BC3_UNORM_BLOCK:
         case VK_FORMAT_BC3_SRGB_BLOCK:
         case VK_FORMAT_BC5_UNORM_BLOCK:
         case VK_FORMAT_BC5_SNORM_BLOCK:
@@ -140,7 +145,8 @@ unsigned CompressedBytes(VkFormat format) {
 
 unsigned ColorTexelBytes(VkFormat format) {
     if (format == VK_FORMAT_R8_UNORM) return 1;
-    if (format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_B5G6R5_UNORM_PACK16) return 2;
+    if (format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_R8G8_SNORM ||
+        format == VK_FORMAT_B5G6R5_UNORM_PACK16) return 2;
     return format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : 4;
 }
 
@@ -501,6 +507,15 @@ struct VulkanFrame::Impl {
     VkInstance instance = VK_NULL_HANDLE;
     DeviceChoice choice;
     CacheStats stats;
+    mutable RenderStats render_stats;
+    VkResult TimePipeline(auto create) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = create();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        ++render_stats.pipelines;
+        render_stats.pipeline_ms += std::chrono::duration<double, std::milli>(elapsed).count();
+        return result;
+    }
     std::optional<Sha256Digest> loaded_pipeline_digest;
     std::size_t snapshot_bytes = 0;
     std::optional<DiskCache> cache;
@@ -630,6 +645,10 @@ void VulkanFrame::SaveShader(const Sha256Digest& key, const MaxwellShader& shade
 
 bool VulkanFrame::LastDumpMatches(const Sha256Digest& hash) const {
     return impl_ && !impl_->previous_dump.empty() && Sha256Of(impl_->previous_dump) == hash;
+}
+
+RenderStats VulkanFrame::render_stats() const {
+    return impl_ ? impl_->render_stats : RenderStats{};
 }
 
 CacheStats VulkanFrame::cache_stats() const {
@@ -1469,6 +1488,7 @@ struct VulkanFrame::Impl::ComputeBatch {
                  VkPipelineStageFlags stages) const {
         const VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, source, destination,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, storage.buffer, Offset(address), size};
+        ++owner.render_stats.barriers;
         owner.vk.CmdPipelineBarrier(owner.commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             stages, 0, 0, nullptr, 1, &barrier, 0, nullptr);
     }
@@ -1654,7 +1674,9 @@ Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shar
             VK_SHADER_STAGE_COMPUTE_BIT, *module, "main", nullptr};
         const VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
                                                stage, pipeline.layout, VK_NULL_HANDLE, -1};
-        const auto result = vk.CreateComputePipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline.handle);
+        const auto result = TimePipeline([&] {
+            return vk.CreateComputePipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline.handle);
+        });
         vk.DestroyShaderModule(device, *module, nullptr);
         return VkCheck(result, "create Maxwell compute pipeline");
     }();
@@ -2584,7 +2606,9 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     info.pDynamicState = &dynamic;
     info.layout = layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    const auto result = vk.CreateGraphicsPipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline);
+    const auto result = TimePipeline([&] {
+        return vk.CreateGraphicsPipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline);
+    });
     vk.DestroyShaderModule(device, *frag, nullptr);
     vk.DestroyShaderModule(device, *vert, nullptr);
     BIWA_RETURN_IF_ERROR(VkCheck(result, "vkCreateGraphicsPipelines"));
@@ -2613,6 +2637,7 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
     render.pColorAttachments = target.view ? &attachment : nullptr;
     render.pDepthAttachment = depth;
     render.pStencilAttachment = depth;
+    ++render_stats.passes;
     vk.CmdBeginRendering(commands, &render);
 
     for (std::size_t i = 0; i < draws.size(); ++i) {
@@ -2706,6 +2731,7 @@ void VulkanFrame::Impl::ClearDepth(const FrameAttachment& target, const FrameDep
     render.layerCount = 1;
     render.pDepthAttachment = &attachment;
     render.pStencilAttachment = &attachment;
+    ++render_stats.passes;
     vk.CmdBeginRendering(commands, &render);
     VkClearAttachment value{};
     value.aspectMask = (clear.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
@@ -2730,6 +2756,7 @@ void VulkanFrame::Impl::Transition(VkImage target, VkImageLayout before, VkImage
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = target;
     barrier.subresourceRange = {aspect, 0, levels, 0, layers};
+    ++render_stats.barriers;
     vk.CmdPipelineBarrier(commands, before_stage, after_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
@@ -2771,6 +2798,7 @@ void VulkanFrame::Impl::CopyVertices(std::size_t vertex_bytes) const {
     ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ready.buffer = vertex_buffer.buffer;
     ready.size = copy.size;
+    ++render_stats.barriers;
     vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                           0, 0, nullptr, 1, &ready, 0, nullptr);
 }
@@ -2862,6 +2890,7 @@ void VulkanFrame::Impl::CopyToReadback(const ImageAllocation& image, std::span<c
     host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     host.buffer = readback.buffer;
     host.size = VK_WHOLE_SIZE;
+    ++render_stats.barriers;
     vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
                           0, nullptr, 1, &host, 0, nullptr);
 }
@@ -3385,8 +3414,9 @@ Result<VkPipeline> VulkanFrame::Impl::BlitPipeline(VkFormat format) {
     info.pDynamicState = &dynamic;
     info.layout = blit_pipeline_layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    auto created = VkCheck(vk.CreateGraphicsPipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline),
-                           "create shader blit pipeline");
+    auto created = VkCheck(TimePipeline([&] {
+        return vk.CreateGraphicsPipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline);
+    }), "create shader blit pipeline");
     vk.DestroyShaderModule(device, *fragment, nullptr);
     vk.DestroyShaderModule(device, *vertex, nullptr);
     BIWA_RETURN_IF_ERROR(created);
@@ -3476,6 +3506,7 @@ void VulkanFrame::Impl::RecordShaderBlit(const PreparedBlit& prepared, const Fra
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &color;
+    ++render_stats.passes;
     vk.CmdBeginRendering(commands, &rendering);
 
     const VkViewport viewport{static_cast<float>(dst.x), static_cast<float>(dst.y),
@@ -3661,6 +3692,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             const VkMemoryBarrier memory_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                                   VK_ACCESS_MEMORY_WRITE_BIT,
                                                   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+            ++render_stats.barriers;
             vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                   0, 1, &memory_barrier, 0, nullptr, 0, nullptr);
             continue;
@@ -3745,6 +3777,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 })) {
                 const VkMemoryBarrier storage{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                ++render_stats.barriers;
                 vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &storage, 0, nullptr, 0, nullptr);
             }
@@ -4106,7 +4139,7 @@ Status VulkanFrame::StartWindow(bool fastmem, std::stop_source close) {
 #endif
 }
 
-std::optional<BiwaPadState> VulkanFrame::PollWindow() const {
+std::optional<BiwaPadState> VulkanFrame::PollWindow([[maybe_unused]] const InputConfig& config) const {
 #ifdef _WIN32
     if (!impl_ || !impl_->displays.contains(impl_->last_display)) return std::nullopt;
     auto& display = impl_->displays.at(impl_->last_display);
@@ -4135,7 +4168,7 @@ std::optional<BiwaPadState> VulkanFrame::PollWindow() const {
         const bool down = display.keys[key].load();
         keyboard |= down;
         return down;
-    });
+    }, config);
     if (keyboard || !connected) display.xinput = false;
     else if (sample.buttons || std::ranges::any_of(sample.sticks, [](int axis) { return axis != 0; })) display.xinput = true;
     return sample;

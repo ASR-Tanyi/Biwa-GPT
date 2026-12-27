@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include "audio_renderer.h"
+#include "biwa/runtime/boot.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -70,9 +71,23 @@ void AudioOut::Mix(AudioBlock& block) {
     }
 }
 
+void EndpointMonitor::Callback(AudioOutputStats& stats, AudioClock::time_point now, unsigned padding) {
+    if (stats.callbacks++) {
+        const auto gap = std::chrono::duration<double, std::milli>(now - last_).count();
+        stats.max_gap_ms = std::max(stats.max_gap_ms, gap);
+    }
+    last_ = now;
+    if (armed_ && !padding) {
+        ++stats.underruns;
+        armed_ = false;
+    }
+}
+
 // COM interfaces and the audio client stay on a single thread. A slow or
 // disconnected endpoint cannot block guest IPC or the independent WAV sink.
 class AudioDevice {
+    // Only the producer writes dropped_blocks. Snapshot after both threads stop.
+    AudioOutputStats stats_;
 #ifdef _WIN32
     std::mutex mutex_;
     std::deque<PcmBlock> queue_;
@@ -87,32 +102,48 @@ class AudioDevice {
         IAudioRenderClient* render = nullptr;
         WAVEFORMATEX format{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
         UINT32 capacity = 0;
-        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
+        const auto ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        BYTE* silence = nullptr;
+        if (ready && SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
             SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint)) &&
             SUCCEEDED(
                 endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client))) &&
             SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+                                             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                          600000, 0, &format, nullptr)) &&
             SUCCEEDED(client->GetBufferSize(&capacity)) && capacity >= 240 &&
-            SUCCEEDED(client->GetService(IID_PPV_ARGS(&render))) && SUCCEEDED(client->Start())) {
-            while (!stop.stop_requested()) {
+            SUCCEEDED(client->SetEventHandle(ready)) && SUCCEEDED(client->GetService(IID_PPV_ARGS(&render))) &&
+            SUCCEEDED(render->GetBuffer(std::min(capacity, 960u), &silence)) &&
+            SUCCEEDED(render->ReleaseBuffer(std::min(capacity, 960u), AUDCLNT_BUFFERFLAGS_SILENT)) &&
+            SUCCEEDED(client->Start())) {
+            stats_.started = true;
+            EndpointMonitor monitor;
+            bool connected = true;
+            while (connected && !stop.stop_requested()) {
+                const auto event = WaitForSingleObject(ready, 50);
+                if (event == WAIT_TIMEOUT) continue;
                 UINT32 padding = 0;
-                if (FAILED(client->GetCurrentPadding(&padding))) break;
-                if (padding + 240 <= capacity) {
-                    std::unique_lock lock(mutex_);
-                    if (!queue_.empty()) {
-                        auto block = queue_.front();
+                if (event != WAIT_OBJECT_0 || FAILED(client->GetCurrentPadding(&padding))) break;
+                monitor.Callback(stats_, AudioClock::now(), padding);
+                while (padding + 240 <= capacity) {
+                    PcmBlock block;
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (queue_.empty()) break;
+                        block = queue_.front();
                         queue_.pop_front();
-                        lock.unlock();
-                        BYTE* data = nullptr;
-                        if (FAILED(render->GetBuffer(240, &data))) break;
-                        std::memcpy(data, block.data(), sizeof(block));
-                        if (FAILED(render->ReleaseBuffer(240, 0))) break;
-                        continue;
                     }
+                    BYTE* data = nullptr;
+                    connected = SUCCEEDED(render->GetBuffer(240, &data));
+                    if (!connected) break;
+                    std::memcpy(data, block.data(), sizeof(block));
+                    connected = SUCCEEDED(render->ReleaseBuffer(240, 0));
+                    if (!connected) break;
+                    monitor.Filled();
+                    ++stats_.blocks;
+                    padding += 240;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             client->Stop();
         }
@@ -121,14 +152,24 @@ class AudioDevice {
         if (client) client->Release();
         if (endpoint) endpoint->Release();
         if (enumerator) enumerator->Release();
+        if (ready) CloseHandle(ready);
         CoUninitialize();
     }};
 #endif
    public:
+    AudioOutputStats Stop() {
+#ifdef _WIN32
+        worker_ = {};
+#endif
+        return stats_;
+    }
     void Push([[maybe_unused]] const PcmBlock& pcm) {
 #ifdef _WIN32
         std::lock_guard lock(mutex_);
-        if (queue_.size() == 20) queue_.pop_front();
+        if (queue_.size() == 20) {
+            queue_.pop_front();
+            ++stats_.dropped_blocks;
+        }
         queue_.push_back(pcm);
 #endif
     }
@@ -167,7 +208,8 @@ bool AudioMixer::Open(const std::filesystem::path& path, bool playback) {
     return bool(wav_);
 }
 
-bool AudioMixer::Finish() {
+bool AudioMixer::Finish(AudioOutputStats* stats) {
+    if (stats) *stats = device_ ? device_->Stop() : AudioOutputStats{};
     device_.reset();
     if (!wav_.is_open()) return true;
     Header();

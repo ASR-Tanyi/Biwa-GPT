@@ -101,6 +101,20 @@ The window samples the keyboard and first connected XInput controller together a
 
 Keyboard stick directions above are listed in up, left, down, right order. Home, Capture, motion and physical rumble are unmapped. XInput uses per-axis inner deadzones of 7849 for the left stick and 8689 for the right. The remaining travel maps to ±32767 with positive Y up. A trigger becomes a digital press above 30. The first connected pad and keyboard can be used together.
 
+Pass `--controls controls.txt` to override selected defaults. Write one case-sensitive control and value per line. Blank lines and comments beginning with `#` are allowed. Each control can appear once.
+
+```text
+A Space
+B J
+Plus Enter
+LUp W
+RDown VK98
+LeftDeadzone 6000
+RightDeadzone 9000
+```
+
+Buttons use the same names as input scripts. Stick controls are `LLeft`, `LRight`, `LUp`, `LDown` and the corresponding `RLeft`, `RRight`, `RUp`, `RDown`. Choose an uppercase letter, digit, `Enter`, `Backspace`, `Space`, `Tab`, `Left`, `Up`, `Right`, `Down`, or a decimal Windows virtual key such as `VK98` (numpad 2). `None` disables a keyboard binding. Deadzones range from 0 through 32766. Scripted input still overrides physical controls.
+
 The Win32 message loop clears held keys on focus loss. Losing focus or minimizing sends neutral input at the next presentation. Short presses between frames can be missed. Closing the window signals the runtime to stop, wakes parked guest threads and waits for running host operations to finish. Only saves committed by the guest persist with a normal save directory.
 
 #### Windows hardware check
@@ -110,9 +124,13 @@ Use the Windows x64 dev kit, a Vulkan 1.3 driver, CMake 3.28 or later, Ninja and
 ```powershell
 .\biwa.exe prepare --exefs "D:\Dumps\EOW\ExeFS" --out .\eow-input
 .\biwa.exe build --port .\ports\retail\echoes-of-wisdom --workspace .\eow-input --out .\eow-play
-.\eow-play\echoes-of-wisdom.exe --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\checked.log
-.\eow-play\echoes-of-wisdom.exe --fastmem --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\fastmem.log
+.\eow-play\echoes-of-wisdom.exe --stats --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\checked.log
+.\eow-play\echoes-of-wisdom.exe --fastmem --stats --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\fastmem.log
 ```
+
+`--stats` writes a line after each second of presentations and a whole-run summary at exit. FPS and nearest-rank P99 use host time between completed guest presents, including pacing and optional readback. The first present has no interval. Passes count Vulkan dynamic rendering scopes and barriers count pipeline barrier commands. Pipeline time is cumulative CPU time inside Vulkan graphics and compute pipeline creation calls. Use a run without frame dumps to measure interactive performance.
+
+The WASAPI summary counts endpoint event callbacks, the longest gap between callbacks, 5 ms blocks submitted, and blocks dropped when the host queue filled. An underrun is an observed empty endpoint after a successful refill. Repeated empty callbacks count once until the next refill. This estimate can miss short gaps. Offscreen runs report `bypassed`.
 
 1. Run Checked first and close it before starting Fastmem. The window title updates once per second with the number of Vulkan presents accepted per second, their mean interval in milliseconds, the last active input source and the memory mode. The default interval uses FIFO VSync with a 60 Hz target. Guest intervals 2 through 5 pace against multiples of the 60 Hz period. Interval 0 disables software pacing and requests immediate presentation, falling back to mailbox or FIFO when required by the display. Offscreen runs do not wait for a display interval. The title cannot measure physical scanout or GPU execution time.
 2. Check the upright room and doorway colors. Resize wider and taller than 16:9. Expect centered black bars, no stretching or gamma shifts. Minimize, restore and try a second monitor or refresh rate.
@@ -446,3 +464,21 @@ Paired Checked and Fastmem profiles from the title and saved reload supplied 96 
 | `296a159` | Reused | 88,778,666 | 42 / 0 | 164.7 s |
 
 The optimized runs reused 245,366,784 bytes of full image uploads with zero image bytes hashed. The renderer retains up to 16 MiB of upload snapshots, then uses per-slice digests for overflow. GPU writes and partial uploads invalidate prior snapshots. Immutable packaged textures use the initialized Vulkan mip and layer directly. The warm run accepted 32 bytes of pipeline data, just the Vulkan header on this driver. Single-run timing differences include scheduling and shader translation, so they cannot isolate the benefit of driver pipeline caching.
+
+### Extended Suthorn Ruins replay and profiles
+
+Use the same opening save, copied into a disposable directory. The shipped script selects the first slot, waits for loading, opens Key Items and System, presses Minus, and moves north onto the descending platform. A frame limit of 2320 ends on the lower landing after the second menu visit. The optional tail through 2600 adds a bomb throw, sword inputs and movement. To compare memory modes, make a second copy of the original save, choose a new profile and frame directory, and add `--fastmem`.
+
+```sh
+./eow-play/echoes-of-wisdom --offscreen --strict-ipc --stats --romfs /path/to/romfs.bin \
+    --save-dir ./save-copy --cache-dir ./local-cache --profile-fallback ./ruins.profile \
+    --input-script ./ports/retail/echoes-of-wisdom/ruins.txt --frame-limit 2320 --dump-frames ./ruins-frames
+```
+
+On Lavapipe the two menus and platform descent were visible in both modes. Minus did not open a visible map in this part of the game. Check the images because loading time varies. The Checked replay reached 2320 with synchronization validation enabled and all 147 shader records reused. The original save directory stayed unchanged.
+
+The saved title and gameplay profiles supplied 432 additional entries. The fresh opening and corridor supplied 208 more. The lifter also recognizes an unsigned byte shifted right to index a jump table. On the same host the sampled Fastmem title benchmark above fell from 95,708,380 interpreted instructions at `5dc119c` to 39,963,684 at `036cb2b`, with 42 shader hits and a byte-identical image at 295. The earlier warm baseline was 88,778,666. Fresh Fastmem through 2150 fell from 636,273,194 to 284,022,848. The 3D opening at baseline present 550 matched a separate optimized run at 337 using `--stop-on-frame 23a2ee8470a77631fd55bfe1478c91d221fd25e673d704560a1bb035092eff2c`. These runs shared the host with other replays. Use instruction counts and image matches for comparison, leaving wall-clock performance for isolated runs.
+
+The lower corridor exposed a missing `CMLT V0.4S, V0.4S, #0` lowering after the bomb exploded at present 2471. At `cb846cd` both Checked and Fastmem completed the 2600-present route with 188 shader hits each, unchanged saves and clean Checked synchronization validation. Fourteen sampled title and loading images matched byte for byte. Animated effects differed slightly between modes. Both showed the explosion, jump prompt and movement past the obstacle to the stairs.
+
+An isolated warm Fastmem repeat of the saved title benchmark at `cb846cd` matched present 295 with 38,553,049 interpreted instructions and 42 shader hits. With `--stats` and frame dumping enabled, Lavapipe recorded 1,650 rendering scopes, 18,936 barriers and 40 pipeline creations totaling 1,258.3 ms. P99 was 2,384.17 ms between guest presentations. These software-rendering measurements exercise the counters. Measure windowed performance and WASAPI callbacks separately on the target PC.

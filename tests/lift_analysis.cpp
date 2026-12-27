@@ -84,6 +84,29 @@ bool CheckChunkEmission() {
     return true;
 }
 
+bool CheckByteSwitch() {
+    // LDRB W1,[X0]; LSR W2,W1,#6; ADR X3,table; ADR X4,cases;
+    // LDRB W5,[X3,X2]; ADD X4,X4,X5,LSL #2; BR X4.
+    const auto check = [](std::uint32_t load, std::uint32_t shift, std::uint32_t table, bool expected) {
+        const std::array words{load, shift, 0x10000103u, 0x10000084u, 0x38626865u, 0x8b050884u,
+                               0xd61f0080u, kRet, kRet, kRet, table};
+        auto module = MakeText(words);
+        module.text.end = 40;
+        module.fdes = {{.begin = 0, .size = 40}};
+        const auto analysis = Analyze(module, {{.address = 0}});
+        const auto& tables = analysis.functions.at(0).jump_tables;
+        if (!expected) return tables.empty();
+        return tables.size() == 1 && tables.front().count == 4 &&
+               tables.front().targets == std::vector<std::uint64_t>{28, 32, 36};
+    };
+    return check(0x39400001, 0x53067c22, 0x01020100, true) &&
+           check(0x39c00001, 0x53067c22, 0x01020100, false) &&  // LDRSB
+           check(0x79400001, 0x53067c22, 0x01020100, false) &&  // LDRH
+           check(0x39400001, 0x53067c62, 0x01020100, false) &&  // Unrelated source
+           check(0x39400001, 0x53057c22, 0x01020100, false) &&  // Truncated table
+           check(0x39400001, 0x53067c22, 0xff020100, false);    // Invalid target
+}
+
 bool CheckHintsAndPatches() {
     // The data's bytes decode as RET. A hinted BR reaches across that data.
     const auto module = MakeText(std::array<std::uint32_t, 3>{0xd61f0000, kRet, kRet});
@@ -149,7 +172,7 @@ bool CheckUnsupportedFallback() {
 int main() {
     constexpr std::uint32_t adrp_x0 = 0x90000000;
     constexpr std::uint32_t add_x0 = 0x91040001;  // ADD X1, X0, #0x100
-    return CheckReturnAddress() && CheckChunkEmission() && CheckHintsAndPatches() && CheckLibnxText() &&
+    return CheckByteSwitch() && CheckReturnAddress() && CheckChunkEmission() && CheckHintsAndPatches() && CheckLibnxText() &&
            CheckUnsupportedFallback() &&
            CheckAddress({adrp_x0, add_x0, kRet}, 0x100, true) &&
            CheckAddress({adrp_x0, 0xd2800000, add_x0, kRet}, 0x100, false) &&  // MOVZ X0

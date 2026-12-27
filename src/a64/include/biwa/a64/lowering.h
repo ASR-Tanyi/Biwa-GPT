@@ -1620,6 +1620,28 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             WriteVector(b, d, q, result);
             return Lowered::kDone;
         }
+        case Op::CMLT_2:
+        case Op::CMGE_zero_2:
+        case Op::CMLE_2:
+        case Op::CMGT_zero_2: {
+            const auto size = (word >> 22) & 3;
+            if (!q && size == 3) return Lowered::kUndefined;
+            // An unsigned lane at or above its sign bit is negative. Build a
+            // full mask per lane before clearing the upper half of a D result.
+            const auto value = b.ReadV(n);
+            const auto sign = b.Const(UINT64_C(1) << ((8u << size) - 1));
+            const auto threshold = b.Call(BIWA_SEM(sem_vector_dup), sign, size);
+            auto mask = b.Call(BIWA_SEM(sem_vector_cmhs), value, threshold, size);
+            if (op == Op::CMLE_2 || op == Op::CMGT_zero_2) {
+                const auto zero = b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u);
+                const auto equal = b.Call(BIWA_SEM(sem_vector_cmeq), value, zero, size);
+                mask = b.Call(BIWA_SEM(sem_vector_logic), SEM_VORR, mask, equal, zero);
+            }
+            if (op == Op::CMGE_zero_2 || op == Op::CMGT_zero_2)
+                mask = b.Call(BIWA_SEM(sem_vector_not), mask);
+            WriteVector(b, d, q, mask);
+            return Lowered::kDone;
+        }
         case Op::CMHS_2:
         case Op::CMEQ_reg_2:
         case Op::CMEQ_zero_2: {

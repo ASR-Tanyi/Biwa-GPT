@@ -49,7 +49,9 @@ def vector_words(rng):
                 d, n = code_registers(rng, sample)
                 m = d if sample in (0, 2) else rng.randrange(32)
                 yield 0x0E208400 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
-                yield 0x0E209800 | (q << 30) | (size << 22) | (n << 5) | d
+                # CMEQ, CMLT, CMGE, CMLE and CMGT against zero across all lane widths.
+                for form in (0x0E209800, 0x0E20A800, 0x2E208800, 0x2E209800, 0x0E208800):
+                    yield form | (q << 30) | (size << 22) | (n << 5) | d
                 compare = n if sample in (1, 3) else m
                 yield 0x2E208C00 | (q << 30) | (size << 22) | (compare << 16) | (n << 5) | d
                 if size < 3:
@@ -324,6 +326,7 @@ def fp_words(rng):
             yield 0x2EA1D800 | (q << 30) | (dbl << 22) | (n << 5) | d
     yield from (0xD53B4402, 0xD53B4422, 0xD51B4402, 0xD51B4422)  # MRS/MSR FPCR and FPSR.
 
+    yield 0x4EA0A800  # CMLT V0.4S, V0.4S, #0 with an aliased source
     yield 0x2EA1F400  # FMINP V0.2S, V0.2S, V1.2S
 
     # Indexed FP multiply and accumulate. The selected element may be in the upper half

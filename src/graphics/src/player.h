@@ -5,7 +5,10 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <span>
+#include <vector>
 
+#include "biwa/graphics/frame.h"
 #include "biwa/runtime/display.h"
 #include "biwa/runtime/module.h"
 
@@ -39,6 +42,15 @@ struct FramePacer {
     }
 };
 
+// Nearest rank, including stalls. The first present has no previous frame.
+inline double FrameP99(std::span<const float> times) {
+    if (times.empty()) return 0;
+    std::vector<float> samples(times.begin(), times.end());
+    const auto rank = samples.end() - 1 - static_cast<std::ptrdiff_t>(samples.size() / 100);
+    std::nth_element(samples.begin(), rank, samples.end());
+    return *rank;
+}
+
 struct PlayerInput {
     std::uint16_t buttons = 0;  // XInput button mask
     std::uint8_t left_trigger = 0, right_trigger = 0;
@@ -54,27 +66,23 @@ inline void AddStickButtons(BiwaPadState& pad) {
     }
 }
 
-inline BiwaPadState MapPlayerInput(bool focused, const PlayerInput& input, auto down) {
+inline BiwaPadState MapPlayerInput(bool focused, const PlayerInput& input, auto down, const InputConfig& config = {}) {
     BiwaPadState pad{};
     if (!focused) return pad;
     // Npad order: A B X Y LS RS L R ZL ZR + - Left Up Right Down.
-    // Preserve face-button positions. Virtual keys 13/8 are Enter/Backspace,
-    // and 37 through 40 are the cursor keys.
-    constexpr std::array<int, 16> keys{'K','J','I','U','F','H','Q','E','Z','C',13,8,37,38,39,40};
+    const auto held = [&](unsigned slot) { return config.keys[slot] && down(config.keys[slot]); };
     constexpr std::array<unsigned, 16> masks{
         0x2000, 0x1000, 0x8000, 0x4000, 0x40, 0x80, 0x100, 0x200, 0, 0, 0x10, 0x20, 4, 1, 8, 2};
-    for (unsigned i = 0; i < keys.size(); ++i) {
-        if ((input.buttons & masks[i]) || down(keys[i])) pad.buttons |= 1u << i;
+    for (unsigned i = 0; i < masks.size(); ++i) {
+        if ((input.buttons & masks[i]) || held(i)) pad.buttons |= 1u << i;
     }
     if (input.left_trigger > 30) pad.buttons |= 1u << 8;
     if (input.right_trigger > 30) pad.buttons |= 1u << 9;
-    // WASD and numeric keypad 4/2/6/8.
-    constexpr std::array<int, 4> negative{'A', 'S', 100, 98}, positive{'D', 'W', 102, 104};
     for (unsigned i = 0; i < 4; ++i) {
         const int raw = std::clamp(input.sticks[i], -32767, 32767);
-        const int dead = i < 2 ? 7849 : 8689;
+        const int dead = std::clamp(config.deadzones[i / 2], 0, 32766);
         const int analog = (std::max(0, raw - dead) - std::max(0, -raw - dead)) * 32767 / (32767 - dead);
-        const bool low = down(negative[i]), high = down(positive[i]);
+        const bool low = held(16 + i), high = held(20 + i);
         const int value = (low || high) ? (int(high) - int(low)) * 32767 : analog;
         pad.sticks[i] = value;
     }

@@ -27,7 +27,7 @@ enum class FramePipeline { kClearOnly, kPositionColor, kProgrammable };
 enum class FrameColorFormat { kRgba8, kRgba8Srgb, kR11G11B10Float, kR8Unorm, kR32Float, kRgba32Float,
                               kBc1Unorm, kBc1Srgb, kBc4Unorm, kBc5Unorm, kBc5Snorm, kBc7Srgb, kBc3Srgb, kRg8Unorm,
                               kBc7Unorm, kRgb565Unorm, kAstc4x4Unorm, kAstc4x4Srgb, kAstc6x5Srgb, kAstc6x6Srgb,
-                              kAstc8x6Srgb, kAstc8x8Srgb, kAstc10x10Srgb, kAstc12x12Srgb };
+                              kAstc8x6Srgb, kAstc8x8Srgb, kAstc10x10Srgb, kAstc12x12Srgb, kBc3Unorm, kRg8Snorm };
 struct FrameExtent {
     std::uint32_t width = 64;
     std::uint32_t height = 64;
@@ -318,6 +318,18 @@ struct FrameDispatch {
 
 using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier, FrameDispatch>;
 
+struct InputConfig {
+    // Npad buttons followed by negative and positive LX, LY, RX, RY keys.
+    std::array<std::uint8_t, 24> keys{'K','J','I','U','F','H','Q','E','Z','C',13,8,37,38,39,40,
+                                      'A','S',100,98,'D','W',102,104};
+    std::array<int, 2> deadzones{7849, 8689};
+};
+
+struct RenderStats {
+    std::uint64_t passes = 0, barriers = 0, pipelines = 0;
+    double pipeline_ms = 0;
+};
+
 struct CacheStats {
     std::uint64_t shader_hits = 0, shader_misses = 0, write_errors = 0;
     std::uint64_t image_bytes_reused = 0, buffer_bytes_reused = 0;
@@ -342,6 +354,7 @@ class VulkanFrame {
     std::optional<MaxwellShader> LoadShader(const Sha256Digest& key);
     void SaveShader(const Sha256Digest& key, const MaxwellShader& shader);
     CacheStats cache_stats() const;
+    RenderStats render_stats() const;
     bool LastDumpMatches(const Sha256Digest& hash) const;
 
     // Clears the target and waits for the rendering work. Returns a sampled pixel
@@ -369,7 +382,7 @@ class VulkanFrame {
     void ReleaseWindow(std::uint64_t window);
     Status StartWindow(bool fastmem, std::stop_source close);
     // A closed window returns nullopt. An unfocused window returns a neutral pad.
-    [[nodiscard]] std::optional<BiwaPadState> PollWindow() const;
+    [[nodiscard]] std::optional<BiwaPadState> PollWindow(const InputConfig& config = {}) const;
     void WaitForClose();
 
    private:

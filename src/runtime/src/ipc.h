@@ -93,7 +93,7 @@ struct IpcCall {
 class Ipc {
    public:
     bool StartAudio(const std::filesystem::path& path, bool playback);
-    bool FinishAudio();
+    bool FinishAudio(AudioOutputStats& stats);
     struct Connection {
         std::uint32_t result;
         std::uint32_t handle = 0;

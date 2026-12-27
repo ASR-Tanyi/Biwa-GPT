@@ -93,7 +93,14 @@ struct BootOptions {
     bool strict_ipc = false;  // Stop on unknown IPC calls, unsupported HIPC layouts, or RomFS failures.
 };
 
+struct AudioOutputStats {
+    bool started = false;
+    std::uint64_t callbacks = 0, blocks = 0, underruns = 0, dropped_blocks = 0;
+    double max_gap_ms = 0;
+};
+
 struct BootReport {
+    AudioOutputStats audio;
     BiwaCpu cpu{};
     BiwaNsoResult result = BIWA_NSO_INVALID_PROGRAM;
     std::uint64_t fault_address = 0;
