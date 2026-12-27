@@ -217,9 +217,10 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
     if (!launch.cache_directory.empty()) {
         const auto stats = nvn.cache_stats();
         std::cerr << std::format("Graphics cache  SPIR-V hits={} misses={} write_errors={} pipeline_loaded={} "
-                                 "image_bytes_reused={} buffer_bytes_reused={}\n",
+                                 "image_bytes_reused={} buffer_bytes_reused={} image_bytes_hashed={} pipeline_bytes={}\n",
                                  stats.shader_hits, stats.shader_misses, stats.write_errors, stats.pipeline_loaded,
-                                 stats.image_bytes_reused, stats.buffer_bytes_reused);
+                                 stats.image_bytes_reused, stats.buffer_bytes_reused, stats.image_bytes_hashed,
+                                 stats.pipeline_bytes_loaded);
     }
     if (nvn.defaulted_draws()) {
         std::cerr << std::format("NVN disabled vertex defaults  locations={} draws={}\n",

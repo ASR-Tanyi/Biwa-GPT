@@ -425,3 +425,24 @@ At recovery commit `9b6e888`, paired profiles identified 81 hot AArch64 linkage 
 | Reused | 374 | 122,930,834 | 74 / 0 | 386.2 s |
 
 Both Fastmem runs matched the reference. Checked matched at present 563 with synchronization validation enabled and no reported validation errors. The warm runs loaded the pipeline cache. Interpreted work fell about 25% from the previous Fastmem pair. Elapsed time increased on the resumed host and the warm run again showed no timing advantage.
+
+### Saved title benchmark
+
+The saved title replay uses the Suthorn Ruins slot and a fresh copy of the same save directory per launch. Use an input file with A at presents 155, 200 and 243, Up at 275, and releases at 161, 206, 249 and 280 respectively. The confirmation dialog with Yes selected is the target. Set `LP_NUM_THREADS=2` on Lavapipe and use the same driver cache across launches.
+
+```sh
+./eow-play/echoes-of-wisdom --offscreen --strict-ipc --fastmem --romfs /path/to/romfs.bin \
+    --save-dir ./save-copy --input-script title.txt --cache-dir ./local-cache \
+    --dump-frames ./frames --frame-limit 309 \
+    --stop-on-frame a2d12df11b49c7ea930b6e974c55e4ca1a2306a6f141285a9b2a6b608f18021c
+```
+
+Paired Checked and Fastmem profiles from the title and saved reload supplied 96 additional main entries, 64 SDK entries and 54 subsdk1 entries. The lifter accepted all 214. These isolated Fastmem runs matched the reference PPM byte for byte at present 295.
+
+| Revision | Biwa cache | Interpreted instructions | Shader hits / misses | Elapsed |
+| --- | --- | ---: | ---: | ---: |
+| `356629a` | Empty | 287,447,868 | 0 / 42 | 186.2 s |
+| `296a159` | Empty | 90,018,857 | 0 / 42 | 175.2 s |
+| `296a159` | Reused | 88,778,666 | 42 / 0 | 164.7 s |
+
+The optimized runs reused 245,366,784 bytes of full image uploads with zero image bytes hashed. The renderer retains up to 16 MiB of upload snapshots, then uses per-slice digests for overflow. GPU writes and partial uploads invalidate prior snapshots. Immutable packaged textures use the initialized Vulkan mip and layer directly. The warm run accepted 32 bytes of pipeline data, just the Vulkan header on this driver. Single-run timing differences include scheduling and shader translation, so they cannot isolate the benefit of driver pipeline caching.

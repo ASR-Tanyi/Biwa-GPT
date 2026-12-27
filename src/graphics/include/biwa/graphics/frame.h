@@ -321,7 +321,9 @@ using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBa
 struct CacheStats {
     std::uint64_t shader_hits = 0, shader_misses = 0, write_errors = 0;
     std::uint64_t image_bytes_reused = 0, buffer_bytes_reused = 0;
+    std::uint64_t image_bytes_hashed = 0;
     bool pipeline_loaded = false;
+    std::uint64_t pipeline_bytes_loaded = 0;
 };
 
 class VulkanFrame {

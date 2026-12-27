@@ -1178,7 +1178,7 @@ BiwaNsoResult NvnFrame::Initialize(BiwaCpu& cpu, BiwaNsoContext& context) {
             object.state = std::make_shared<Texture>(Texture{next_texture_id_++, {texture.width, texture.height},
                 texture.format, packaged, texture.target, texture.levels,
                 texture.target == kTextureCube ? 6u : IsLayered(texture.target) ? texture.depth : 1u,
-                {}, false, texture});
+                {}, false, texture, (pool->builder.flags & kCpuNoAccess) == 0});
         }
     }
     if constexpr (kind == Object::kWindow) {
@@ -2859,6 +2859,7 @@ Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, B
     if (!biwa_checked_read(&context, address, raw.data(), raw.size())) {
         return Failf(Errc::kIo, "cannot read sampled texture mip {} layer {} at guest address {:#x}", level, layer, address);
     }
+    if (linear && pitch == row_bytes) return raw;
     std::vector<std::byte> bytes(static_cast<std::size_t>(row_bytes * rows));
     for (unsigned row = 0; row < rows; ++row) {
         if (linear) {
@@ -4434,7 +4435,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             // a new descriptor or an explicit copy. UploadTexture reuses
                             // unchanged contents. Never replace a GPU writer's pixels.
                             auto& image = *binding.texture;
-                            if ((image.builder.flags & kTextureLinear) && !sampled->depth &&
+                            if (image.cpu_mapped && (image.builder.flags & kTextureLinear) && !sampled->depth &&
                                 !image.has_contents && !staged.contains(&image) && sampled_linear.insert(&image).second) {
                                 auto upload = sampled->load(0, 0).and_then([&](auto&& pixels) {
                                     return OpenRenderer().and_then([&] {

@@ -1710,7 +1710,8 @@ bool TestCache(const std::filesystem::path& directory) {
         auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {32, 32}, FramePipeline::kPositionColor);
         if (!frame) return frame.error().code() == biwa::Errc::kNotFound;
         frame->ConfigureCache(root);
-        if (frame->cache_stats().pipeline_loaded != (pass == 1)) return false;
+        if (frame->cache_stats().pipeline_loaded != (pass == 1) ||
+            (frame->cache_stats().pipeline_bytes_loaded != 0) != (pass == 1)) return false;
         std::array<std::byte, 24> cube{};
         const auto upload = [&] {
             return frame->UploadCube(10, {1, 1}, FrameColorFormat::kRgba8, 1, 6, 0, 0, 6, cube) &&
@@ -1722,7 +1723,7 @@ bool TestCache(const std::filesystem::path& directory) {
         frame->ReleaseTexture(10);
         frame->ReleaseTexture(11);
         if (!upload() || frame->cache_stats().image_bytes_reused != 48) return false;
-        // An intervening subregion write invalidates the previous full upload's digest.
+        // An intervening subregion write invalidates the previous full upload's snapshot.
         const FrameCopyRegion full{12, {2, 1}, FrameColorFormat::kRgba8Srgb, 0, 0, {2, 1}};
         const FrameCopyRegion pixel{12, {2, 1}, FrameColorFormat::kRgba8Srgb, 1, 0, {1, 1}};
         const std::vector<std::byte> pair{std::byte{19}, {}, {}, std::byte{255},
@@ -1733,7 +1734,23 @@ bool TestCache(const std::filesystem::path& directory) {
         auto changed = frame->ReadTexture(full);
         if (!changed || changed->size() != pair.size() || changed->at(0) != pair[0] || changed->at(4) != pair[0] ||
             !frame->UploadTexture(full, pair) || frame->cache_stats().image_bytes_reused != 56 ||
+            frame->ReadTexture(full) != pair || frame->cache_stats().image_bytes_hashed != 0) return false;
+        // Reusing the texture ID after release must repopulate the new allocation.
+        frame->ReleaseTexture(12);
+        if (!frame->UploadTexture(full, pair) || frame->cache_stats().image_bytes_reused != 56 ||
             frame->ReadTexture(full) != pair) return false;
+        if (pass == 0) {
+            // Other live slices leave less than 16 MiB for this full image.
+            // The fallback still deduplicates uploads and notices a late edit.
+            const FrameCopyRegion large{13, {2048, 2048}, FrameColorFormat::kRgba8, 0, 0, {2048, 2048}};
+            std::vector<std::byte> pixels(16 * 1024 * 1024);
+            if (!frame->UploadTexture(large, pixels) || !frame->UploadTexture(large, pixels) ||
+                frame->cache_stats().image_bytes_reused != 56 + pixels.size() ||
+                frame->cache_stats().image_bytes_hashed != 2 * pixels.size()) return false;
+            pixels.back() = std::byte{127};
+            if (!frame->UploadTexture(large, pixels) || frame->ReadTexture(large) != pixels) return false;
+            frame->ReleaseTexture(13);
+        }
         DrawTriangle triangle{{{-1, -1, {}}, {3, -1, {}}, {-1, 3, {}}}};
         for (const auto value : {255, 255, 0}) {
             const Rgba8 color{static_cast<std::uint8_t>(value), 0, 0, 255};
@@ -2202,6 +2219,15 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     // obtaining handle 256 cannot override it or clear the descriptor pools.
     if (!run(256, false, false, true) || !nvn.pixels() ||
         nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) return false;
+    // A second draw from the initialized CPU_NO_ACCESS mip must need no guest read.
+    const auto saved_read = context.read;
+    context.read = [](void* state, std::uint64_t address, void* output, std::size_t size) {
+        if (address >= packaged_storage && address < packaged_storage + 0x1000) return false;
+        return Read(state, address, output, size);
+    };
+    const bool reused = run(256, false);
+    context.read = saved_read;
+    if (!reused || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 0, 255, 255}) return false;
     // Read the active color target twice in one pass. The first draw sees
     // the clear (32 red), the second sees the first draw (96 red).
     auto feedback = biwa::test::kSampledFragment;

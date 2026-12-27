@@ -278,7 +278,9 @@ struct ImageAllocation {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::map<ImageViewKey, VkImageView> views;
     std::set<std::pair<std::uint32_t, std::uint32_t>> initialized_slices;
-    std::map<std::pair<std::uint32_t, std::uint32_t>, Sha256Digest> guest_uploads;
+    using Slice = std::pair<std::uint32_t, std::uint32_t>;
+    using Upload = std::variant<std::vector<std::byte>, Sha256Digest>;
+    std::map<Slice, Upload> guest_uploads;
     bool initialized = false;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -397,6 +399,9 @@ struct VulkanFrame::Impl {
                              VkImageType type = VK_IMAGE_TYPE_2D, std::uint32_t slices = 1,
                              std::uint32_t levels = 1, std::uint32_t layers = 1);
     void ReleaseImage(ImageAllocation& image);
+    void ForgetUploads(ImageAllocation& image);
+    bool SameUpload(const ImageAllocation& image, ImageAllocation::Slice slice, std::span<const std::byte> bytes);
+    void RememberUpload(ImageAllocation& image, ImageAllocation::Slice slice, std::span<const std::byte> bytes);
     void ReleaseTexture(std::uint64_t key);
     Status CreateBuffer(BufferAllocation& out, VkDeviceSize size, VkBufferUsageFlags usage,
                         VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred);
@@ -496,6 +501,8 @@ struct VulkanFrame::Impl {
     VkInstance instance = VK_NULL_HANDLE;
     DeviceChoice choice;
     CacheStats stats;
+    std::optional<Sha256Digest> loaded_pipeline_digest;
+    std::size_t snapshot_bytes = 0;
     std::optional<DiskCache> cache;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
     void SavePipelines();
@@ -582,7 +589,9 @@ void VulkanFrame::ConfigureCache(const std::filesystem::path& root) {
             info.initialDataSize = data.size();
             info.pInitialData = data.data();
             if (self.vk.CreatePipelineCache(self.device, &info, nullptr, &self.pipeline_cache) == VK_SUCCESS) {
+                self.loaded_pipeline_digest = Sha256Of(data);
                 self.stats.pipeline_loaded = true;
+                self.stats.pipeline_bytes_loaded = data.size();
                 return;
             }
         }
@@ -600,7 +609,10 @@ void VulkanFrame::Impl::SavePipelines() {
         bytes < sizeof(VkPipelineCacheHeaderVersionOne) || bytes > DiskCache::kPipelineLimit) return;
     std::vector<std::byte> data(bytes);
     if (vk.GetPipelineCacheData(device, pipeline_cache, &bytes, data.data()) == VK_SUCCESS) {
-        cache->SavePipeline(std::span(data).first(bytes));
+        const auto blob = std::span(data).first(bytes);
+        // A warm driver may hand back exactly the bytes it accepted on startup.
+        if (loaded_pipeline_digest && *loaded_pipeline_digest == Sha256Of(blob)) return;
+        if (!cache->SavePipeline(blob)) ++stats.write_errors;
     }
 }
 
@@ -1107,7 +1119,46 @@ Status VulkanFrame::Impl::CreateTargetImage(ImageAllocation& image, FrameExtent 
     return VkCheck(vk.BindImageMemory(device, image.image, image.memory, 0), "vkBindImageMemory");
 }
 
+// Keep a bounded copy of recurring full uploads (notably mapped glyph atlases).
+// A direct byte comparison is cheaper than hashing the same pixels every frame.
+// Large or excess slices keep the digest-only path. Lazy packaged images never
+// need either representation: the initialized-slice tracker already owns them.
+bool VulkanFrame::Impl::SameUpload(const ImageAllocation& image, ImageAllocation::Slice slice,
+                                   std::span<const std::byte> bytes) {
+    const auto it = image.guest_uploads.find(slice);
+    if (it == image.guest_uploads.end()) return false;
+    if (const auto* copy = std::get_if<std::vector<std::byte>>(&it->second)) {
+        return copy->size() == bytes.size() && !std::memcmp(copy->data(), bytes.data(), bytes.size());
+    }
+    stats.image_bytes_hashed += bytes.size();
+    return std::get<Sha256Digest>(it->second) == Sha256Of(bytes);
+}
+
+void VulkanFrame::Impl::RememberUpload(ImageAllocation& image, ImageAllocation::Slice slice,
+                                       std::span<const std::byte> bytes) {
+    constexpr std::size_t budget = 16 * 1024 * 1024;
+    auto& record = image.guest_uploads[slice];
+    if (auto* copy = std::get_if<std::vector<std::byte>>(&record)) {
+        snapshot_bytes -= copy->size();
+        if (bytes.size() <= budget - snapshot_bytes) {
+            copy->assign(bytes.begin(), bytes.end());
+            snapshot_bytes += bytes.size();
+            return;
+        }
+    }
+    stats.image_bytes_hashed += bytes.size();
+    record = Sha256Of(bytes);
+}
+
+void VulkanFrame::Impl::ForgetUploads(ImageAllocation& image) {
+    for (const auto& [slice, record] : image.guest_uploads) {
+        if (const auto* copy = std::get_if<std::vector<std::byte>>(&record)) snapshot_bytes -= copy->size();
+    }
+    image.guest_uploads.clear();
+}
+
 void VulkanFrame::Impl::ReleaseImage(ImageAllocation& image) {
+    ForgetUploads(image);
     for (const auto& [key, view] : image.views) {
         vk.DestroyImageView(device, view, nullptr);
     }
@@ -1149,9 +1200,7 @@ Status VulkanFrame::Impl::UploadVolume(std::uint64_t key, FrameExtent extent, st
         image.depth != slices || image.format != format) {
         return Fail(Errc::kInvalidArgument, "Vulkan volume layout changed without releasing its image");
     }
-    const auto digest = Sha256Of(rgba8);
-    const auto prior = image.guest_uploads.find({0, 0});
-    if (prior != image.guest_uploads.end() && prior->second == digest) {
+    if (SameUpload(image, {0, 0}, rgba8)) {
         stats.image_bytes_reused += rgba8.size();
         return {};
     }
@@ -1159,7 +1208,7 @@ Status VulkanFrame::Impl::UploadVolume(std::uint64_t key, FrameExtent extent, st
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {extent.width, extent.height, slices};
     BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, rgba8));
-    image.guest_uploads[{0, 0}] = digest;
+    RememberUpload(image, {0, 0}, rgba8);
     return {};
 }
 
@@ -1199,14 +1248,9 @@ Status VulkanFrame::Impl::UploadTexture(const FrameCopyRegion& destination, std:
     if (!full && !image.initialized) {
         return Fail(Errc::kInvalidArgument, "partial upload requires initialized texture contents");
     }
-    Sha256Digest digest{};
-    if (full) {
-        digest = Sha256Of(bytes);
-        const auto prior = image.guest_uploads.find({0, 0});
-        if (prior != image.guest_uploads.end() && prior->second == digest) {
-            stats.image_bytes_reused += bytes.size();
-            return {};
-        }
+    if (full && SameUpload(image, {0, 0}, bytes)) {
+        stats.image_bytes_reused += bytes.size();
+        return {};
     }
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1215,8 +1259,8 @@ Status VulkanFrame::Impl::UploadTexture(const FrameCopyRegion& destination, std:
     BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, bytes));
     image.initialized = true;
     image.initialized_slices.emplace(0, 0);
-    if (full) image.guest_uploads[{0, 0}] = digest;
-    else image.guest_uploads.erase({0, 0});
+    if (full) RememberUpload(image, {0, 0}, bytes);
+    else ForgetUploads(image);
     return {};
 }
 
@@ -1238,12 +1282,9 @@ Status VulkanFrame::Impl::UploadCube(std::uint64_t key, FrameExtent extent, Fram
     }
     auto& image = *target->image;
     const auto layer_bytes = rgba8.size() / count;
-    std::vector<Sha256Digest> digests;
     bool unchanged = true;
-    for (unsigned i = 0; i < count; ++i) {
-        digests.push_back(Sha256Of(rgba8.subspan(i * layer_bytes, layer_bytes)));
-        const auto prior = image.guest_uploads.find({level, first_layer + i});
-        unchanged &= prior != image.guest_uploads.end() && prior->second == digests.back();
+    for (unsigned i = 0; i < count && unchanged; ++i) {
+        unchanged = SameUpload(image, {level, first_layer + i}, rgba8.subspan(i * layer_bytes, layer_bytes));
     }
     if (unchanged) {
         stats.image_bytes_reused += rgba8.size();
@@ -1255,7 +1296,7 @@ Status VulkanFrame::Impl::UploadCube(std::uint64_t key, FrameExtent extent, Fram
     BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, rgba8));
     for (unsigned i = 0; i < count; ++i) {
         image.initialized_slices.emplace(level, first_layer + i);
-        image.guest_uploads[{level, first_layer + i}] = digests[i];
+        RememberUpload(image, {level, first_layer + i}, rgba8.subspan(i * layer_bytes, layer_bytes));
     }
     return {};
 }
@@ -2697,7 +2738,7 @@ void VulkanFrame::Impl::UseImage(ImageAllocation& target, VkImageLayout layout, 
     constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_MEMORY_WRITE_BIT;
-    if (!guest_upload && (access & writes)) target.guest_uploads.clear();
+    if (!guest_upload && (access & writes)) ForgetUploads(target);
     Transition(target.image, target.layout, layout, target.stage, stage, target.access, access,
                target.aspect, target.levels, target.layers);
     target.layout = layout;

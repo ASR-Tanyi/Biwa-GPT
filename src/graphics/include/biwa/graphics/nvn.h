@@ -445,6 +445,7 @@ class NvnFrame {
         std::optional<KnownClear> uniform_color;
         bool has_contents = false;
         TextureBuilder builder{};
+        bool cpu_mapped = false;
     };
 
     struct TextureDescriptor {
