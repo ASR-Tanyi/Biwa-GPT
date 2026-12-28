@@ -53,7 +53,9 @@ def vector_words(rng):
                 for form in (0x0E209800, 0x0E20A800, 0x2E208800, 0x2E209800, 0x0E208800):
                     yield form | (q << 30) | (size << 22) | (n << 5) | d
                 compare = n if sample in (1, 3) else m
-                yield 0x2E208C00 | (q << 30) | (size << 22) | (compare << 16) | (n << 5) | d
+                # Equal operands, distinct inputs, and aliased destinations in all arrangements.
+                for form in (0x2E208C00, 0x2E203400, 0x2E203C00, 0x0E203400, 0x0E203C00):
+                    yield form | (q << 30) | (size << 22) | (compare << 16) | (n << 5) | d
                 if size < 3:
                     yield 0x2E20AC00 | (q << 30) | (size << 22) | (m << 16) | (n << 5) | d
                     bits = 8 << size
@@ -326,6 +328,7 @@ def fp_words(rng):
             yield 0x2EA1D800 | (q << 30) | (dbl << 22) | (n << 5) | d
     yield from (0xD53B4402, 0xD53B4422, 0xD51B4402, 0xD51B4422)  # MRS/MSR FPCR and FPSR.
 
+    yield 0x6EA03420  # CMHI V0.4S, V1.4S, V0.4S in guard combat
     yield 0x4EA0A800  # CMLT V0.4S, V0.4S, #0 with an aliased source
     yield 0x2EA1F400  # FMINP V0.2S, V0.2S, V1.2S
 

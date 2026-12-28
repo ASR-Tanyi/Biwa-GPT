@@ -469,7 +469,7 @@ The optimized runs reused 245,366,784 bytes of full image uploads with zero imag
 
 ### Extended Suthorn Ruins replay and profiles
 
-Use the same opening save, copied into a disposable directory. The shipped script selects the first slot, waits for loading, opens Key Items and System, presses Minus, and moves north onto the descending platform. A frame limit of 2320 ends on the lower landing after the second menu visit. The optional tail through 2600 adds a bomb throw, sword inputs and movement. Continue to 3200 for the staircase and upper landing. To compare memory modes, make a second copy of the original save, choose a new profile and frame directory, and add `--fastmem`.
+Use the same opening save, copied into a disposable directory. The shipped script selects the first slot, waits for loading, opens Key Items and System, presses Minus, and moves north onto the descending platform. A frame limit of 2320 ends on the lower landing after the second menu visit. The optional tail through 2600 adds a bomb throw, sword inputs and movement. Continue to 3200 for the staircase and upper landing or to 10300 for the opening boss fight. The longer route writes and rotates autosaves. To compare memory modes, make a second copy of the original save, choose a new profile and frame directory, and add `--fastmem`.
 
 ```sh
 ./eow-play/echoes-of-wisdom --offscreen --strict-ipc --stats --romfs /path/to/romfs.bin \
@@ -493,7 +493,7 @@ All 29,033 program variations translated. They use 4,747 distinct vertex stages,
 
 Device creation enables supported clip distances, fragment stores and atomics, and extended storage image formats. Vulkan reports subgroup support per stage. Biwa checks for basic, ballot and shuffle operations and a subgroup size of at most 32 before using those shaders in fragment or compute pipelines. Lavapipe reported eight lanes. ASTC uses the CPU fallback on this driver.
 
-Use `--frame-limit 3200` with the replay above to climb the stairs. Both modes reached the closed wall on the upper landing and picked up a bomb. The route ends there. Both disposable saves matched the original. Fourteen sampled title and loading frames from 200 through 750 matched the earlier captures byte for byte in both modes. Animated gameplay frames can differ in timing.
+At `b06b6aa` the script ended at present 3200. Both modes reached the closed wall on the upper landing and picked up a bomb. Both disposable saves matched the original. Fourteen sampled title and loading frames from 200 through 750 matched the earlier captures byte for byte in both modes. Animated gameplay frames can differ in timing.
 
 | First 2,600 presents | Passes at `6ccfc66` | Passes after | Barriers at `6ccfc66` | Barriers after |
 | --- | ---: | ---: | ---: | ---: |
@@ -505,3 +505,41 @@ Counts are sums of `--stats` intervals through present 2600. Loading duration ca
 With 580 additional profiled AOT entries, Fastmem completed 3,200 presents with 295,263,768 interpreted instructions and Checked with 282,044,391. Both runs recorded zero image bytes hashed. Checked ran with Vulkan synchronization validation.
 
 The isolated warm Fastmem title run matched the reference at present 295 with 22,548,640 interpreted instructions, down 41.5% from 38,553,049. It reused all 42 shaders. The title run recorded 1,678 passes and 10,825 barriers. These counts vary with the loading sequence.
+
+### From the upper landing to the boss room
+
+Use a fresh copy of the opening save for each run. **The game cycles through five autosaves and eventually replaces the opening slot.** To check the second save in isolation, stop near present 4050 and make another copy. Use `ruins-guards.txt` only if the east staircase thumbnail is on the second row. The script taps Down for one present. Holding it longer can skip the intended row.
+
+| Present | What to check in `ruins.txt` |
+| ---: | --- |
+| 3060 and 3300 | Two rightward jumps clear low sections of the rubble. No bomb is needed here. |
+| 4120–4560 | The east door closes behind the player. ZL and sword attacks clear three guards and open the north exit. |
+| 4700–6700 | Take the stairs past the crates, recover from falls and cross the fallen pillar diagonally. |
+| 8123–8250 | Jump from the lower column after 13 presents of westward movement, then use the west door. |
+| 8580–9000 | Climb the torchlit staircase and check the boss introduction and the first dialogue box. |
+| 9331–10300 | Advance the dialogue, watch the sword draw and test bombs, sword attacks and bow shots in the arena. |
+
+Both modes completed 10,300 presents through the opening exchanges of the fight. The boss defeat and subsequent escape remain unverified. Both runs matched the title reference at 295 byte for byte. Animated frames varied slightly. At 10,300 the normalized mean absolute pixel difference between the two modes was 0.71%. Each save copy contained five complete entries with matching working and committed snapshots. The original save stayed untouched.
+
+The long replays used an external observer to record NVN state and extend the input at neutral checkpoints. This adds pauses, so use a separate run for elapsed time. The stock Fastmem player restored the second autosave at the east stairs and the rotated first slot at the boss stairs. Both reloads completed 1010 presents without changing the save copies. The east staircase WAV peaked at 11,731 with no clipped samples. Some exploratory loads stalled near presents 319–320. The cause is still unknown.
+
+The save check interrupted a two-file Linux commit after each copy, file or directory flush and rename. All 15 simulated process exits recovered either the entire old snapshot or the entire new snapshot on remount. Power failure and physical Windows storage remain untested.
+
+### Runtime coverage and rendering costs
+
+An offline scan identified 534 NVN procedure slots and 388 references to 210 procedures. One wrapper referenced indexed indirect drawing. Its argument handling is covered by GPU readback and retry tests. The replay did not issue an indexed indirect draw. The observed states used all four color channels, a sample count of zero, disabled alpha-to-coverage and alpha comparisons GREATER and ALWAYS. No active logic operation or explicit depth resolve appeared. The scan only recognizes particular reference patterns and cannot rule out other paths.
+
+The scan found references to 159 audio imports. Live renderer updates enabled six-channel Delay and Reverb on a 24-channel mix, with a 160 ms delay, 60 ms reverb predelay and 2 s decay. The new mixer processes these sends before stereo downmix. The reverb response is approximate. Guard targeting exposed a missing vector CMHI comparison. The CPU tests now cover signed and unsigned register comparisons, including overlapping source and destination registers.
+
+The table sums `--stats` intervals on Lavapipe. The comparison is against `b06b6aa`. The shorter interval isolates the bomb sequence. Differences in loading duration affect the longer totals.
+
+| Presents and mode | Passes before → after | Barriers before → after | Depth copies before → after |
+| --- | ---: | ---: | ---: |
+| 1–2600 Checked | 66,537 → 64,589 | 305,829 → 292,723 | 5,926 → 52 |
+| 1–2600 Fastmem | 73,796 → 70,682 | 337,326 → 319,004 | 5,880 → 52 |
+| 2350–2459 Checked | 8,631 → 4,601 | 40,836 → 19,978 | 4,318 → 52 |
+| 2350–2459 Fastmem | 8,583 → 4,601 | 40,596 → 19,978 | 4,270 → 52 |
+
+Over the full 10,300 presents, Checked recorded 373,968 passes and 1,661,566 barriers. Fastmem recorded 380,034 passes and 1,687,291 barriers. Both made 1,426 depth copies and hashed zero image bytes. Checked ran with Vulkan synchronization validation and reported no errors.
+
+The profile identified 229 frequently used four-instruction procedure linkage table stubs and 91 more entries in the extended route. The port lists those entry points explicitly. In an isolated warm Fastmem run with four Lavapipe threads, the saved title used 17,017,059 interpreted instructions through present 295, down 24.5% from 22,548,640 at `b06b6aa`. The image matched byte for byte and all 42 shaders came from cache.

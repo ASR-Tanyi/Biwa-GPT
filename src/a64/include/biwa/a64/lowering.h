@@ -1642,7 +1642,29 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             WriteVector(b, d, q, mask);
             return Lowered::kDone;
         }
+        case Op::CMHI_2:
         case Op::CMHS_2:
+        case Op::CMGT_reg_2:
+        case Op::CMGE_reg_2: {
+            const auto size = (word >> 22) & 3;
+            if (!q && size == 3) return Lowered::kUndefined;
+            auto left = b.ReadV(n);
+            auto right = b.ReadV((word >> 16) & 31);
+            if (op == Op::CMGT_reg_2 || op == Op::CMGE_reg_2) {
+                // Bias signed lanes into unsigned order by flipping each sign bit.
+                const auto sign = b.Const(UINT64_C(1) << ((8u << size) - 1));
+                const auto bias = b.Call(BIWA_SEM(sem_vector_dup), sign, size);
+                const auto zero = b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u);
+                left = b.Call(BIWA_SEM(sem_vector_logic), SEM_VEOR, left, bias, zero);
+                right = b.Call(BIWA_SEM(sem_vector_logic), SEM_VEOR, right, bias, zero);
+            }
+            // Strict greater-than is the complement of reversed greater-or-equal.
+            const bool strict = op == Op::CMHI_2 || op == Op::CMGT_reg_2;
+            auto mask = b.Call(BIWA_SEM(sem_vector_cmhs), strict ? right : left, strict ? left : right, size);
+            if (strict) mask = b.Call(BIWA_SEM(sem_vector_not), mask);
+            WriteVector(b, d, q, mask);
+            return Lowered::kDone;
+        }
         case Op::CMEQ_reg_2:
         case Op::CMEQ_zero_2: {
             const auto size = (word >> 22) & 3;
@@ -1651,8 +1673,7 @@ Lowered LowerVectorRegisterForm(B& b, Op op, std::uint32_t word) {
             }
             const auto right = op == Op::CMEQ_zero_2 ? b.Call(BIWA_SEM(sem_vector_halves), 0u, 0u)
                                                      : b.ReadV((word >> 16) & 31);
-            const auto result = op == Op::CMHS_2 ? b.Call(BIWA_SEM(sem_vector_cmhs), b.ReadV(n), right, size)
-                                                 : b.Call(BIWA_SEM(sem_vector_cmeq), b.ReadV(n), right, size);
+            const auto result = b.Call(BIWA_SEM(sem_vector_cmeq), b.ReadV(n), right, size);
             WriteVector(b, d, q, result);
             return Lowered::kDone;
         }

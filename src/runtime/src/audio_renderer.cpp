@@ -97,7 +97,10 @@ std::uint64_t AudioRendererConfig::WorkSize() const {
 }
 
 HeadlessAudioRenderer::HeadlessAudioRenderer(AudioRendererConfig parameters)
-    : config(parameters), mixes_(config.submixes + 1), pools_(config.PoolCount()), voices_(config.voices) {}
+    : config(parameters), mixes_(config.submixes + 1), effects_(config.effects), pools_(config.PoolCount()),
+      voices_(config.voices) {
+    mixes_[0].buffers.resize(2);
+}
 
 void HeadlessAudioRenderer::Start(Clock::time_point now) {
     if (!running_) {
@@ -125,14 +128,18 @@ void HeadlessAudioRenderer::Advance(Clock::time_point now, AudioBlock* block) {
     while (running_ && next_frame_ <= now) {
         next_frame_ += kAudioPeriod;
         ++elapsed_;
-        AudioBlock discarded{};
+        for (auto& mix : mixes_)
+            for (auto& buffer : mix.buffers) buffer.fill(0);
         for (auto& voice : voices_) {
-            if (voice.playing && voice.waves[voice.head].remaining) Render(voice, block ? *block : discarded);
+            if (voice.playing && voice.waves[voice.head].remaining) Render(voice);
         }
+        // Delay and reverb tails outlive the wave buffers that fed them.
+        AudioBlock discarded{};
+        MixBlock(block ? *block : discarded);
     }
 }
 
-void HeadlessAudioRenderer::Render(Voice& voice, AudioBlock& block) {
+void HeadlessAudioRenderer::Render(Voice& voice) {
     constexpr auto denominator = std::uint64_t{48000} * kFractionScale;
     const auto step = std::uint64_t{voice.sample_rate} * voice.pitch;
     if (!step) return;
@@ -154,8 +161,10 @@ void HeadlessAudioRenderer::Render(Voice& voice, AudioBlock& block) {
             else if (next.remaining && next.pcm.size() > c)
                 b = next.pcm[c];
             const float sample = std::lerp(a, b, weight) / 32768.f;
-            block[2 * frame] += sample * voice.gains[c][0];
-            block[2 * frame + 1] += sample * voice.gains[c][1];
+            if (voice.destination >= mixes_.size()) continue;
+            auto& buffers = mixes_[voice.destination].buffers;
+            for (unsigned i = 0; i < buffers.size(); ++i)
+                if (voice.gains[c][i] != 0) buffers[i][frame] += sample * voice.gains[c][i];
         }
         voice.fraction += step;
         AdvanceVoice(voice, voice.fraction / denominator);
@@ -229,11 +238,26 @@ void HeadlessAudioRenderer::UpdateMixes(std::span<const std::byte> mixes, std::s
         if (id >= mixes_.size()) continue;
         auto& mix = mixes_[id];
         mix.gain = Gain(mixes, 0);
-        mix.channels = std::min(24u, Read<unsigned>(mixes, 8));
+        mix.buffers.resize(std::min(24u, Read<unsigned>(mixes, 8)));
         mix.destination = Read<unsigned>(mixes, 0x924);
         for (unsigned i = 0; i < mix.matrix.size(); ++i)
             mix.matrix[i] = Gain(mixes, 0x24 + i * 4);
     }
+    // Process each submix once after all of its sources. Invalid links and
+    // cycles are disconnected from the final mix.
+    std::array<unsigned, 256> incoming{};
+    mix_order_.clear();
+    for (unsigned id = 1; id < mixes_.size(); ++id) {
+        const auto dest = mixes_[id].destination;
+        if (dest < mixes_.size()) ++incoming[dest];
+    }
+    for (unsigned id = 1; id < mixes_.size(); ++id)
+        if (!incoming[id]) mix_order_.push_back(id);
+    for (unsigned i = 0; i < mix_order_.size(); ++i) {
+        const auto dest = mixes_[mix_order_[i]].destination;
+        if (dest && dest < mixes_.size() && !--incoming[dest]) mix_order_.push_back(dest);
+    }
+    mix_order_.push_back(0);
     for (; sinks.size() >= 0x140; sinks = sinks.subspan(0x140)) {
         if (Read<unsigned char>(sinks, 0) != 1 || !Read<unsigned char>(sinks, 1)) continue;
         const auto count = Read<unsigned>(sinks, 0x120);
@@ -250,28 +274,37 @@ void HeadlessAudioRenderer::UpdateMixes(std::span<const std::byte> mixes, std::s
 void HeadlessAudioRenderer::Routes(Voice& voice, std::span<const std::byte> data, std::span<const std::byte> channels) {
     const unsigned offset = config.RevisionNumber() >= 15 ? 0x18 : 0;
     voice.gains = {};
+    voice.destination = Read<unsigned>(data, 0x58 + offset);
+    const auto volume = Gain(data, 0x20);
     for (unsigned c = 0; c < voice.channels; ++c) {
         const auto resource = Read<unsigned>(data, 0x140 + offset + 4 * c);
         if (resource >= config.voices) continue;
-        auto id = Read<unsigned>(data, 0x58 + offset);
-        std::array<float, 24> gains{};
         for (unsigned i = 0; i < 24; ++i)
-            gains[i] = Gain(channels, resource * 0x70 + 4 + i * 4);
-        for (unsigned hop = 0; id && id < mixes_.size() && hop < mixes_.size(); ++hop) {
-            const auto& mix = mixes_[id];
-            std::array<float, 24> target{};
-            for (unsigned i = 0; i < mix.channels; ++i)
-                if (gains[i] != 0)
-                    for (unsigned j = 0; j < 24; ++j)
-                        target[j] += mix.gain * gains[i] * mix.matrix[i * 24 + j];
-            gains = target;
-            id = mix.destination;
+            voice.gains[c][i] = volume * Gain(channels, resource * 0x70 + 4 + i * 4);
+    }
+}
+
+void HeadlessAudioRenderer::MixBlock(AudioBlock& block) {
+    for (const auto id : mix_order_) {
+        auto& mix = mixes_[id];
+        for (const auto slot : mix.effects) effects_[slot].Process(mix.buffers);
+        if (!id || mix.destination >= mixes_.size()) continue;
+        auto& destination = mixes_[mix.destination].buffers;
+        for (unsigned i = 0; i < mix.buffers.size(); ++i) {
+            for (unsigned j = 0; j < destination.size(); ++j) {
+                const float gain = mix.gain * mix.matrix[i * 24 + j];
+                if (!gain) continue;
+                for (unsigned f = 0; f < destination[j].size(); ++f)
+                    destination[j][f] += mix.buffers[i][f] * gain;
+            }
         }
-        if (id) continue;
+    }
+    const auto& final = mixes_[0];
+    for (unsigned f = 0; f < block.size() / 2; ++f) {
         std::array<float, 6> device{};
         for (unsigned i = 0; i < sink_channels_; ++i)
-            if (sink_[i] < 24) device[i] = gains[sink_[i]];
-        Downmix(voice.gains[c].data(), std::span(device).first(sink_channels_), Gain(data, 0x20) * mixes_[0].gain);
+            if (sink_[i] < final.buffers.size()) device[i] = final.buffers[sink_[i]][f];
+        Downmix(&block[2 * f], std::span(device).first(sink_channels_), final.gain);
     }
 }
 
@@ -466,16 +499,24 @@ std::expected<std::vector<std::byte>, std::uint32_t> HeadlessAudioRenderer::Upda
         Write(out[kVoice], i * 0x10, voice.played_samples);
         Write(out[kVoice], i * 0x10 + 8, voice.consumed);
     }
-    // Disabled effects report their bypass state. Effects with a supplied
-    // configuration acknowledge the update without processing a sample.
-    for (std::size_t i = 0; i < config.effects; ++i) {
+    // Bound all host delay lines together, independently of guest work sizes.
+    std::size_t remaining = 32 * 1024 * 1024 / sizeof(float);
+    for (auto& mix : mixes_) mix.effects.clear();
+    for (unsigned i = 0; i < config.effects; ++i) {
         const auto effect = sections[kEffect].subspan(i * 0xc0, 0xc0);
         const auto used = Read<std::uint8_t>(effect, 0) != 0 && Read<std::uint8_t>(effect, 2) != 0;
-        if (used && !logged_effect_) {
-            std::fputs("Audio: DSP effects bypassed, using dry mix\n", stderr);
+        const auto id = Read<unsigned>(effect, 4);
+        const unsigned channels = id < mixes_.size() ? static_cast<unsigned>(mixes_[id].buffers.size()) : 0;
+        if (effects_[i].Configure(effect, channels, remaining)) {
+            mixes_[id].effects.push_back(i);
+        } else if (used && !logged_effect_) {
+            std::fputs("Audio: unsupported DSP effect configuration, using dry mix\n", stderr);
             logged_effect_ = true;
         }
         Write(out[kEffect], i * config.EffectOutputSize(), static_cast<std::uint8_t>(used ? 3 : 4));
+    }
+    for (auto& mix : mixes_) {
+        std::ranges::stable_sort(mix.effects, {}, [&](unsigned i) { return effects_[i].order(); });
     }
     if (reply[kRenderer]) {
         Write(out[kRenderer], 0, elapsed_);

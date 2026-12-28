@@ -658,6 +658,7 @@ std::span<const NvnFrame::Procedure> NvnFrame::Procedures() {
         {"nvnCommandBufferDrawArrays", Invoke<&NvnFrame::RecordDraw<DrawKind::kArrays>>},
         {"nvnCommandBufferDrawArraysInstanced", Invoke<&NvnFrame::RecordDraw<DrawKind::kArraysInstanced>>},
         {"nvnCommandBufferDrawElementsBaseVertex", Invoke<&NvnFrame::RecordDraw<DrawKind::kElementsBaseVertex>>},
+        {"nvnCommandBufferDrawElementsIndirect", Invoke<&NvnFrame::RecordDraw<DrawKind::kElementsIndirect>>},
         {"nvnCommandBufferDrawElementsInstanced", Invoke<&NvnFrame::RecordDraw<DrawKind::kElementsInstanced>>},
         {"nvnCommandBufferUpdateUniformBuffer", Invoke<&NvnFrame::UpdateUniformBuffer>},
         {"nvnCommandBufferCallCommands", Invoke<&NvnFrame::CallCommands>},
@@ -1307,7 +1308,7 @@ bool NvnFrame::Recording::References(Object kind, std::uint64_t address) const {
                 }
                 return kind == Object::kBuffer &&
                     (std::ranges::find(command.vertices, address, &VertexRange::buffer) != command.vertices.end() ||
-                     (command.indices && command.indices->buffer == address) ||
+                     (command.indices && (command.indices->buffer == address || command.indices->argument_buffer == address)) ||
                      std::ranges::any_of(command.uniforms, [&](const StageUniforms& stage) {
                          return std::ranges::find(stage, address, &UniformRange::buffer) != stage.end();
                      }));
@@ -3487,15 +3488,18 @@ BiwaNsoResult NvnFrame::SetRasterControl(BiwaCpu& cpu, BiwaNsoContext&) {
 
 template <NvnFrame::DrawKind kind>
 BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
-    constexpr bool indexed = kind == DrawKind::kElementsBaseVertex || kind == DrawKind::kElementsInstanced;
+    constexpr bool indirect = kind == DrawKind::kElementsIndirect;
+    constexpr bool indexed = indirect || kind == DrawKind::kElementsBaseVertex || kind == DrawKind::kElementsInstanced;
     constexpr bool instanced = kind == DrawKind::kArraysInstanced || kind == DrawKind::kElementsInstanced;
-    constexpr auto name = indexed
+    constexpr auto name = indirect ? "nvnCommandBufferDrawElementsIndirect" : indexed
         ? (instanced ? "nvnCommandBufferDrawElementsInstanced" : "nvnCommandBufferDrawElementsBaseVertex")
         : (instanced ? "nvnCommandBufferDrawArraysInstanced" : "nvnCommandBufferDrawArrays");
     auto* state = ActiveCommands(cpu.x[0]);
     const auto primitive = W(cpu, 1);
     const auto first = indexed ? 0u : W(cpu, 2);
-    const auto count = W(cpu, 3);
+    // Indirect draws supply the index address followed by a GPU argument address.
+    // Validate the bindings now, then read the five argument words at submission.
+    const auto count = indirect ? 0u : W(cpu, 3);
     // Indexed draws place the index address and signed vertex bias before the instance range.
     constexpr unsigned instance_arg = indexed ? 6 : 4;
     const auto base_instance = instanced ? W(cpu, instance_arg) : 0;
@@ -3510,7 +3514,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
                                       state && state->recording->vertices[0].buffer,
                                       primitive, first, count, base_instance, instance_count));
     }
-    if (count == 0 || instance_count == 0) {
+    if (!indirect && (count == 0 || instance_count == 0)) {
         return BIWA_NSO_OK;
     }
     auto& recording = *state->recording;
@@ -3600,7 +3604,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     std::optional<IndexRange> indices;
     if constexpr (indexed) {
         const auto type = W(cpu, 2);
-        const auto address = cpu.x[4];
+        const auto address = cpu.x[indirect ? 3 : 4];
         if (type != 1 && type != 2) {
             return Stop(name, std::format("unsupported index type {:#x}", type));
         }
@@ -3610,6 +3614,11 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
             return Stop(name, "invalid index buffer range");
         }
         indices = IndexRange{buffer, address, count, std::bit_cast<std::int32_t>(W(cpu, 5)), index_size};
+        if constexpr (indirect) {
+            indices->argument_address = cpu.x[4];
+            indices->argument_buffer = FindBuffer(recording.device, cpu.x[4], sizeof(IndexedArguments));
+            if (!indices->argument_buffer || cpu.x[4] % 4) return Stop(name, "invalid indirect argument range");
+        }
     }
     std::array<std::vector<SampledBinding>, 2> sampled;
     const auto* texture_pool = FindObject(Object::kTexturePool, state->texture_pool);
@@ -4217,6 +4226,32 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
             } else {
                 const auto& draw = std::get<DrawRange>(command);
+                auto submitted = draw.draw;
+                auto indices = draw.indices;
+                if (indices && indices->argument_buffer) {
+                    // Compute may have produced the arguments in this same batch.
+                    auto& index = *indices;
+                    IndexedArguments args{};
+                    if (overlaps(storage_dirty, index.argument_address, sizeof(args))) {
+                        if (auto done = submit(); done != BIWA_NSO_OK) return done;
+                    }
+                    if (!snapshot(index.argument_address, std::as_writable_bytes(std::span(&args, 1)))) {
+                        return MemoryFault(context, index.argument_address);
+                    }
+                    if (!args.count || !args.instances) continue;
+                    const auto end = (std::uint64_t{args.first_index} + args.count) * index.index_size;
+                    const auto& buffer = objects_.at(index.buffer).builder;
+                    const auto offset = index.address - BufferBase(buffer);
+                    if (end > buffer.byte_count - offset || args.count > INT32_MAX ||
+                        args.instances > INT32_MAX || args.base_instance > INT32_MAX) {
+                        return Stop("nvnQueueSubmitCommands", "invalid indexed indirect draw range");
+                    }
+                    index.address += std::uint64_t{args.first_index} * index.index_size;
+                    index.count = args.count;
+                    index.base_vertex = args.base_vertex;
+                    submitted.base_instance = args.base_instance;
+                    submitted.instance_count = args.instances;
+                }
                 auto draw_uniforms = draw.uniforms;
                 for (std::size_t i = 0; i < draw_uniforms.size(); ++i) InheritUniforms(draw_uniforms[i], inherited[i]);
                 // Resolve against this invocation's inherited bindings, before a
@@ -4259,8 +4294,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 const bool dependent = std::ranges::any_of(draw.vertices, [&](const VertexRange& input) {
                         return input.size && overlaps(storage_dirty, input.address, input.size);
                     }) ||
-                    (draw.indices && overlaps(storage_dirty, draw.indices->address,
-                                              std::uint64_t{draw.indices->count} * draw.indices->index_size)) ||
+                    (indices && overlaps(storage_dirty, indices->address,
+                                              std::uint64_t{indices->count} * indices->index_size)) ||
                     std::ranges::any_of(draw_uniforms, [&](const StageUniforms& uniforms) {
                         return std::ranges::any_of(uniforms, [&](const UniformRange& range) {
                             return overlaps(storage_dirty, range.address, range.size);
@@ -4305,9 +4340,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     }
                 }
                 pass->depth = depth;
-                auto submitted = draw.draw;
-                if (draw.indices) {
-                    const auto& index = *draw.indices;
+                if (indices) {
+                    const auto& index = *indices;
                     const auto offset = vertices.size();
                     const auto index_bytes = std::uint64_t{index.count} * index.index_size;
                     const auto padded_bytes = AlignUp(index_bytes, sizeof(std::uint32_t));

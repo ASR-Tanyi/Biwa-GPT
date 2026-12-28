@@ -1,0 +1,14 @@
+# Reload the second autosave on a copy of the two-save ruins.txt run.
+# Only use when the east staircase thumbnail is on the second row.
+155 A
+161 -
+200 A
+206 -
+228 Down
+229 -
+243 A
+249 -
+275 Up
+276 -
+300 A
+306 -

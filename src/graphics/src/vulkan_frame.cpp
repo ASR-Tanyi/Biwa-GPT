@@ -349,6 +349,7 @@ struct PreparedDraw {
         VkPipelineStageFlags stages = 0;
     };
     Snapshot color, depth;
+    VkPipelineStageFlags depth_sampling = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet textures = VK_NULL_HANDLE;
@@ -2429,6 +2430,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 auto& snapshot = bound.depth ? prepared.depth : prepared.color;
                 snapshot.image = sampled;
                 snapshot.stages |= stages;
+            } else if (in_place) {
+                prepared.depth_sampling |= stages;
             } else {
                 sample_uses[sampled] |= stages;
             }
@@ -2489,6 +2492,10 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
     return set;
 }
 
+static bool MayWriteDepthStencil(const FrameRasterState& raster) {
+    return (raster.depth_test && raster.depth_write) || raster.stencil_test;
+}
+
 Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
     std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format, DrawBatch& batch,
     ImageAllocation* target, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
@@ -2500,13 +2507,6 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
     if (!pipeline_layout) {
         BIWA_RETURN_IF_ERROR(CreateDrawLayout());
     }
-    // Keep one layout for the whole pass. Writable feedback still needs
-    // the pre-draw snapshot, even if only one draw modifies depth or stencil.
-    const bool read_depth = depth && (depth->initialized || written.contains(depth)) &&
-        std::ranges::none_of(draws, [](const FrameDraw& draw) {
-            const auto& raster = draw.raster;
-            return (raster.depth_test && raster.depth_write) || raster.stencil_test;
-        });
     prepared.reserve(draws.size());
     std::erase_if(pipelines, [&](const DrawPipeline& pipeline) {
         if (pipeline.programmable &&
@@ -2527,6 +2527,8 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         PreparedDraw result{};
         result.layout = *resources ? (*resources)->pipeline : pipeline_layout;
         if (*resources) {
+            const bool read_depth = depth && !MayWriteDepthStencil(draw.raster) &&
+                (!prepared.empty() || depth->initialized || written.contains(depth));
             const auto set = PrepareSampled(draw, **resources, batch, target, depth, clear, !prepared.empty(), read_depth,
                                             result, written, compute, sample_uses);
             if (!set) {
@@ -3823,13 +3825,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         const auto& pass = std::get<PreparedPass>(prepared[i]);
         const auto& desc = std::get<FramePass>(work[i]);
         if (pass.target.view || !desc.texture) {
-            VkPipelineStageFlags depth_sampling = 0;
             for (const auto& [source, stages] : pass.sample_uses) {
-                if (pass.depth && source == pass.depth->image) {
-                    depth_sampling = stages;
-                    ++render_stats.depth_reads;
-                    continue;
-                }
                 UseImage(*source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages, VK_ACCESS_SHADER_READ_BIT);
             }
             const auto pass_draws = draws.subspan(desc.first_draw, desc.draw_count);
@@ -3837,7 +3833,10 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             auto clear = desc.clear;
             bool discard = !pass.preserve_contents;
             std::size_t first = 0;
+            VkPipelineStageFlags depth_sampling = 0;
+            bool depth_writes = false;
             const auto render_until = [&](std::size_t end) {
+                if (depth_sampling) ++render_stats.depth_reads;
                 if (pass.target.image) {
                     UseImage(*pass.target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -3849,6 +3848,8 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 clear.reset();
                 discard = false;
                 first = end;
+                depth_sampling = 0;
+                depth_writes = false;
             };
             const auto copy_attachment = [&](ImageAllocation& source, PreparedDraw::Snapshot use, VkImageAspectFlags aspect) {
                 if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) ++render_stats.depth_copies;
@@ -3865,10 +3866,14 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             };
             for (std::size_t index = 0; index < pipelines.size(); ++index) {
                 const auto& draw = pipelines[index];
-                if (!draw.color.image && !draw.depth.image) continue;
-                // Complete preceding draws (or just the initial clear) before
-                // reading either attachment. Resume rendering with LOAD afterwards.
-                if (index != first || clear) render_until(index);
+                // A writable prefix need not force a separate copy for every later
+                // depth reader. Split only at a layout conflict or a feedback copy.
+                const bool writes = MayWriteDepthStencil(pass_draws[index].raster);
+                const bool conflict = (depth_writes && draw.depth_sampling) || (depth_sampling && writes);
+                const bool snapshot = draw.color.image || draw.depth.image;
+                if (conflict || (snapshot && (index != first || clear))) render_until(index);
+                depth_sampling |= draw.depth_sampling;
+                depth_writes |= writes;
                 if (draw.color.image) copy_attachment(*pass.target.image, draw.color, VK_IMAGE_ASPECT_COLOR_BIT);
                 if (draw.depth.image) copy_attachment(*pass.depth->image, draw.depth, VK_IMAGE_ASPECT_DEPTH_BIT);
             }

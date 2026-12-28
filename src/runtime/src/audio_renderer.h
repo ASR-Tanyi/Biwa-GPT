@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "audio_effect.h"
 #include "audio_mixer.h"
 #include <array>
 #include <chrono>
@@ -59,7 +60,8 @@ class HeadlessAudioRenderer {
    private:
     friend class AudioMixer;
     struct Mix {
-        unsigned channels = 0;
+        std::vector<MixChannel> buffers;
+        std::vector<unsigned> effects;
         unsigned destination = 0;
         float gain = 1;
         std::array<float, 24 * 24> matrix{};
@@ -90,13 +92,15 @@ class HeadlessAudioRenderer {
         bool playing = false;
         bool reset_at_loop = false;
         unsigned channels = 0;
-        std::array<std::array<float, 2>, 6> gains{};
+        unsigned destination = 0;
+        std::array<std::array<float, 24>, 6> gains{};
         std::array<std::int16_t, 2> history{};
     };
 
     void Advance(Clock::time_point now, AudioBlock* block = nullptr);
     void AdvanceVoice(Voice& voice, std::uint64_t samples);
-    void Render(Voice& voice, AudioBlock& block);
+    void Render(Voice& voice);
+    void MixBlock(AudioBlock& block);
     void Routes(Voice& voice, std::span<const std::byte> data, std::span<const std::byte> channels);
     void UpdateMixes(std::span<const std::byte> mixes, std::span<const std::byte> sinks);
     void Decode(const GuestMemory& memory, Voice& voice, Wave& wave, std::span<const std::byte> data,
@@ -105,6 +109,8 @@ class HeadlessAudioRenderer {
     void UpdateVoice(const GuestMemory& memory, Voice& voice, std::span<const std::byte> bytes);
 
     std::vector<Mix> mixes_;
+    std::vector<unsigned> mix_order_;
+    std::vector<AudioEffect> effects_;
     std::array<unsigned, 6> sink_{0, 1, 2, 3, 4, 5};
     unsigned sink_channels_ = 2;
     bool logged_effect_ = false;

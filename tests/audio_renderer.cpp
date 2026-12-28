@@ -139,6 +139,128 @@ bool CheckUpdates() {
 
 // The PCM voice runs at half rate with half gain. A second renderer decodes
 // predictor 1 (y[n-1] + signed nibble * 16), mixed with an audout impulse.
+bool CheckEffects() {
+    using namespace biwa::runtime;
+    AudioEffect effect;
+    std::array<std::byte, 0xc0> data{};
+    std::array<MixChannel, 6> channels{};
+    constexpr unsigned one = 1 << 14;
+    const auto configure = [&] {
+        std::size_t budget = 1024 * 1024;
+        return effect.Configure(data, 6, budget);
+    };
+    data[0] = std::byte{3};
+    data[2] = std::byte{1};
+    Store(data, 0x2c, 0x60006u);
+    for (unsigned i = 0; i < 6; ++i) {
+        data[0x20 + i] = std::byte(i);
+        data[0x26 + i] = std::byte(i ^ 1);
+    }
+    Store(data, 0x30, 2500u);
+    Store(data, 0x34, 5u);
+    Store(data, 0x3c, one);
+    Store(data, 0x40, one / 2);
+    Store(data, 0x44, one);
+    Store(data, 0x48, one / 4);
+    if (!configure()) return false;
+    channels[0][0] = 1;
+    channels[5][0] = 0.5f;
+    effect.Process(channels);
+    if (channels[1][0] != 0.25f || channels[4][0] != 0.125f || channels[0][0] != 0) return false;
+    // A repeated update keeps history. A disabled slot must lose its tail.
+    if (!configure()) return false;
+    channels = {};
+    effect.Process(channels);
+    if (channels[1][0] != 1 || channels[4][0] != 0.5f) return false;
+    channels = {};
+    effect.Process(channels);
+    if (channels[1][0] != 0.5f) return false;
+    data[2] = std::byte{};
+    if (configure()) return false;
+    data[2] = std::byte{1};
+    if (!configure()) return false;
+    channels = {};
+    effect.Process(channels);
+    if (channels[1][0] != 0) return false;
+    std::size_t tiny = 8;
+    if (effect.Configure(data, 6, tiny)) return false;
+    data[0] = std::byte{4};
+    Store(data, 0x34, 1u);
+    Store(data, 0x38, one);
+    Store(data, 0x3c, 60 * one);
+    Store(data, 0x44, one);
+    Store(data, 0x48, 2 * one);
+    Store(data, 0x4c, one / 2);
+    Store(data, 0x54, one);
+    Store(data, 0x58, one);
+    if (!configure()) return false;
+    channels[0][0] = 1;
+    bool late = false;
+    for (unsigned tick = 0; tick < 40; ++tick) {
+        effect.Process(channels);
+        if (tick < 12 && channels[1] != MixChannel{}) return false;
+        if (tick == 12 && channels[1][0] != 0.6f) return false;
+        if (tick > 17 && channels[1] != MixChannel{}) late = true;
+        channels = {};
+    }
+    data[0x26] = std::byte{6};
+    return late && !configure();
+}
+
+bool CheckSubmixDelay() {
+    using namespace biwa::runtime;
+    GuestMemory memory;
+    const std::int16_t impulse = 2000;
+    if (!memory.Map(kSamples, 0x1000, GuestAccess::kRead | GuestAccess::kWrite) ||
+        !memory.Write(kSamples, std::as_bytes(std::span(&impulse, 1)))) return false;
+    constexpr std::array<std::uint32_t, 13> words{48000, 240, 4, 1, 1, 1, 1, 0, 1, 0, 0, 0, kRev15};
+    auto stream = std::make_shared<HeadlessAudioRenderer>(*AudioRendererConfig::Parse(words));
+    auto input = Packet();
+    constexpr unsigned effect = kVoiceInput + 0x188, mix = effect + 0xc0;
+    input.insert(input.begin() + mix, 0x930, std::byte{});
+    Store(input, 6 * 4, 0x930u);
+    Store(input, 15 * 4, static_cast<unsigned>(input.size()));
+    Store(input, kVoiceInput + 11, std::uint8_t{2});
+    Store(input, kVoiceInput + 0x18, 1u);
+    Store(input, kVoiceInput + 0x20, 1.f);
+    Store(input, kVoiceInput + 0x70, 1u);
+    Store(input, kVoiceInput + 0x80, std::uint64_t{2});
+    Store(input, kVoiceInput + 0x8c, 1u);
+    Store(input, kVoiceInput - 0x70 + 4, 1.f);
+    Store(input, mix, 0.5f);
+    Store(input, mix + 8, 2u);
+    Store(input, mix + 0x10, 1u);
+    Store(input, mix + 0x24 + (24 + 1) * 4, 1.f);
+    input[effect] = std::byte{3};
+    Store(input, effect + 4, 1u);
+    input[effect + 0x26] = std::byte{1};
+    Store(input, effect + 0x2c, 0x10001u);
+    Store(input, effect + 0x30, 160u);
+    Store(input, effect + 0x34, 160u);
+    Store(input, effect + 0x3c, 16384u);
+    Store(input, effect + 0x44, 16384u);
+    const auto start = AudioClock::time_point{} + 1s;
+    if (!stream->Update(memory, input, 4096, start)) return false;
+    stream->Start(start);
+    AudioMixer mixer;
+    mixer.renderers.push_back(stream);
+    const auto path = std::filesystem::path("audio-delay-" + std::to_string(AudioClock::now().time_since_epoch().count()) + ".wav");
+    if (!mixer.Open(path, false)) return false;
+    mixer.Advance(start);
+    mixer.Advance(start + 165ms);
+    if (!mixer.Finish()) return false;
+    std::ifstream file(path, std::ios::binary);
+    file.seekg(44);
+    std::array<PcmBlock, 33> blocks{};
+    file.read(reinterpret_cast<char*>(blocks.data()), sizeof(blocks));
+    file.close();
+    std::filesystem::remove(path);
+    // Only the delayed right output is routed. The source stopped 32 blocks ago.
+    const auto sample = blocks.back()[1];
+    blocks.back()[1] = 0;
+    return file && sample == 1000 && blocks == decltype(blocks){};
+}
+
 bool CheckMixer() {
     using namespace biwa::runtime;
     GuestMemory memory;
@@ -230,7 +352,7 @@ bool CheckMixer() {
 }  // namespace
 
 int main() {
-    if (!CheckWorkSizes() || !CheckUpdates() || !CheckMixer()) {
+    if (!CheckWorkSizes() || !CheckUpdates() || !CheckEffects() || !CheckSubmixDelay() || !CheckMixer()) {
         std::cerr << "Audio renderer sizing, update layout, frame event, or voice progress mismatch\n";
         return 1;
     }

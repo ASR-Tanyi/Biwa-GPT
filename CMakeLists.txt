@@ -50,7 +50,7 @@ add_library(biwa_runtime STATIC src/runtime/src/flat.c src/runtime/src/module.c 
 target_include_directories(biwa_runtime PUBLIC src/runtime/include)
 target_link_libraries(biwa_runtime PUBLIC biwa_a64_headers PRIVATE biwa_a64)
 
-add_library(biwa_boot STATIC src/runtime/src/audio_mixer.cpp src/runtime/src/audio_renderer.cpp src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
+add_library(biwa_boot STATIC src/runtime/src/audio_effect.cpp src/runtime/src/audio_mixer.cpp src/runtime/src/audio_renderer.cpp src/runtime/src/boot.cpp src/runtime/src/ipc.cpp src/runtime/src/memory.cpp
     src/runtime/src/save_data.cpp
     src/runtime/src/shared_fonts.cpp src/runtime/src/threads.cpp src/runtime/src/trace.cpp)
 set_source_files_properties(src/runtime/src/memory.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
@@ -244,6 +244,7 @@ install(FILES ports/homebrew/libnx-probe/main.c ports/homebrew/libnx-probe/port.
 install(FILES "${biwa_frame_port_dir}/port.cpp" DESTINATION ports/synthetic/frame)
 install(FILES ports/retail/echoes-of-wisdom/port.json ports/retail/echoes-of-wisdom/port.cpp
     ports/retail/echoes-of-wisdom/reload.txt ports/retail/echoes-of-wisdom/ruins.txt
+    ports/retail/echoes-of-wisdom/ruins-guards.txt
     DESTINATION ports/retail/echoes-of-wisdom)
 install(FILES "${biwa_frame_manifest}" DESTINATION examples/first-frame RENAME manifest.json)
 install(FILES "${biwa_frame_fixture}" DESTINATION examples/first-frame/exefs RENAME main)

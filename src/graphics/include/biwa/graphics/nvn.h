@@ -305,12 +305,21 @@ class NvnFrame {
     using UniformBindings = std::array<StageUniforms, kNvnShaderStages>;
     static void InheritUniforms(StageUniforms& local, const StageUniforms& inherited);
 
+    struct IndexedArguments {
+        std::uint32_t count, instances, first_index;
+        std::int32_t base_vertex;
+        std::uint32_t base_instance;
+    };
+    static_assert(sizeof(IndexedArguments) == 20);
+
     struct IndexRange {
         std::uint64_t buffer;
         std::uint64_t address;
         std::uint32_t count;
         std::int32_t base_vertex;
         std::uint8_t index_size;
+        std::uint64_t argument_buffer = 0;
+        std::uint64_t argument_address = 0;
     };
 
     struct ClearDepthTarget {
@@ -691,7 +700,7 @@ class NvnFrame {
                                    std::string_view operation);
     template <bool many> BiwaNsoResult BindVertexBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
-    enum class DrawKind { kArrays, kArraysInstanced, kElementsBaseVertex, kElementsInstanced };
+    enum class DrawKind { kArrays, kArraysInstanced, kElementsBaseVertex, kElementsInstanced, kElementsIndirect };
     template <DrawKind kind> BiwaNsoResult RecordDraw(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult UpdateUniformBuffer(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult CallCommands(BiwaCpu& cpu, BiwaNsoContext& context);

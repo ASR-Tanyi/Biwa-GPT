@@ -1417,6 +1417,9 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
     constexpr auto index_buffer = kMemory + 0x6e00;
     constexpr auto index_address = kSecondStorage + 0x4100;
     constexpr std::array<std::uint32_t, 3> good_indices{1, 2, 3};
+    constexpr auto arguments = index_address + 32;
+    constexpr std::array<std::uint32_t, 5> indirect{3, 1, 1, UINT32_MAX, 8};
+    constexpr std::array<std::uint32_t, 5> invalid{3, 1, UINT32_MAX, 0, 0};
     constexpr std::array<std::uint32_t, 3> bad_indices{1, 2, 4};
     constexpr auto raster_data = data + 0xa0;
     constexpr biwa::graphics::FrameViewport viewport{0.5f, 0.5f, 48.f, 32.f};
@@ -1450,7 +1453,7 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnTextureInitialize", {red_texture, texture_builder}) || cpu.x[0] != 1 ||
         !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4000, sizeof(triangle)}) ||
         !call("nvnBufferInitialize", {buffer, buffer_builder}) || cpu.x[0] != 1 ||
-        !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4100, sizeof(good_indices)}) ||
+        !call("nvnBufferBuilderSetStorage", {buffer_builder, pool, 0x4100, 32 + sizeof(indirect)}) ||
         !call("nvnBufferInitialize", {index_buffer, buffer_builder}) || cpu.x[0] != 1 ||
         !Write(&memory, index_address, &bad_indices, sizeof(bad_indices)) ||
         !Write(&memory, uniform, &triangle, sizeof(triangle)) ||
@@ -1574,7 +1577,10 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         !call("nvnCommandBufferBindBlendState", {command, blend}) ||
         !Write(&memory, raster_data, &instance_color, sizeof(instance_color)) ||
         !call("nvnCommandBufferSetBlendColor", {command, raster_data}) ||
-        !call("nvnCommandBufferDrawElementsInstanced", {command, 5, 2, 3, index_address, UINT32_MAX, 7, 2}) ||
+        !call("nvnCommandBufferDrawElementsInstanced", {command, 5, 2, 3, index_address, UINT32_MAX, 7, 1}) ||
+        call("nvnCommandBufferDrawElementsIndirect", {command, 5, 2, index_address, arguments + 4}) ||
+        !Write(&memory, arguments, &invalid, sizeof(invalid)) ||
+        !call("nvnCommandBufferDrawElementsIndirect", {command, 5, 2, index_address + 12, arguments}) ||
         // The wrong stencil reference cannot reject a color-only draw. Reattach
         // depth without rebinding state and reject one draw per failing test.
         !call("nvnCommandBufferSetStencilRef", {command, 3, 0x1b}) ||
@@ -1596,6 +1602,10 @@ bool TestMultipleResources(GuestMemory& memory, BiwaNsoContext& context, BiwaGue
         call("nvnBufferFinalize", {index_buffer}) ||
         call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
         !Write(&memory, index_address, &good_indices, sizeof(good_indices)) ||
+        // The indirect draw must reject a wrapping first index and re-read both buffers on retry.
+        call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
+        !Write(&memory, index_address + 16, &good_indices, sizeof(good_indices)) ||
+        !Write(&memory, arguments, &indirect, sizeof(indirect)) ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data}) ||
         // Inspect the R8 blit at raw row zero before presenting the same
         // texture from the lower-left origin below.
@@ -2152,6 +2162,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     bool indexed_banks = false;
     constexpr auto shadow_program = kMemory + 0xec00;
     bool shadow_first = false;
+    bool mixed_depth = false;
+    constexpr auto depth_state = kMemory + 0xae0;
     bool blend_mask = false;
     unsigned alpha_compare = 8;
     float reference = 0;
@@ -2229,6 +2241,15 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if (!Write(&memory, data + 0xc0, &called, sizeof(called)) ||
             !call("nvnCommandBufferCallCommands", {kCommand, 1, data + 0xc0}) ||
             !call("nvnDeviceFinalizeCommandHandle", {kDevice, called}) ||
+            (mixed_depth && (
+                !call("nvnDepthStencilStateSetDefaults", {depth_state}) ||
+                !call("nvnDepthStencilStateSetDepthTestEnable", {depth_state, 1}) ||
+                !call("nvnDepthStencilStateSetDepthWriteEnable", {depth_state, 1}) ||
+                !call("nvnDepthStencilStateSetDepthFunc", {depth_state, 1}) ||  // NEVER preserves the clear.
+                !call("nvnCommandBufferBindDepthStencilState", {kCommand, depth_state}) ||
+                !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) ||
+                !call("nvnDepthStencilStateSetDefaults", {depth_state}) ||
+                !call("nvnCommandBufferBindDepthStencilState", {kCommand, depth_state}))) ||
             (shadow_first && (
                 !call("nvnCommandBufferBindProgram", {kCommand, shadow_program, 2}) ||
                 !call("nvnDeviceGetTextureHandle", {kDevice, 256, 257}) ||
@@ -2998,6 +3019,15 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Read-only depth sampling should not copy the attachment\n";
         return false;
     }
+    // The first draw samples a writable attachment. Only it requires a snapshot.
+    mixed_depth = true;
+    if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255} ||
+        nvn.render_stats().depth_copies != after_depth.depth_copies + 1 ||
+        nvn.render_stats().depth_reads != after_depth.depth_reads + 1) {
+        std::cerr << "A depth writer should not force copies for subsequent readers\n";
+        return false;
+    }
+    mixed_depth = false;
     active_depth = 0;
     if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255} ||
         !call("nvnTextureFinalize", {shadow})) {
