@@ -72,7 +72,7 @@ add_library(biwa_graphics STATIC src/graphics/src/maxwell.cpp src/graphics/src/n
     src/graphics/src/vulkan_frame.cpp src/graphics/src/disk_cache.cpp src/graphics/src/nvmap.cpp
     src/graphics/src/vp9.cpp)
 set(cache_version "biwa-${PROJECT_VERSION}-v1")
-foreach(input IN ITEMS src/maxwell.cpp include/biwa/graphics/maxwell.h src/disk_cache.cpp src/disk_cache.h
+foreach(input IN ITEMS src/maxwell.cpp src/maxwell_flow.h include/biwa/graphics/maxwell.h src/disk_cache.cpp src/disk_cache.h
                        include/biwa/graphics/frame.h include/biwa/graphics/nvn.h
                        src/nvn.cpp src/block_linear.h src/vulkan_frame.cpp src/blit_spirv.h src/position_color_spirv.h)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/${input}")

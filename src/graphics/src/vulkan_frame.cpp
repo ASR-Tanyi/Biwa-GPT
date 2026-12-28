@@ -434,7 +434,7 @@ struct VulkanFrame::Impl {
         const ComputeBatch& compute, std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
     Result<const DrawTextureLayout*> DrawLayout(const FrameDraw& draw);
     Result<VkDescriptorSet> PrepareSampled(const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch,
-        ImageAllocation* target, ImageAllocation* depth, bool clear, bool prior_draw, PreparedDraw& prepared,
+        ImageAllocation* target, ImageAllocation* depth, bool clear, bool prior_draw, bool read_depth, PreparedDraw& prepared,
         const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
         std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
     Status UploadSampled(ImageAllocation& image, const FrameSampledTexture& binding, bool base_written,
@@ -448,7 +448,7 @@ struct VulkanFrame::Impl {
                      std::span<const FrameDraw> draws, std::span<const PreparedDraw> draw_pipelines,
                      std::size_t first_draw, bool undefined) const;
     void ClearDepth(const FrameAttachment& target, const FrameDepthClear& clear);
-    VkRenderingAttachmentInfo UseDepth(const FrameAttachment& target);
+    VkRenderingAttachmentInfo UseDepth(const FrameAttachment& target, VkPipelineStageFlags sampling = 0);
     Result<std::uint32_t> MemoryType(std::uint32_t bits, VkMemoryPropertyFlags required,
                                       VkMemoryPropertyFlags preferred) const;
     void Transition(VkImage target, VkImageLayout before, VkImageLayout after,
@@ -532,7 +532,7 @@ struct VulkanFrame::Impl {
     VkBool32 depth_clamp_supported = VK_FALSE;
     VkBool32 clip_distance_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
-    bool fragment_subgroup_supported = false;
+    bool fragment_subgroup_supported = false, compute_subgroup_supported = false;
     VkBool32 fragment_atomics_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
     VkBool32 bc_supported = VK_FALSE;
@@ -843,9 +843,10 @@ Status VulkanFrame::Impl::ChooseDevice() {
             choice = {candidate, i, discrete};
             constexpr VkSubgroupFeatureFlags operations = VK_SUBGROUP_FEATURE_BASIC_BIT |
                 VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-            fragment_subgroup_supported = subgroup.subgroupSize > 0 && subgroup.subgroupSize <= 32 &&
-                (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
-                (subgroup.supportedOperations & operations) == operations;
+            const bool warp = subgroup.subgroupSize > 0 && subgroup.subgroupSize <= 32 &&
+                              (subgroup.supportedOperations & operations) == operations;
+            fragment_subgroup_supported = warp && (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT);
+            compute_subgroup_supported = warp && (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
             limits = properties.limits;
             dynamic_rendering_supported = dynamic.dynamicRendering;
             depth_clamp_supported = features.features.depthClamp;
@@ -1227,6 +1228,7 @@ Status VulkanFrame::Impl::UploadVolume(std::uint64_t key, FrameExtent extent, st
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {extent.width, extent.height, slices};
     BIWA_RETURN_IF_ERROR(UploadRegion(image, copy, rgba8));
+    image.initialized = true;
     RememberUpload(image, {0, 0}, rgba8);
     return {};
 }
@@ -1554,7 +1556,7 @@ struct VulkanFrame::Impl::ComputeBatch {
                     ++storage_count;
                 }
             }
-            cubes += (dispatch->shader->cubes | dispatch->shader->sampled_2d).count();
+            cubes += (dispatch->shader->cubes | dispatch->shader->sampled_2d | dispatch->shader->sampled_3d).count();
             ++uniform_count;
             if (!dispatch->shader->indexed_uniform_slots.empty()) {
                 if (kMaxwellUniformBytes > owner.limits.maxUniformBufferRange) {
@@ -1616,8 +1618,11 @@ void VulkanFrame::Impl::ReleaseComputePipeline(ComputePipeline& pipeline) {
 }
 
 Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shared_ptr<const MaxwellShader>& shader) {
+    if (shader->uses_subgroup && !compute_subgroup_supported) {
+        return Fail(Errc::kUnsupported, "compute shader needs ballot and shuffle in a subgroup of at most 32 lanes");
+    }
     const auto storage_count = std::ranges::count_if(shader->buffers, &MaxwellImageAccess::used);
-    const auto cube_count = (shader->cubes | shader->sampled_2d).count();
+    const auto cube_count = (shader->cubes | shader->sampled_2d | shader->sampled_3d).count();
     if (storage_count > limits.maxPerStageDescriptorStorageBuffers || cube_count > limits.maxPerStageDescriptorSamplers ||
         cube_count > limits.maxPerStageDescriptorSampledImages) {
         return Fail(Errc::kUnsupported, "compute buffers or cubemaps exceed Vulkan per-stage descriptor limits");
@@ -1653,7 +1658,7 @@ Result<const ComputePipeline*> VulkanFrame::Impl::ComputeProgram(const std::shar
             }
         }
         for (unsigned i = 0; i < shader->cubes.size(); ++i) {
-            if (shader->cubes[i] || shader->sampled_2d[i]) {
+            if (shader->cubes[i] || shader->sampled_2d[i] || shader->sampled_3d[i]) {
                 bindings.push_back({kMaxwellSampledImageBinding + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                     VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
             }
@@ -1767,13 +1772,84 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
             written.insert(use.image);
         }
     }
-    std::array<VkDescriptorImageInfo, kMaxwellSampledSlots> cubes{};
+    std::array<VkDescriptorImageInfo, kMaxwellSampledSlots> descriptors{};
+    std::array<ImageAllocation*, kMaxwellSampledSlots> sampled_images{};
     constexpr std::array wrap{VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
         VK_SAMPLER_ADDRESS_MODE_MAX_ENUM, VK_SAMPLER_ADDRESS_MODE_MAX_ENUM,
         VK_SAMPLER_ADDRESS_MODE_MAX_ENUM, VK_SAMPLER_ADDRESS_MODE_MAX_ENUM,
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-    for (unsigned i = 0; i < cubes.size(); ++i) {
+    const auto set_texture = [&](unsigned slot, ImageAllocation& image, VkImageView view,
+                                 const auto& binding) -> Status {
+        // Compute TEXS and TLDS on these views use level zero.
+        VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sampler.magFilter = binding.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sampler.minFilter = binding.min_filter % 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sampler.addressModeU = wrap[binding.wrap[0]];
+        sampler.addressModeV = wrap[binding.wrap[1]];
+        sampler.addressModeW = wrap[binding.wrap[2]];
+        VkSampler handle = VK_NULL_HANDLE;
+        BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateSampler(device, &sampler, nullptr, &handle), "create compute sampler"));
+        batch.samplers.push_back(handle);
+        descriptors[slot] = {handle, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        sampled_images[slot] = &image;
+        return {};
+    };
+    for (unsigned i = 0; i < descriptors.size(); ++i) {
+        if (dispatch.shader->sampled_3d[i]) {
+            const auto& volume = dispatch.volumes[i];
+            if (!volume || volume->min_filter > 5 || volume->mag_filter > 1 ||
+                std::ranges::any_of(volume->wrap, [&](auto mode) {
+                    return mode >= wrap.size() || wrap[mode] == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
+                })) {
+                return Failf(Errc::kUnsupported, "unsupported compute volume sampler at slot {}", i);
+            }
+            const auto it = images.find(volume->texture);
+            if (it == images.end() || it->second.type != VK_IMAGE_TYPE_3D || !it->second.initialized) {
+                return Failf(Errc::kUnsupported, "compute slot {} reads uninitialized volume", i);
+            }
+            auto& image = it->second;
+            const auto view = View(image, {image.format, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, VK_IMAGE_VIEW_TYPE_3D});
+            if (!view) return std::unexpected(view.error());
+            BIWA_RETURN_IF_ERROR(set_texture(i, image, *view, *volume));
+            continue;
+        }
         if (dispatch.shader->sampled_2d[i]) {
+            const auto& colors = dispatch.color_samples;
+            const auto color = std::ranges::find(colors, i, &FrameSampledTexture::slot);
+            if (color != colors.end()) {
+                if (color->first_level >= color->levels || !color->level_count ||
+                    color->level_count > color->levels - color->first_level || color->layer >= color->layers ||
+                    color->layer_count != 1 || color->min_filter > 5 || color->mag_filter > 1 ||
+                    color->anisotropy > 1.f || color->depth || color->compare_func ||
+                    std::ranges::any_of(color->wrap, [&](auto mode) {
+                        return mode >= wrap.size() || wrap[mode] == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
+                    })) {
+                    return Failf(Errc::kUnsupported, "unsupported compute color sampler at slot {}", i);
+                }
+                const auto format = ColorFormat(color->view_format);
+                const auto allocation = TargetImage(color->texture, color->extent, ColorFormat(color->format), format,
+                                                    false, color->levels, color->layers);
+                if (!allocation) return std::unexpected(allocation.error());
+                auto* image = allocation->image;
+                if (std::ranges::find(prepared.images, image, &PreparedDispatch::ImageUse::image) != prepared.images.end()) {
+                    return Fail(Errc::kUnsupported, "compute color sample aliases a storage image");
+                }
+                const auto prior = batch.written_slices.find(image);
+                BIWA_RETURN_IF_ERROR(UploadSampled(*image, *color, written.contains(image),
+                    prior == batch.written_slices.end() ? nullptr : &prior->second));
+                auto view = View(*image, {format, VK_IMAGE_ASPECT_COLOR_BIT, color->first_level, color->level_count,
+                                          color->layer, 1, VK_IMAGE_VIEW_TYPE_2D, color->swizzle, true});
+                if (!view) return std::unexpected(view.error());
+                if (color->mag_filter || color->min_filter % 2) {
+                    VkFormatProperties props{};
+                    vk.GetPhysicalDeviceFormatProperties(choice.device, format, &props);
+                    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+                        return Fail(Errc::kUnsupported, "compute color format lacks linear sampling");
+                    }
+                }
+                BIWA_RETURN_IF_ERROR(set_texture(i, *image, *view, *color));
+                continue;
+            }
             const auto& depth = dispatch.depth_samples[i];
             if (!depth || dispatch.shader->cubes[i] || std::ranges::any_of(depth->wrap, [&](auto mode) {
                     return mode >= wrap.size() || wrap[mode] == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
@@ -1795,7 +1871,8 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
             VkSampler handle = VK_NULL_HANDLE;
             BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateSampler(device, &sampler, nullptr, &handle), "create depth sampler"));
             batch.samplers.push_back(handle);
-            cubes[i] = {handle, *view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            descriptors[i] = {handle, *view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            sampled_images[i] = image;
             continue;
         }
         if (!dispatch.shader->cubes[i]) {
@@ -1865,13 +1942,11 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
         VkSampler handle = VK_NULL_HANDLE;
         BIWA_RETURN_IF_ERROR(VkCheck(vk.CreateSampler(device, &sampler, nullptr, &handle), "create compute cube sampler"));
         batch.samplers.push_back(handle);
-        cubes[i] = {handle, *view, layout};
+        descriptors[i] = {handle, *view, layout};
+        sampled_images[i] = image;
     }
-    for (unsigned i = 0; i < cubes.size(); ++i) {
-        if (cubes[i].imageView) {
-            const auto texture = dispatch.shader->sampled_2d[i] ? dispatch.depth_samples[i]->texture
-                                                                : dispatch.cubes[i]->texture;
-            auto* image = &images.at(texture);
+    for (auto* image : sampled_images) {
+        if (image) {
             if (std::ranges::find(prepared.images, image, &PreparedDispatch::ImageUse::image) == prepared.images.end()) {
                 prepared.images.push_back({image, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
             }
@@ -1903,10 +1978,10 @@ Result<PreparedDispatch> VulkanFrame::Impl::PrepareDispatch(const FrameDispatch&
                 kMaxwellStorageImageBinding + i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &views[i], nullptr, nullptr};
         }
     }
-    for (unsigned i = 0; i < cubes.size(); ++i) {
-        if (cubes[i].imageView) {
+    for (unsigned i = 0; i < descriptors.size(); ++i) {
+        if (descriptors[i].imageView) {
             writes[count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, prepared.set,
-                kMaxwellSampledImageBinding + i, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cubes[i], nullptr, nullptr};
+                kMaxwellSampledImageBinding + i, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &descriptors[i], nullptr, nullptr};
         }
     }
     for (unsigned i = 0; i < storage.size(); ++i) {
@@ -2242,7 +2317,7 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
 
 Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
     const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch, ImageAllocation* target,
-    ImageAllocation* depth, bool clear, bool prior_draw, PreparedDraw& prepared,
+    ImageAllocation* depth, bool clear, bool prior_draw, bool read_depth, PreparedDraw& prepared,
     const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
     std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
     constexpr std::array wrap{VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
@@ -2344,7 +2419,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                               (shadow || arrayed) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
             const auto stages = stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             auto* sampled = &image;
-            if (feedback) {
+            const bool in_place = read_depth && &image == depth;
+            if (feedback && !in_place) {
                 // All descriptors for this draw see the same pre-draw contents.
                 // The next feedback draw reuses the allocation after a read barrier.
                 const auto [it, inserted] = batch.snapshots.try_emplace(&image);
@@ -2403,7 +2479,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 }
             }
             const auto index = stage * kMaxwellSampledSlots + slot;
-            descriptors[index] = {cached->second, *view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            descriptors[index] = {cached->second, *view, in_place ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, index, 0, 1,
                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &descriptors[index], nullptr, nullptr});
         }
@@ -2423,6 +2500,13 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
     if (!pipeline_layout) {
         BIWA_RETURN_IF_ERROR(CreateDrawLayout());
     }
+    // Keep one layout for the whole pass. Writable feedback still needs
+    // the pre-draw snapshot, even if only one draw modifies depth or stencil.
+    const bool read_depth = depth && (depth->initialized || written.contains(depth)) &&
+        std::ranges::none_of(draws, [](const FrameDraw& draw) {
+            const auto& raster = draw.raster;
+            return (raster.depth_test && raster.depth_write) || raster.stencil_test;
+        });
     prepared.reserve(draws.size());
     std::erase_if(pipelines, [&](const DrawPipeline& pipeline) {
         if (pipeline.programmable &&
@@ -2433,7 +2517,7 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         return false;
     });
     for (const auto& draw : draws) {
-        if (draw.shaders[1] && draw.shaders[1]->fragment_subgroup && !fragment_subgroup_supported) {
+        if (draw.shaders[1] && draw.shaders[1]->uses_subgroup && !fragment_subgroup_supported) {
             return Fail(Errc::kUnsupported, "fragment shader needs ballot and shuffle with at most 32 lanes");
         }
         const auto resources = DrawLayout(draw);
@@ -2443,7 +2527,7 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         PreparedDraw result{};
         result.layout = *resources ? (*resources)->pipeline : pipeline_layout;
         if (*resources) {
-            const auto set = PrepareSampled(draw, **resources, batch, target, depth, clear, !prepared.empty(),
+            const auto set = PrepareSampled(draw, **resources, batch, target, depth, clear, !prepared.empty(), read_depth,
                                             result, written, compute, sample_uses);
             if (!set) {
                 return std::unexpected(set.error());
@@ -2657,7 +2741,7 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
         const auto bias = raster.depth_bias.value_or(FrameDepthBias{});
         vk.CmdSetDepthBiasEnable(commands, raster.depth_bias.has_value());
         vk.CmdSetDepthBias(commands, bias.units, bias.clamp, bias.factor);
-        vk.CmdSetDepthWriteEnable(commands, raster.depth_write);
+        vk.CmdSetDepthWriteEnable(commands, raster.depth_test && raster.depth_write);
         vk.CmdSetDepthCompareOp(commands, static_cast<VkCompareOp>(raster.depth_compare - 1));
         vk.CmdSetStencilTestEnable(commands, raster.stencil_test);
         for (std::uint32_t face = 0; face < raster.stencil.size(); ++face) {
@@ -2702,19 +2786,22 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
     vk.CmdEndRendering(commands);
 }
 
-VkRenderingAttachmentInfo VulkanFrame::Impl::UseDepth(const FrameAttachment& target) {
+VkRenderingAttachmentInfo VulkanFrame::Impl::UseDepth(const FrameAttachment& target, VkPipelineStageFlags sampling) {
     auto& image = *target.image;
     const auto load = image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
                                                                 VK_ATTACHMENT_LOAD_OP_LOAD;
-    UseImage(image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    const auto layout = sampling ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    UseImage(image, layout, sampling | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 (sampling ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT));
     VkRenderingAttachmentInfo attachment{};
     attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     attachment.imageView = target.view;
     attachment.imageLayout = image.layout;
     attachment.loadOp = load;
-    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    // NONE guarantees no store access races the shader reads.
+    attachment.storeOp = sampling ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
     return attachment;
 }
 
@@ -2765,6 +2852,13 @@ void VulkanFrame::Impl::UseImage(ImageAllocation& target, VkImageLayout layout, 
     constexpr auto writes = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_MEMORY_WRITE_BIT;
+    // Repeated reads in the same layout are already visible within the
+    // previous destination scope. Retain its full scope for the next writer.
+    if (!(access & writes) && !(target.access & writes) && target.layout == layout &&
+        !(stage & ~target.stage) && !(access & ~target.access)) {
+        ++render_stats.reused_reads;
+        return;
+    }
     if (!guest_upload && (access & writes)) ForgetUploads(target);
     Transition(target.image, target.layout, layout, target.stage, stage, target.access, access,
                target.aspect, target.levels, target.layers);
@@ -3729,7 +3823,13 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         const auto& pass = std::get<PreparedPass>(prepared[i]);
         const auto& desc = std::get<FramePass>(work[i]);
         if (pass.target.view || !desc.texture) {
+            VkPipelineStageFlags depth_sampling = 0;
             for (const auto& [source, stages] : pass.sample_uses) {
+                if (pass.depth && source == pass.depth->image) {
+                    depth_sampling = stages;
+                    ++render_stats.depth_reads;
+                    continue;
+                }
                 UseImage(*source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages, VK_ACCESS_SHADER_READ_BIT);
             }
             const auto pass_draws = draws.subspan(desc.first_draw, desc.draw_count);
@@ -3743,7 +3843,7 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
                 }
-                const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth)) : std::nullopt;
+                const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth, depth_sampling)) : std::nullopt;
                 RecordDraws(pass.target, depth ? &*depth : nullptr, clear, pass_draws.subspan(first, end - first),
                             pipelines.subspan(first, end - first), desc.first_draw + first, discard);
                 clear.reset();
@@ -3751,6 +3851,8 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 first = end;
             };
             const auto copy_attachment = [&](ImageAllocation& source, PreparedDraw::Snapshot use, VkImageAspectFlags aspect) {
+                if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) ++render_stats.depth_copies;
+                else ++render_stats.color_copies;
                 auto& snapshot = *use.image;
                 UseImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_READ_BIT);

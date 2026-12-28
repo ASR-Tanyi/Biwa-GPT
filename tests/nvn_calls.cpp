@@ -1684,6 +1684,7 @@ bool TestCache(const std::filesystem::path& directory) {
     shader.indexed_uniform_slots = {2};
     shader.sampled_2d.set(31);
     shader.sampled_2d_array.set(7);
+    shader.sampled_3d.set(4);
     shader.varyings.set(127);
     shader.folded_inputs.set(64);
     if (!cache.SaveShader(key, shader) || DiskCache(root, {2}).LoadShader(key) || cache.LoadShader({8})) return false;
@@ -1692,6 +1693,7 @@ bool TestCache(const std::filesystem::path& directory) {
         !loaded->compute || loaded->compute->local_size != shader.compute->local_size ||
         loaded->compute->shared_bytes != 64 || !loaded->images[5].read || !loaded->buffers[30].write ||
         loaded->varyings != shader.varyings || loaded->folded_inputs != shader.folded_inputs ||
+        loaded->sampled_3d != shader.sampled_3d ||
         loaded->sampled_2d != shader.sampled_2d || loaded->sampled_2d_array != shader.sampled_2d_array ||
         loaded->indexed_uniform_slots != shader.indexed_uniform_slots) return false;
     const auto corrupt = [&](std::string_view extension) {
@@ -1874,6 +1876,44 @@ bool TestPresentation() {
            raw && *raw && (*raw)->corner == Rgba8{255, 0, 0, 255} && (*raw)->center == Rgba8{0, 255, 0, 255};
 }
 
+bool TestComputeVolumeAndStorage() {
+    using namespace biwa::graphics;
+    auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {8, 8});
+    if (!frame) return frame.error().code() == biwa::Errc::kNotFound;
+    // Select slice 1 of a two-slice volume. Round trip the red component
+    // through local memory, then update a byte and atomically increment a word.
+    constexpr auto code = std::to_array<std::uint64_t>({
+        0, 0x4c9807800c870000, 0x4c9807800c970001, 0x0103f0000007f002,
+        0, 0x0103f0000007f003, 0x0103f4000007f004, 0xd940008080470206,
+        0, 0xef5400000007ff06, 0xef4410000007ff09, 0xeedc200000070009,
+        0, 0x010000000ab7f005, 0xeed8200000570005, 0x010000000027f005,
+        0, 0xed0300008057000a, 0xeedc200000c7000a, 0xe30000000007000f,
+    });
+    auto shader = TranslateMaxwellCompute(std::as_bytes(std::span(code)), biwa::test::kResourcesLayout, {});
+    if (!shader || !shader->sampled_3d[0] || !shader->buffers[17].read || !shader->buffers[17].write) return false;
+    FrameDispatch job{{1, 1, 1}, std::make_shared<MaxwellShader>(std::move(*shader))};
+    job.constants.resize(kMaxwellComputeDriverWords);
+    constexpr auto member = kMaxwellBufferBase + 4 * 17;
+    job.constants[member] = 0x2000;
+    job.constants[member + 2] = 16;
+    job.buffers[17] = FrameBufferData{0x2000, std::vector<std::byte>(16)};
+    const std::array<std::uint32_t, 4> initial{0, 0x12345678, 7, 0};
+    std::memcpy(job.buffers[17].bytes.data(), initial.data(), sizeof(initial));
+    job.volumes[0] = FrameVolumeSample{8, {0, 0, 0}, 0, 0};
+    std::array<std::byte, 8> texels{};
+    texels[4] = std::byte{255};
+    if (!frame->UploadVolume(8, {1, 1}, 2, texels)) return false;
+    const std::array<FrameCommand, 1> commands{job};
+    std::vector<FrameBufferData> writes;
+    if (const auto status = frame->SubmitCommands(commands, {}, {}, &writes); !status) {
+        std::cerr << status.error() << '\n';
+        return false;
+    }
+    constexpr std::array<std::uint32_t, 4> expected{0x3f800000, 0x1234ab78, 9, 7};
+    return writes.size() == 1 && writes[0].bytes.size() == sizeof(expected) &&
+           !std::memcmp(writes[0].bytes.data(), expected.data(), sizeof(expected));
+}
+
 bool TestComputeDepth() {
     using namespace biwa::graphics;
     auto frame = VulkanFrame::Create(FrameMode::kOffscreen, {8, 8});
@@ -1901,7 +1941,27 @@ bool TestComputeDepth() {
     if (writes.size() != 1 || writes[0].address != 0x2000 || writes[0].bytes.size() != 4) return false;
     float value;
     std::memcpy(&value, writes[0].bytes.data(), sizeof(value));
-    return value > 0.374999f && value < 0.375001f;
+    if (!(value > 0.374999f && value < 0.375001f)) return false;
+
+    // The same binding point can instead be a color texel fetch. Query
+    // dimensions first, before the instruction that identifies the 2D view.
+    constexpr auto fetch = std::to_array<std::uint64_t>({
+        0, 0x4c9807800c870000, 0x4c9807800c970001, 0xdf4800818047ff04,
+        0, 0xda40008ffff7ff02, 0xeedc200000070002, 0xe30000000007000f,
+    });
+    auto color = TranslateMaxwellCompute(std::as_bytes(std::span(fetch)), biwa::test::kResourcesLayout, {});
+    if (!color || !color->sampled_2d[0] || color->cubes.any()) return false;
+    job.shader = std::make_shared<MaxwellShader>(std::move(*color));
+    job.depth_samples[0].reset();
+    job.color_samples.push_back({.slot = 0, .texture = 9, .extent = {1, 1}, .format = FrameColorFormat::kRgba8,
+        .view_format = FrameColorFormat::kRgba8, .levels = 1, .layers = 1, .level_count = 1,
+        .swizzle = 2 | (3 << 3) | (4 << 6) | (5 << 9),
+        .load = [](unsigned, unsigned) { return std::vector<std::byte>(4, std::byte{255}); }});
+    const std::array<FrameCommand, 1> sample{job};
+    writes.clear();
+    if (!frame->SubmitCommands(sample, {}, {}, &writes) || writes.size() != 1 || writes[0].bytes.size() != 4) return false;
+    std::memcpy(&value, writes[0].bytes.data(), sizeof(value));
+    return value == 1.f;
 }
 
 bool TestHdrBlit() {
@@ -2174,12 +2234,14 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
                 !call("nvnDeviceGetTextureHandle", {kDevice, 256, 257}) ||
                 !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, cpu.x[0]}) ||
                 !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}) ||
+                !call("nvnCommandBufferBarrier", {kCommand, 0x10}) ||
                 !call("nvnCommandBufferBindProgram", {kCommand, program, 2}) ||
                 !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, texture_handle}))) ||
             (clear_gpu && !sparse && !(indexed_draw
                 ? call("nvnCommandBufferDrawElementsBaseVertex", {kCommand, 4, 2, 3, vertices + 128, first_vertex})
                 : call("nvnCommandBufferDrawArrays", {kCommand, 4, first_vertex, 3}))) ||
-            (repeat_draw && !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3})) ||
+            (repeat_draw && (!call("nvnCommandBufferBarrier", {kCommand, 0x10}) ||
+                             !call("nvnCommandBufferDrawArrays", {kCommand, 4, 0, 3}))) ||
             (clear_gpu && sparse && !call("nvnCommandBufferDrawArraysInstanced", {kCommand, 4, 0, 3, 1, 1})) ||
             !call("nvnCommandBufferEndRecording", {kCommand})) {
             return false;
@@ -2235,6 +2297,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     auto feedback = biwa::test::kSampledFragment;
     feedback.code[5] = 0x0883e80000070000; // FADD32I.FTZ R0, R0, 0.25
     feedback.code[6] = 0xe30000000007000f;
+    const auto before_feedback = nvn.render_stats();
     repeat_draw = true;
     if (!call("nvnTexturePoolRegisterTexture", {descriptors, 257, kTexture, 0}) ||
         !write_stage(fragment, feedback.header, feedback.code) ||
@@ -2242,6 +2305,12 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         !run(257, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{160, 0, 0, 255} ||
         !call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0})) {
         std::cerr << "Color attachment feedback missed the clear or preceding draw\n";
+        return false;
+    }
+    const auto after_feedback = nvn.render_stats();
+    if (after_feedback.merged_barriers != before_feedback.merged_barriers + 1 ||
+        after_feedback.color_copies != before_feedback.color_copies + 2) {
+        std::cerr << "Attachment-only barrier should fold while retaining both snapshots\n";
         return false;
     }
     repeat_draw = false;
@@ -2891,6 +2960,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     const auto recorded = cpu.x[0];
+    const auto before_depth = nvn.render_stats();
     active_depth = shadow;
     if (!Write(&memory, data + 0xc0, &recorded, sizeof(recorded)) ||
         !call("nvnQueueSubmitCommands", {kQueue, 1, data + 0xc0}) || !run(256, true) ||
@@ -2921,6 +2991,13 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     }
     shadow_first = false;
     if (!call("nvnProgramFinalize", {shadow_program})) return false;
+    const auto after_depth = nvn.render_stats();
+    // This vertex program reads a storage buffer, so retain the barrier.
+    if (after_depth.merged_barriers != before_depth.merged_barriers ||
+        after_depth.depth_reads <= before_depth.depth_reads || after_depth.depth_copies != before_depth.depth_copies) {
+        std::cerr << "Read-only depth sampling should not copy the attachment\n";
+        return false;
+    }
     active_depth = 0;
     if (!run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{128, 0, 0, 255} ||
         !call("nvnTextureFinalize", {shadow})) {
@@ -3426,6 +3503,6 @@ int main(int argc, char** argv) {
     return TestMultipleResources(memory, context, lookup, nvn) &&
            TestSampledGraphics(memory, context, lookup, nvn) &&
            TestCompute(memory, context, lookup, nvn) &&
-           TestPresentation() && TestDisplayBlit() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || (TestFrameDump(argv[1]) && TestCache(argv[1]))) &&
+           TestPresentation() && TestDisplayBlit() && TestComputeVolumeAndStorage() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || (TestFrameDump(argv[1]) && TestCache(argv[1]))) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
 }

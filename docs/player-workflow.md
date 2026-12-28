@@ -128,7 +128,9 @@ Use the Windows x64 dev kit, a Vulkan 1.3 driver, CMake 3.28 or later, Ninja and
 .\eow-play\echoes-of-wisdom.exe --fastmem --stats --strict-ipc --ephemeral-save --romfs "D:\Dumps\EOW\romfs.bin" 2> .\fastmem.log
 ```
 
-`--stats` writes a line after each second of presentations and a whole-run summary at exit. FPS and nearest-rank P99 use host time between completed guest presents, including pacing and optional readback. The first present has no interval. Passes count Vulkan dynamic rendering scopes and barriers count pipeline barrier commands. Pipeline time is cumulative CPU time inside Vulkan graphics and compute pipeline creation calls. Use a run without frame dumps to measure interactive performance.
+`--stats` writes a line after each second of presentations and a whole-run summary at exit. FPS and nearest-rank P99 use host time between completed guest presents, including pacing and optional readback. The first present has no interval. Passes count Vulkan dynamic rendering scopes and barriers count pipeline barrier commands. Pipeline time is cumulative CPU time inside Vulkan graphics and compute pipeline creation calls.
+
+`depth_reads` counts passes that sample their depth attachment in place. `depth_copies` and `color_copies` count pre-draw snapshots. `reused_reads` counts image reads already covered by the previous synchronization scope. `merged_barriers` counts NVN barriers removed between compatible draws. Use a run without frame dumps to measure interactive performance.
 
 The WASAPI summary counts endpoint event callbacks, the longest gap between callbacks, 5 ms blocks submitted, and blocks dropped when the host queue filled. An underrun is an observed empty endpoint after a successful refill. Repeated empty callbacks count once until the next refill. This estimate can miss short gaps. Offscreen runs report `bypassed`.
 
@@ -467,7 +469,7 @@ The optimized runs reused 245,366,784 bytes of full image uploads with zero imag
 
 ### Extended Suthorn Ruins replay and profiles
 
-Use the same opening save, copied into a disposable directory. The shipped script selects the first slot, waits for loading, opens Key Items and System, presses Minus, and moves north onto the descending platform. A frame limit of 2320 ends on the lower landing after the second menu visit. The optional tail through 2600 adds a bomb throw, sword inputs and movement. To compare memory modes, make a second copy of the original save, choose a new profile and frame directory, and add `--fastmem`.
+Use the same opening save, copied into a disposable directory. The shipped script selects the first slot, waits for loading, opens Key Items and System, presses Minus, and moves north onto the descending platform. A frame limit of 2320 ends on the lower landing after the second menu visit. The optional tail through 2600 adds a bomb throw, sword inputs and movement. Continue to 3200 for the staircase and upper landing. To compare memory modes, make a second copy of the original save, choose a new profile and frame directory, and add `--fastmem`.
 
 ```sh
 ./eow-play/echoes-of-wisdom --offscreen --strict-ipc --stats --romfs /path/to/romfs.bin \
@@ -482,3 +484,24 @@ The saved title and gameplay profiles supplied 432 additional entries. The fresh
 The lower corridor exposed a missing `CMLT V0.4S, V0.4S, #0` lowering after the bomb exploded at present 2471. At `cb846cd` both Checked and Fastmem completed the 2600-present route with 188 shader hits each, unchanged saves and clean Checked synchronization validation. Fourteen sampled title and loading images matched byte for byte. Animated effects differed slightly between modes. Both showed the explosion, jump prompt and movement past the obstacle to the stairs.
 
 An isolated warm Fastmem repeat of the saved title benchmark at `cb846cd` matched present 295 with 38,553,049 interpreted instructions and 42 shader hits. With `--stats` and frame dumping enabled, Lavapipe recorded 1,650 rendering scopes, 18,936 barriers and 40 pipeline creations totaling 1,258.3 ms. P99 was 2,384.17 ms between guest presentations. These software-rendering measurements exercise the counters. Measure windowed performance and WASAPI callbacks separately on the target PC.
+
+### RomFS coverage and the upper landing
+
+The offline audit of the full local RomFS checked 20,057 texture records across 23 formats. All computed mip offsets and storage sizes matched. All 65,998 attributes in 11,236 vertex streams fit their strides and buffer sizes. Lavapipe supported all 20 vertex formats. The scan included embedded containers. Its scripts, game data and generated modules stay outside the repository.
+
+All 29,033 program variations translated. They use 4,747 distinct vertex stages, 4,209 fragment stages and 35 compute stages. All 7,089 distinct graphics pairs passed the varying checks. The 8,991 standalone modules and 4,215 fragment variants linked against actual vertex output masks passed `spirv-val --target-env vulkan1.3`. The offline harness enabled floating-point vertex inputs and used RGBA8 storage image bindings for compute. Actual vertex classes, textures, descriptor bindings and render targets depend on the draw or dispatch. Offline validation cannot establish visual correctness for every combination.
+
+Device creation enables supported clip distances, fragment stores and atomics, and extended storage image formats. Vulkan reports subgroup support per stage. Biwa checks for basic, ballot and shuffle operations and a subgroup size of at most 32 before using those shaders in fragment or compute pipelines. Lavapipe reported eight lanes. ASTC uses the CPU fallback on this driver.
+
+Use `--frame-limit 3200` with the replay above to climb the stairs. Both modes reached the closed wall on the upper landing and picked up a bomb. The route ends there. Both disposable saves matched the original. Fourteen sampled title and loading frames from 200 through 750 matched the earlier captures byte for byte in both modes. Animated gameplay frames can differ in timing.
+
+| First 2,600 presents | Passes at `6ccfc66` | Passes after | Barriers at `6ccfc66` | Barriers after |
+| --- | ---: | ---: | ---: | ---: |
+| Fastmem | 108,487 | 73,796 | 749,925 | 337,326 |
+| Checked | 95,243 | 66,537 | 659,715 | 305,829 |
+
+Counts are sums of `--stats` intervals through present 2600. Loading duration can change the mix of frames. Fastmem averaged 59.74 passes and 402.67 barriers per present over 961–1200 before the change, then 40 and 174. The renderer sampled depth in place once per present in this interval. It retained snapshots when a draw could write depth or stencil. Over the first 2,600 Fastmem presents, 219,333 previously synchronized reads needed no further barrier and 49 compatible draw barriers were merged. The biggest savings came from read reuse and depth sampling.
+
+With 580 additional profiled AOT entries, Fastmem completed 3,200 presents with 295,263,768 interpreted instructions and Checked with 282,044,391. Both runs recorded zero image bytes hashed. Checked ran with Vulkan synchronization validation.
+
+The isolated warm Fastmem title run matched the reference at present 295 with 22,548,640 interpreted instructions, down 41.5% from 38,553,049. It reused all 42 shaders. The title run recorded 1,678 passes and 10,825 barriers. These counts vary with the loading sequence.

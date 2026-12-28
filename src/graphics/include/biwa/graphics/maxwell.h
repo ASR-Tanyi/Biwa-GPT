@@ -91,7 +91,7 @@ struct MaxwellShader {
     bool clip_distance = false;
     std::bitset<kMaxwellSampledSlots> depth_compare_2d_array{};
 
-    bool fragment_subgroup = false;
+    bool uses_subgroup = false;
     std::uint16_t defaulted_attrib_mask = 0;  // Reachable generic ALD slots replaced by constants.
 
     std::uint32_t varying_slots = 0;  // Locations with a physical vec4 interface.
@@ -101,6 +101,7 @@ struct MaxwellShader {
     VaryingMask folded_inputs{};       // Completely absent float locations.
 
     std::bitset<kMaxwellSampledSlots> sampled_2d_array{};
+    std::bitset<kMaxwellSampledSlots> sampled_3d{};
 
     auto GraphicsTextures() const { return sampled_2d | sampled_2d_array | cubes | depth_compare_2d_array; }
 };

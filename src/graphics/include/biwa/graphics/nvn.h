@@ -60,6 +60,11 @@ class NvnFrame {
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
     [[nodiscard]] const std::optional<Error>& failure() const { return failure_; }
     void SetCacheDirectory(std::filesystem::path root) { cache_root_ = std::move(root); }
+    RenderStats render_stats() const {
+        auto result = renderer_ ? renderer_->render_stats() : RenderStats{};
+        result.merged_barriers = merged_barriers_;
+        return result;
+    }
     CacheStats cache_stats() const { return renderer_ ? renderer_->cache_stats() : CacheStats{}; }
     void StopOnFrame(std::optional<Sha256Digest> hash) { stop_hash_ = hash; }
     bool matched_frame() const { return matched_frame_; }
@@ -410,6 +415,8 @@ class NvnFrame {
         std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots> texture_handles;
         std::array<std::optional<SampledCube>, kMaxwellSampledSlots> cubes{};
         std::array<std::optional<FrameDepthSample>, kMaxwellSampledSlots> depth_samples{};
+        std::array<std::optional<FrameVolumeSample>, kMaxwellSampledSlots> volumes{};
+        std::vector<SampledBinding> color_samples{};
     };
 
     using Command = std::variant<ClearTarget, ClearDepthTarget, DrawRange, UniformUpdate, TimestampReport,
@@ -758,6 +765,7 @@ class NvnFrame {
     std::size_t interval_start_ = 0;
     double interval_ms_ = 0, elapsed_ms_ = 0;
     RenderStats previous_stats_{};
+    std::uint64_t merged_barriers_ = 0;
     std::size_t defaulted_attributes_ = 0;
     std::size_t defaulted_draws_ = 0;
     std::size_t initialized_varyings_ = 0;

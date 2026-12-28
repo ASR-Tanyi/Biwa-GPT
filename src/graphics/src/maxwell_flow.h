@@ -111,7 +111,7 @@ std::optional<BrxTable> FindBrxTable(Pc pc, std::uint64_t branch, const Read& re
     std::optional<ConstantLoad> table;
     std::int64_t offset = 0;
     std::uint64_t stride = 1;
-    for (unsigned scanned = 0; current > kEntry && scanned < 24; ++scanned) {
+    for (unsigned scanned = 0; current > kEntry && scanned < 96; ++scanned) {
         current = Previous(current);
         const auto word = read(current);
         const auto body = (word & ~kPredicate) | always;
@@ -146,8 +146,19 @@ std::optional<BrxTable> FindBrxTable(Pc pc, std::uint64_t branch, const Read& re
         const bool bfe = match(word, UINT64_C(0x3800000000000000), regs | imm19);
         // These floating operations have exactly one write in bits 0..7.
         const auto fp = word >> 52;
-        const bool float_alu = fp == 0x4c6 || fp == 0x5c6 || fp == 0x49a || fp == 0x59a;
-        if (!(load || min || shl || add || iscadd || lea || iadd || mask || bfe || float_alu)) {
+        const bool float_alu = fp == 0x4c6 || fp == 0x5c6 || fp == 0x49a || fp == 0x59a ||
+            fp == 0x4c5 || fp == 0x5c5 || fp == 0x51a || fp == 0x61a || fp == 0x5d0 ||
+            (word >> 54) == 0xd8;
+        // Scheduled IPA, MOV and MUFU instructions can separate the
+        // table index calculation from LDC and BRX. Each writes only dst.
+        const auto opcode = word >> 51;
+        const bool scalar = (word >> 56) == 0xe0 || opcode == (0x5080 >> 3) ||
+                            opcode == (0x5c98 >> 3) || opcode == (0x4c98 >> 3);
+        // A global store has no register destination. IADD.X writes dst
+        // only, and cannot establish an index bound on its own.
+        if (opcode == (0xeed8 >> 3)) continue;
+        const bool carry_add = opcode == (0x4c10 >> 3);
+        if (!(carry_add || scalar || load || min || shl || add || iscadd || lea || iadd || mask || bfe || float_alu)) {
             return std::nullopt;
         }
         const auto dst = Destination(word);
@@ -268,7 +279,8 @@ inline Result<Graph> BuildGraph(std::span<const std::byte> code, std::span<const
             BIWA_RETURN_IF_ERROR(enqueue(following, pushed, false));
         } else if (pred == kNever) {
             BIWA_RETURN_IF_ERROR(enqueue(following, stack, false));
-        } else if ((word & ~kPredicate) == UINT64_C(0xe30000000000000f)) {  // EXIT
+        } else if ((word & ~kPredicate) == UINT64_C(0xe30000000000000f) ||
+                   (!unconditional && (word & ~kPredicate) == UINT64_C(0xe30000000000000d))) {  // EXIT / @Pn EXIT.NEU
             node.flow = Flow::kExit;
             exits = true;
             if (!unconditional) {

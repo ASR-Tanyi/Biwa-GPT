@@ -45,7 +45,7 @@ void Metadata(auto& io, MaxwellShader& shader) {
     io.Word(shader.reads_base_instance, 1);
     io.Word(shader.reads_frame_height, 1);
     io.Word(shader.clip_distance, 1);
-    io.Word(shader.fragment_subgroup, 1);
+    io.Word(shader.uses_subgroup, 1);
     io.Word(shader.reads_vertex_index, 1);
     io.Word(shader.defaulted_attrib_mask, UINT16_MAX);
     io.Word(shader.varying_slots);
@@ -82,6 +82,7 @@ void Metadata(auto& io, MaxwellShader& shader) {
     mask(shader.cubes);
     mask(shader.sampled_2d);
     mask(shader.sampled_2d_array);
+    mask(shader.sampled_3d);
     mask(shader.graphics_storage);
     mask(shader.depth_compare_2d_array);
     auto count = static_cast<unsigned>(shader.uniform_words.size());

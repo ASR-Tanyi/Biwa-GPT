@@ -280,6 +280,12 @@ struct FrameStorageImage {
     std::uint32_t layer = 0;
 };
 
+struct FrameVolumeSample {
+    std::uint64_t texture;
+    std::array<std::uint8_t, 3> wrap;
+    std::uint8_t min_filter, mag_filter;
+};
+
 struct FrameDepthSample {
     std::uint64_t texture;
     FrameExtent extent;
@@ -314,6 +320,8 @@ struct FrameDispatch {
     std::array<FrameBufferData, kMaxwellBufferSlots> buffers{};
     std::array<std::optional<FrameCube>, kMaxwellSampledSlots> cubes{};
     std::array<std::optional<FrameDepthSample>, kMaxwellSampledSlots> depth_samples{};
+    std::array<std::optional<FrameVolumeSample>, kMaxwellSampledSlots> volumes{};
+    std::vector<FrameSampledTexture> color_samples{};
 };
 
 using FrameCommand = std::variant<FramePass, FrameCopy, FrameDepthClear, FrameBarrier, FrameDispatch>;
@@ -326,6 +334,7 @@ struct InputConfig {
 };
 
 struct RenderStats {
+    std::uint64_t depth_reads = 0, depth_copies = 0, color_copies = 0, reused_reads = 0, merged_barriers = 0;
     std::uint64_t passes = 0, barriers = 0, pipelines = 0;
     double pipeline_ms = 0;
 };

@@ -31,6 +31,39 @@ bool HasOpcode(std::span<const std::uint32_t> spirv, unsigned opcode) {
     return false;
 }
 
+bool CheckTextureAndOutputForms() {
+    using namespace biwa::graphics;
+    auto header = biwa::test::kSampledFragment.header;
+    auto code = std::to_array<std::uint64_t>({
+        0, 0x010000000007f004, 0x010000000007f005, 0x010000000007f006,
+        0, 0xda50008020570400, 0xf0f0000000070002, 0xe30000000007000f,
+    });
+    const auto translate = [&] {
+        std::array<std::byte, kMaxwellHeaderSize + sizeof(code)> image{};
+        std::memcpy(image.data(), header.data(), kMaxwellHeaderSize);
+        std::memcpy(image.data() + kMaxwellHeaderSize, code.data(), sizeof(code));
+        return TranslateMaxwell(image);
+    };
+    const auto fetch = translate();
+    if (!fetch || !fetch->sampled_2d[0] || !HasOpcode(fetch->spirv, 95)) return false;
+    code[5] = 0xdf00008020570400; // Gather red into two register pairs.
+    code[6] = 0xdf5800812ff70407; // Unclamped LOD.
+    const auto gather = translate();
+    if (!gather || !HasOpcode(gather->spirv, 96) || !HasOpcode(gather->spirv, 105)) return false;
+    code[5] = 0xd870008020670400; // Explicit level from R6.
+    code[6] = 0x589b03800ff70407; // FSET.LEU
+    header[18] = 0xff;
+    const auto colors = translate();
+    if (!colors || !HasOpcode(colors->spirv, 88) || !HasOpcode(colors->spirv, 189)) return false;
+    header[18] = 0;
+    header[19] = 2;
+    code[5] = 0x5c98078000470001; // Depth-only output lives in R1.
+    const auto depth = translate();
+    if (!depth || !HasOpcode(depth->spirv, 62)) return false;
+    header[19] = 1; // Sample-mask export is a different interface.
+    return !translate();
+}
+
 bool CheckCompute(const char* dump) {
     using namespace biwa::graphics;
     const auto code = std::as_bytes(std::span(biwa::test::kComputeCode));
@@ -68,7 +101,7 @@ bool CheckShadow(const char* dump) {
         return TranslateMaxwell(image);
     };
     const auto shader = translate();
-    if (!shader || !shader->fragment_subgroup || !shader->depth_compare_2d_array[0] ||
+    if (!shader || !shader->uses_subgroup || !shader->depth_compare_2d_array[0] ||
         shader->GraphicsTextures().count() != 1 || !HasOpcode(shader->spirv, 89) ||
         !HasOpcode(shader->spirv, 339) || !HasOpcode(shader->spirv, 345)) return false;
     code[9] = biwa::test::kSampledFragment.code[3];  // Cannot mix 2D color and array shadow on one slot.
@@ -85,17 +118,27 @@ bool CheckReduction(const char* dump) {
     const auto translate = [&](unsigned x) {
         return TranslateMaxwellCompute(std::as_bytes(std::span(code)), {{x, 2, 1}, 0}, {});
     };
+    // A provably partial warp folds away the full-mask branch. Otherwise
+    // the compute shader must keep both ballot and shuffle operations.
+    const auto retains_warp = [&](unsigned x) {
+        const auto full = translate(x);
+        return full && full->uses_subgroup && HasOpcode(full->spirv, 339) && HasOpcode(full->spirv, 345);
+    };
     const auto shader = translate(4);
-    if (!shader || !HasOpcode(shader->spirv, 236) || !HasOpcode(shader->spirv, 238) ||
-        !shader->buffers[17].read || !shader->buffers[17].write || translate(16)) return false;
+    if (!shader || shader->uses_subgroup || !HasOpcode(shader->spirv, 236) || !HasOpcode(shader->spirv, 238) ||
+        !shader->buffers[17].read || !shader->buffers[17].write || !retains_warp(16)) return false;
     code[9] |= 3; // The RED would expose the ballot as data.
-    if (translate(4)) return false;
+    if (!retains_warp(4)) return false;
     code = biwa::test::kReductionCode;
     code[7] |= 7ull << 3;
     code[11] |= 7ull << 16; // An exit guarded by !PT is never taken.
-    if (translate(4)) return false;
+    if (!retains_warp(4)) return false;
     code = biwa::test::kReductionCode;
     code[11] ^= 1ull << 16; // Exit uses a different predicate.
+    if (!retains_warp(4)) return false;
+    code[6] |= 1ull << 48; // VOTE.ANY also produces the mask.
+    if (!retains_warp(4)) return false;
+    code[6] |= 1ull << 49; // Reserved vote mode.
     return !translate(4) && (!dump || biwa::WriteFileAtomic(dump, std::as_bytes(std::span(shader->spirv))).has_value());
 }
 
@@ -521,7 +564,10 @@ bool CheckSampled(const char* dump) {
     if (translate()) return false;
     code[13] = 0x5c681e0000570406; // Reserved FMUL scale.
     if (translate()) return false;
-    code[13] = 0xc0fa0087a0670400; // IPA result is not a constant texel offset.
+    code[13] = 0xc0fa0087a0670400; // Dynamic texel offset at level zero.
+    const auto displaced = translate();
+    if (!displaced || !HasOpcode(displaced->spirv, 103) || !HasOpcode(displaced->spirv, 202)) return false;
+    code[13] &= ~(1ull << 55); // Implicit LOD cannot use the level-zero correction.
     if (translate()) return false;
     code[13] = 0x4ca0040c0017ff05; // SEL R5, RZ, c3[4], !P0
     if (!translate()) return false;
@@ -764,6 +810,7 @@ int main(int argc, char** argv) {
     }
     if (!Check(argv[1], ShaderStage::kVertex, argc >= 5 ? argv[3] : nullptr) ||
         !Check(argv[2], ShaderStage::kFragment, argc >= 5 ? argv[4] : nullptr) ||
+        !CheckTextureAndOutputForms() ||
         !CheckCompute(argc >= 6 ? argv[5] : nullptr) ||
         !CheckDefaultedInputs(argv[1], argc >= 13 ? argv[12] : nullptr) ||
         !CheckShadow(argc >= 12 ? argv[11] : nullptr) ||

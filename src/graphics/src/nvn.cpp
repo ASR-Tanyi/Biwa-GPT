@@ -2419,7 +2419,8 @@ void NvnFrame::ResolveCompute(DispatchRange& dispatch, const Resource* pool, con
         const auto& descriptors = std::get<TextureDescriptorPool>(pool->state);
         const auto& samplers = std::get<SamplerDescriptorPool>(sampler_pool->state);
         for (std::size_t slot = 0; slot < dispatch.cubes.size(); ++slot) {
-            if (dispatch.cubes[slot] || dispatch.depth_samples[slot] || !dispatch.texture_handles[slot]) {
+            if (dispatch.cubes[slot] || dispatch.volumes[slot] || dispatch.depth_samples[slot] ||
+                !dispatch.texture_handles[slot] || std::ranges::find(dispatch.color_samples, slot, &SampledBinding::slot) != dispatch.color_samples.end()) {
                 continue;
             }
             const auto handle = *dispatch.texture_handles[slot];
@@ -2431,6 +2432,21 @@ void NvnFrame::ResolveCompute(DispatchRange& dispatch, const Resource* pool, con
             auto texture = descriptor->second.texture.lock();
             const auto& view = descriptor->second.view;
             const auto& state = sampler->second;
+            if (texture && texture->target == kTexture2D && texture->format != kDepth24Stencil8Format &&
+                (view.target == TextureView::kInheritTarget || view.target == kTexture2D) &&
+                view.layers == 1 && !view.depth_stencil_mode && !state.compare_mode && !state.reduction) {
+                dispatch.color_samples.push_back({static_cast<unsigned>(slot), handle, std::move(texture), view, state});
+                continue;
+            }
+            if (texture && texture->target == kTexture3D && texture->format == kRgba8Format &&
+                (view.target == TextureView::kInheritTarget || view.target == kTexture3D) &&
+                (!view.format || view.format == texture->format) && view.swizzle == TextureView::kIdentitySwizzle &&
+                !view.first_level && texture->levels == 1 && !view.first_layer && !state.compare_mode &&
+                !state.reduction && state.max_anisotropy <= 1.f) {
+                dispatch.volumes[slot] = FrameVolumeSample{texture->id, {state.wrap_s, state.wrap_t, state.wrap_r},
+                                                           state.min_filter, state.mag_filter};
+                continue;
+            }
             if (texture && texture->format == kDepth24Stencil8Format && texture->target == kTexture2D &&
                 (view.target == TextureView::kInheritTarget || view.target == kTexture2D) &&
                 (!view.format || view.format == texture->format) && !view.depth_stencil_mode &&
@@ -3906,7 +3922,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 timestamps.push_back({0, context.read_counter(context.state) * 32});
                 updates.push_back({report->address, std::as_bytes(std::span(timestamps.back()))});
             } else if (std::holds_alternative<FrameBarrier>(command)) {
-                if (!work.empty()) {
+                if (!work.empty() && !std::holds_alternative<FrameBarrier>(work.back())) {
                     work.emplace_back(FrameBarrier{});
                 }
             } else if (const auto* transfer = std::get_if<TextureTransfer>(&command)) {
@@ -3975,6 +3991,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         resolved.texture_handles[slot] = handle;
                         resolved.cubes[slot].reset();
                         resolved.depth_samples[slot].reset();
+                        resolved.volumes[slot].reset();
+                        std::erase_if(resolved.color_samples, [slot](const auto& sample) { return sample.slot == slot; });
                     }
                 }
                 ResolveCompute(resolved, texture_pool, sampler_pool);
@@ -4077,10 +4095,22 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     }
                 }
                 for (unsigned slot = 0; slot < job.cubes.size(); ++slot) {
+                    if ((*shader)->sampled_3d[slot]) job.volumes[slot] = dispatch->volumes[slot];
                     if ((*shader)->sampled_2d[slot]) {
+                        const auto& colors = dispatch->color_samples;
+                        const auto color = std::ranges::find(colors, slot, &SampledBinding::slot);
+                        if (color != colors.end()) {
+                            auto sample = SampledTexture(*color, context);
+                            if (!sample) {
+                                failure_ = std::move(sample.error()).WithContext("nvnQueueSubmitCommands");
+                                return BIWA_NSO_HOST_CALLBACK_FAILED;
+                            }
+                            job.color_samples.push_back(std::move(*sample));
+                            continue;
+                        }
                         if (!dispatch->depth_samples[slot]) {
                             const auto handle = dispatch->texture_handles[slot];
-                            auto detail = std::format("compute slot {} needs a nearest 2D depth sampler (handle {:#x}",
+                            auto detail = std::format("compute slot {} needs a 2D color or nearest depth sampler (handle {:#x}",
                                                       slot, handle.value_or(0));
                             if (texture_pool && sampler_pool && handle) {
                                 SampledBinding info{slot, *handle};
@@ -4249,9 +4279,23 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 if (draw.texture) {
                     edit(*draw.texture, draw.format).reset();
                 }
+                // A barrier between draws with the same attachments can stay
+                // inside one pass when there is no earlier storage access to
+                // order. Vertex and uniform updates are per-draw snapshots.
+                // Feedback copies still split rendering at their exact draw.
+                const auto compatible = [&](const FramePass& previous) {
+                    return previous.texture == color && previous.view_format == draw.format &&
+                           (!previous.draw_count || previous.depth == depth);
+                };
+                if (work.size() >= 2 && storage_bound.empty() && std::holds_alternative<FrameBarrier>(work.back())) {
+                    const auto* prior = std::get_if<FramePass>(&work[work.size() - 2]);
+                    if (prior && compatible(*prior)) {
+                        work.pop_back();
+                        ++merged_barriers_;
+                    }
+                }
                 auto* pass = last_pass();
-                if (!pass || pass->texture != color || pass->view_format != draw.format ||
-                    (pass->draw_count && pass->depth != depth)) {
+                if (!pass || !compatible(*pass)) {
                     if (draw.texture) {
                         pass = &start_pass(*draw.texture, draw.format, std::nullopt);
                     } else {
@@ -4646,7 +4690,7 @@ void NvnFrame::RecordPresent() {
     last_present_ = now;
     if (interval_ms_ >= 1000) {
         WriteStats(false);
-        previous_stats_ = renderer_->render_stats();
+        previous_stats_ = render_stats();
         interval_start_ = intervals_ms_.size();
         interval_ms_ = 0;
     }
@@ -4657,15 +4701,18 @@ void NvnFrame::WriteSummary() const {
 }
 
 void NvnFrame::WriteStats(bool summary) const {
-    const auto stats = renderer_ ? renderer_->render_stats() : RenderStats{};
+    const auto stats = render_stats();
     const auto base = summary ? RenderStats{} : previous_stats_;
     const auto samples = std::span(intervals_ms_).subspan(summary ? 0 : interval_start_);
     const double ms = summary ? elapsed_ms_ : interval_ms_;
     *stats_output_ << std::format("Stats {} frame={} fps={:.2f} p99_ms={:.2f} passes={} barriers={} "
-                                  "pipelines={} pipeline_ms={:.2f}\n",
+                                  "pipelines={} pipeline_ms={:.2f} depth_reads={} depth_copies={} color_copies={} reused_reads={} merged_barriers={}\n",
                                   summary ? "summary" : "interval", frames_, ms ? 1000 * samples.size() / ms : 0.,
                                   FrameP99(samples), stats.passes - base.passes, stats.barriers - base.barriers,
-                                  stats.pipelines - base.pipelines, stats.pipeline_ms - base.pipeline_ms);
+                                  stats.pipelines - base.pipelines, stats.pipeline_ms - base.pipeline_ms,
+                                  stats.depth_reads - base.depth_reads, stats.depth_copies - base.depth_copies,
+                                  stats.color_copies - base.color_copies, stats.reused_reads - base.reused_reads,
+                                  stats.merged_barriers - base.merged_barriers);
 }
 
 BiwaNsoResult NvnFrame::Stop(std::string_view operation, std::string_view reason) {
