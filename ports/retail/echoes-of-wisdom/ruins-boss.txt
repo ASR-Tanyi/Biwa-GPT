@@ -60,3 +60,8 @@
 2588 Y
 2593 -
 2600 -
+# Let the attack phase change, then leave the barrier behind.
+2750 -
+2755 - 0 32767 0 0
+2790 -
+2808 -
