@@ -100,3 +100,5 @@
 3094 X
 3099 -
 3114 -
+# Settle after firing before swinging at the orb.
+3157 -
