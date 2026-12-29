@@ -4700,7 +4700,7 @@ BiwaNsoResult NvnFrame::PresentTexture(BiwaCpu& cpu, BiwaNsoContext& context) {
         if (next_input_ < script_.size() && script_[next_input_].frame == frames_) {
             ++next_input_;
             if (context.trace_nvn && context.trace_nvn_calls) {
-                const auto label = std::format("Biwa scripted HID frame {}", frames_);
+                const auto label = std::format("Biwa scripted HID frame {}", frames());
                 context.trace_nvn(&cpu, &context, label.c_str(), nullptr, false);
             }
         }
@@ -4741,7 +4741,7 @@ void NvnFrame::WriteStats(bool summary) const {
     const double ms = summary ? elapsed_ms_ : interval_ms_;
     *stats_output_ << std::format("Stats {} frame={} fps={:.2f} p99_ms={:.2f} passes={} barriers={} "
                                   "pipelines={} pipeline_ms={:.2f} depth_reads={} depth_copies={} color_copies={} reused_reads={} merged_barriers={}\n",
-                                  summary ? "summary" : "interval", frames_, ms ? 1000 * samples.size() / ms : 0.,
+                                  summary ? "summary" : "interval", frames(), ms ? 1000 * samples.size() / ms : 0.,
                                   FrameP99(samples), stats.passes - base.passes, stats.barriers - base.barriers,
                                   stats.pipelines - base.pipelines, stats.pipeline_ms - base.pipeline_ms,
                                   stats.depth_reads - base.depth_reads, stats.depth_copies - base.depth_copies,

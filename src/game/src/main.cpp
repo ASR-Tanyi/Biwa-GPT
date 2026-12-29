@@ -50,6 +50,7 @@ struct LaunchOptions {
     std::filesystem::path input_script, controls;
     std::filesystem::path cache_directory;
     std::filesystem::path fallback_profile;
+    unsigned progress_timeout = 0;
     std::size_t frame_limit = 0;
     std::uint64_t block_limit = 0;
     std::optional<Sha256Digest> stop_hash;
@@ -209,6 +210,10 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
         nvn.SetInputConfig(*config);
     }
     if (launch.stats) nvn.EnableStats(std::cerr);
+    if (launch.progress_timeout || launch.stats) {
+        options.frame_counter = &nvn.frame_counter();
+        options.progress_timeout = std::chrono::seconds(launch.progress_timeout ? launch.progress_timeout : 30);
+    }
     nvn.SetCacheDirectory(launch.cache_directory);
     nvn.StopOnFrame(launch.stop_hash);
     nvn.SetPlayback(std::move(script), launch.frame_limit);
@@ -309,7 +314,7 @@ int main(int argc, char** argv) {
         biwa::game::LaunchOptions options;
         bool offscreen = false;
         const auto usage = [&] {
-            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--stats] [--fastmem] [--trace <file>] [--strict-ipc]\n"
+            std::cerr << "Usage: " << argv[0] << " [--offscreen] [--stats] [--progress-timeout <seconds>] [--fastmem] [--trace <file>] [--strict-ipc]\n"
                       << "       [--dump-audio <new.wav>] [--dump-frames <directory>] [--input-script <file>] [--controls <file>] [--frame-limit <n>] [--block-limit <n>] [--stop-on-frame <ppm-sha256>] [--profile-fallback <new-file>]\n"
                       << "       [--cache-dir <directory>] [--shared-fonts <directory>] [--save-dir <directory> | --ephemeral-save]\n"
                       << "       [ [--romfs <file>] [--capture-romfs <file> [--capture-base <file>]...\n"
@@ -333,7 +338,7 @@ int main(int argc, char** argv) {
                 const auto hash = biwa::ParseHex(argv[++i]);
                 if (!hash || hash->size() != biwa::Sha256Digest{}.size()) return usage();
                 std::ranges::copy(*hash, options.stop_hash.emplace().begin());
-            } else if ((option == "--frame-limit" || option == "--block-limit") && i + 1 < argc) {
+            } else if ((option == "--frame-limit" || option == "--block-limit" || option == "--progress-timeout") && i + 1 < argc) {
                 const std::string_view value = argv[++i];
                 const auto parse_limit = [&](auto& limit) {
                     if (limit) return false;
@@ -341,7 +346,8 @@ int main(int argc, char** argv) {
                     const auto [ptr, ec] = std::from_chars(value.data(), end, limit);
                     return ec == std::errc{} && ptr == end && limit != 0;
                 };
-                if (!(option == "--frame-limit" ? parse_limit(options.frame_limit) : parse_limit(options.block_limit))) {
+                if (!(option == "--progress-timeout" ? parse_limit(options.progress_timeout)
+                      : option == "--frame-limit" ? parse_limit(options.frame_limit) : parse_limit(options.block_limit))) {
                     return usage();
                 }
             } else if (option == "--stats" && !options.stats) {

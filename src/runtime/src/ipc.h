@@ -64,6 +64,7 @@ enum class IpcService {
 };
 
 struct IpcEvent {
+    [[nodiscard]] std::string_view Name() const;
     IpcService kind;
     std::weak_ptr<HeadlessAudioRenderer> renderer;
     std::shared_ptr<bool> event_signal{};

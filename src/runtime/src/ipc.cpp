@@ -771,6 +771,8 @@ bool Ipc::HasHandle(std::uint32_t handle, IpcService service) const {
     });
 }
 
+std::string_view IpcEvent::Name() const { return ServiceName(kind); }
+
 std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
     const std::lock_guard lock(mutex_);
     for (const auto service : {IpcService::kAppletMessageEvent, IpcService::kAppletLaunchableEvent,

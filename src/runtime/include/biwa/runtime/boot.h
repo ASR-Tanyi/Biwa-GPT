@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -90,6 +92,9 @@ struct BootOptions {
     std::filesystem::path dump_audio{};
     bool audio_playback = false;
     std::stop_token window_close{};
+    // Optional live progress counter owned by the caller until BootNso returns.
+    const std::atomic_size_t* frame_counter = nullptr;
+    std::chrono::seconds progress_timeout{};
     bool strict_ipc = false;  // Stop on unknown IPC calls, unsupported HIPC layouts, or RomFS failures.
 };
 

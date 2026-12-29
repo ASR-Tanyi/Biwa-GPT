@@ -1196,6 +1196,11 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     // Unregister before destroying execution. Never terminate a host thread
     // during a filesystem operation or commit uncommitted save data on exit.
     std::stop_callback close(options.window_close, [&execution] { execution.threads.Stop(); });
+    std::jthread watchdog;
+    if (!options.cooperative_threads && options.frame_counter && options.diagnostic_output &&
+        options.progress_timeout.count() > 0) {
+        watchdog = std::jthread([&](std::stop_token stop) { execution.threads.WatchProgress(stop); });
+    }
     constexpr auto return_pc = UINT64_MAX - 3;
     execution.threads.SetRunner([&](BiwaCpu& cpu) {
         DispatchState state{execution, &cpu};
@@ -1229,6 +1234,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         const std::lock_guard lock(execution.state_mutex);
         execution.threads.Stop();
     }
+    watchdog.request_stop();
     execution.threads.JoinWorkers();
     if (!execution.ipc.FinishAudio(report.audio)) return Fail(Errc::kIo, "Could not finish audio dump");
     if (execution.worker_error) {

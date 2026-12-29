@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -56,7 +57,8 @@ class NvnFrame {
     [[nodiscard]] std::size_t folded_varyings() const { return folded_varyings_; }
     [[nodiscard]] std::size_t varying_draws() const { return varying_draws_; }
     [[nodiscard]] std::size_t defaulted_draws() const { return defaulted_draws_; }
-    [[nodiscard]] std::size_t frames() const { return frames_; }
+    [[nodiscard]] std::size_t frames() const { return frames_.load(std::memory_order_relaxed); }
+    [[nodiscard]] const std::atomic_size_t& frame_counter() const { return frames_; }
     [[nodiscard]] const std::optional<FramePixels>& pixels() const { return pixels_; }
     [[nodiscard]] const std::optional<Error>& failure() const { return failure_; }
     void SetCacheDirectory(std::filesystem::path root) { cache_root_ = std::move(root); }
@@ -765,7 +767,7 @@ class NvnFrame {
     std::uint64_t next_attrib_bind_ = 1;
     std::uint64_t next_handle_ = 1;
     std::map<std::uint64_t, Recording> recordings_;
-    std::size_t frames_ = 0;
+    std::atomic_size_t frames_ = 0;
     void RecordPresent();
     void WriteStats(bool summary) const;
     std::ostream* stats_output_ = nullptr;

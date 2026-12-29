@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <format>
+#include <ostream>
 #include <new>
 #include <span>
 #include <system_error>
@@ -307,6 +309,64 @@ GuestThreads::Clock::time_point GuestThreads::ReadyAt(const WaitTarget& target) 
     return threads_[target.thread].state == State::kExited ? Clock::time_point::min() : Clock::time_point::max();
 }
 
+std::string GuestThreads::DescribeWaits() {
+    const std::lock_guard lock(mutex_);
+    std::string text;
+    for (const auto& t : threads_) {
+        if (t.state == State::kCreated || t.state == State::kExited) continue;
+        text += std::format("  thread {:#x}", t.handle);
+        if (t.state == State::kRunnable) {
+            // A running CPU can change registers without taking the thread lock.
+            text += " runnable\n";
+            continue;
+        }
+        if (t.state == State::kSleeping) text += " sleep";
+        if (t.state == State::kJoin) {
+            text += " wait";
+            for (const auto& target : std::span(t.joins).first(t.join_count)) {
+                text += std::format(" {}={:#x}", target.event ? target.event->Name() : "thread", target.handle);
+            }
+        }
+        if (t.state == State::kCondition) text += std::format(" condition={:#x}", t.condition);
+        if (t.state == State::kMutex || t.state == State::kCondition) {
+            text += std::format(" mutex={:#x}", t.mutex);
+            if (const auto tag = memory_.ReadSyncWord(t.mutex)) text += std::format(" owner={:#x}", *tag & ~kWaiters);
+        }
+        if (t.deadline != Clock::time_point::max()) {
+            text += std::format(" remaining_ms={}", std::chrono::duration_cast<std::chrono::milliseconds>(
+                t.deadline - Clock::now()).count());
+        }
+        text += std::format(" lr={:#x}\n", t.cpu->x[30]);
+    }
+    return text;
+}
+
+void GuestThreads::WatchProgress(std::stop_token stop) {
+    std::mutex timer;
+    std::condition_variable_any tick;
+    std::unique_lock lock(timer);
+    auto last = options_.frame_counter->load(std::memory_order_relaxed);
+    auto since = Clock::now();
+    auto next = since + options_.progress_timeout;
+    while (!stop.stop_requested()) {
+        tick.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+        if (stop.stop_requested() || biwa_nso_stopped(&control_)) break;
+        const auto now = Clock::now();
+        const auto frame = options_.frame_counter->load(std::memory_order_relaxed);
+        if (frame != last) {
+            last = frame;
+            since = now;
+            next = now + options_.progress_timeout;
+        } else if (now >= next) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - since);
+            const auto report = std::format("Progress timeout frame={} seconds={}\n{}", frame, elapsed.count(),
+                                            DescribeWaits());
+            *options_.diagnostic_output << report << std::flush;
+            next = now + options_.progress_timeout;
+        }
+    }
+}
+
 void GuestThreads::RefreshEventWaits() {
     const std::lock_guard lock(mutex_);
     WakeReady();
@@ -331,6 +391,7 @@ BiwaNsoResult GuestThreads::Wait(Thread& thread) {
     // Look up wait objects under the thread lock. IPC handlers never acquire the thread lock.
     for (std::size_t i = 0; i < count; ++i) {
         auto& wait = thread.joins[i];
+        wait.handle = handles[i];
         wait.event = ipc_.WaitEvent(handles[i]);
         if (wait.event) {
             continue;

@@ -31,6 +31,8 @@ class GuestThreads {
     BiwaCpu* Schedule(BiwaCpu& cpu, bool returned);
     BiwaNsoResult Call(BiwaCpu& cpu, std::uint16_t svc);
     void RefreshEventWaits();
+    void WatchProgress(std::stop_token stop);
+    std::string DescribeWaits();
 
    private:
     using Clock = std::chrono::steady_clock;
@@ -39,6 +41,7 @@ class GuestThreads {
 
     struct WaitTarget {
         std::optional<IpcEvent> event;
+        std::uint32_t handle = 0;
         std::uint8_t thread = 0;
     };
 
