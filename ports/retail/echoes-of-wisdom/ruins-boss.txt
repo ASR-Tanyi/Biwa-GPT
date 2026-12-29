@@ -129,3 +129,7 @@
 2901 - 0 -32767 0 0
 2925 -
 2930 -
+# Dodge the charge across the top of the room.
+2931 - 0 -32767 0 0
+2959 -
+2964 -
