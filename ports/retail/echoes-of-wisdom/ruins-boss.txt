@@ -65,3 +65,7 @@
 2755 - 0 32767 0 0
 2790 -
 2808 -
+# Turn west and meet the energy ball with a single swing.
+2809 - -31900 7350 0 0
+2812 -
+2831 -
