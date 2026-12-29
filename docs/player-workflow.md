@@ -132,6 +132,8 @@ Use the Windows x64 dev kit, a Vulkan 1.3 driver, CMake 3.28 or later, Ninja and
 
 `depth_reads` counts passes that sample their depth attachment in place. `depth_copies` and `color_copies` count pre-draw snapshots. `reused_reads` counts image reads already covered by the previous synchronization scope. `merged_barriers` counts NVN barriers removed between compatible draws. Use a run without frame dumps to measure interactive performance.
 
+With `--stats`, 30 seconds without a completed guest present triggers a thread report on stderr. Use `--progress-timeout <seconds>` with a positive integer to set another interval or enable reporting independently. The report lists runnable guests, timers, wait handles, condition keys, mutex owners and guest call sites for parked threads. Reporting repeats while the frame count is unchanged. It does not reset signals or end the run. A long shader compile, instrumentation or an intentional pause can also trigger it.
+
 The WASAPI summary counts endpoint event callbacks, the longest gap between callbacks, 5 ms blocks submitted, and blocks dropped when the host queue filled. An underrun is an observed empty endpoint after a successful refill. Repeated empty callbacks count once until the next refill. This estimate can miss short gaps. Offscreen runs report `bypassed`.
 
 1. Run Checked first and close it before starting Fastmem. The window title updates once per second with the number of Vulkan presents accepted per second, their mean interval in milliseconds, the last active input source and the memory mode. The default interval uses FIFO VSync with a 60 Hz target. Guest intervals 2 through 5 pace against multiples of the 60 Hz period. Interval 0 disables software pacing and requests immediate presentation, falling back to mailbox or FIFO when required by the display. Offscreen runs do not wait for a display interval. The title cannot measure physical scanout or GPU execution time.
@@ -521,9 +523,15 @@ Use a fresh copy of the opening save for each run. **The game cycles through fiv
 
 Both modes completed 10,300 presents through the opening exchanges of the fight. The boss defeat and subsequent escape remain unverified. Both runs matched the title reference at 295 byte for byte. Animated frames varied slightly. At 10,300 the normalized mean absolute pixel difference between the two modes was 0.71%. Each save copy contained five complete entries with matching working and committed snapshots. The original save stayed untouched.
 
-The long replays used an external observer to record NVN state and extend the input at neutral checkpoints. This adds pauses, so use a separate run for elapsed time. The stock Fastmem player restored the second autosave at the east stairs and the rotated first slot at the boss stairs. Both reloads completed 1010 presents without changing the save copies. The east staircase WAV peaked at 11,731 with no clipped samples. Some exploratory loads stalled near presents 319–320. The cause is still unknown.
+The long replays used an external observer to record NVN state and extend the input at neutral checkpoints. This adds pauses, so use a separate run for elapsed time. The stock Fastmem player restored the second autosave at the east stairs and the rotated first slot at the boss stairs. Both reloads completed 1010 presents without changing the save copies. The east staircase WAV peaked at 11,731 with no clipped samples. The loading stall seen near presents 319–320 is described below.
 
 The save check interrupted a two-file Linux commit after each copy, file or directory flush and rename. All 15 simulated process exits recovered either the entire old snapshot or the entire new snapshot on remount. Power failure and physical Windows storage remain untested.
+
+### Loading stall during title movie shutdown
+
+A stalled Fastmem load at present 320 showed the main thread polling for completion every 100 ms. The movie worker, a producer and the shutdown sender were all waiting for space in the same 128-entry queue. Every entry was a work notification. The only consumer was trying to post another notification before returning to its receive loop.
+
+The port redirects four consumer calls to the guest SDK's nonblocking send. Media buffers remain on separate work lists. A full queue already has a wakeup pending, so the consumer can safely return to receiving. The producer and shutdown messages retain blocking delivery. The regression runs the original and replacement calls against a bounded queue, including a pending stop. A separate IPC regression checks delivery of controller style changes to a sleeping guest. The load trace showed no controller style change at the stall.
 
 ### Runtime coverage and rendering costs
 

@@ -47,22 +47,37 @@ bool CheckRefill(std::span<const BiwaCodePatch> patches, std::uint64_t site, uns
     constexpr auto capacity = 128u;
     const auto call = std::ranges::find(patches, site, &BiwaCodePatch::offset);
     if (call == patches.end()) return false;
-    for (auto queued : {0u, capacity - 1, capacity}) {
+    const auto run = [&](std::uint32_t instruction, unsigned queued) {
         std::deque<unsigned> queue(queued, reminder);
         BiwaCpu cpu{};
         cpu.pc = base + site;
         cpu.x[0] = 0x1000;
         cpu.x[1] = reminder;
-        if (biwa::a64::Step(cpu, call->replacement) != biwa::a64::StepResult::kOk ||
+        if (biwa::a64::Step(cpu, instruction) != biwa::a64::StepResult::kOk ||
             cpu.x[30] != base + site + 4 || cpu.x[0] != 0x1000 || cpu.x[1] != reminder) return false;
-        if (cpu.pc == base + 0x2834770 && queue.size() == capacity) return false;  // Would block the consumer.
-        if (cpu.pc != base + 0x2835c80) return false;  // nn::os::TrySendMessageQueue
+        const bool blocking = cpu.pc == base + 0x2834770;  // nn::os::SendMessageQueue
+        if (!blocking && cpu.pc != base + 0x2835c80) return false;  // nn::os::TrySendMessageQueue
         if (queue.size() < capacity) queue.push_back(reminder);
-        if (queue.empty()) return false;
-        queue.pop_front();
-        // A waiting producer can now deliver the distinct stop message.
-        queue.push_back(reminder + 1);
-        if (queue.size() > capacity || queue.back() != reminder + 1) return false;
+        else if (blocking) return false;  // Only this consumer can free a slot.
+        // The stop sender may already be blocked behind the reminders. The
+        // consumer must be able to drain pending work and receive that stop.
+        const auto stop = reminder + 1;
+        bool pending = true;
+        for (unsigned i = 0; i <= capacity; ++i) {
+            if (pending && queue.size() < capacity) {
+                queue.push_back(stop);
+                pending = false;
+            }
+            if (queue.empty()) return false;
+            auto message = queue.front();
+            queue.pop_front();
+            if (message == stop) return i == std::min(queued + 1, capacity);
+        }
+        return false;
+    };
+    if (!run(call->expected, 0) || run(call->expected, capacity)) return false;
+    for (auto queued : {0u, capacity - 1, capacity}) {
+        if (!run(call->replacement, queued)) return false;
     }
     return true;
 }
@@ -71,13 +86,13 @@ bool CheckRefill(std::span<const BiwaCodePatch> patches, std::uint64_t site, uns
 
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
-    const auto main = biwa::lift::ReadPortRevision(argv[1], "eow-9f221e1a", "main");
-    if (!CheckRefill(main.patches, 0x188fa04, 3) || !CheckRefill(main.patches, 0x188fa74, 1) ||
-        !CheckRefill(main.patches, 0x188ff50, 3) || !CheckRefill(main.patches, 0x188ff88, 1)) {
+    const auto game = biwa::lift::ReadPortRevision(argv[1], "eow-9f221e1a", "main");
+    if (!CheckRefill(game.patches, 0x188fa04, 3) || !CheckRefill(game.patches, 0x188fa74, 1) ||
+        !CheckRefill(game.patches, 0x188ff50, 3) || !CheckRefill(game.patches, 0x188ff88, 1)) {
         std::cerr << "Movie consumer blocked requeuing work\n";
         return 1;
     }
-    for (const auto& patch : main.patches) {
+    for (const auto& patch : game.patches) {
         if (patch.offset == 0x1890d90 || patch.offset == 0x1890dc0) return 1;  // Never drop a stop message.
     }
     const auto port = biwa::lift::ReadPortRevision(argv[1], "eow-9f221e1a", "subsdk1");
