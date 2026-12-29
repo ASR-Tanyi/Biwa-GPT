@@ -212,3 +212,4 @@
 # Boss defeat sequence.
 4200 -
 4270 -
+4350 -
