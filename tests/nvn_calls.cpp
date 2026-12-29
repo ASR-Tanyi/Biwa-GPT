@@ -2343,7 +2343,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     repeat_draw = false;
     // A red primary and a blue secondary. The secondary mask preserves
     // green and alpha from its clear. Sample it in the next single-target pass.
-    constexpr auto extra = kMemory + 0xe900;
+    constexpr auto extra = kMemory + 0xe900, extra_builder = kMemory + 0xea00;
     auto dual_header = biwa::test::kSampledFragment.header;
     dual_header[18] = 0xff;
     constexpr auto dual_code = std::to_array<std::uint64_t>({
@@ -2352,12 +2352,12 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         0, 0x0103f8000007f006, 0x010000000007f007, 0xe30000000007000f,
     });
     dual_target = true;
-    if (!call("nvnTextureBuilderSetDefaults", {texture_builder}) ||
-        !call("nvnTextureBuilderSetDevice", {texture_builder, kDevice}) ||
-        !call("nvnTextureBuilderSetSize2D", {texture_builder, 48, 32}) ||
-        !call("nvnTextureBuilderSetFormat", {texture_builder, 0x25}) ||
-        !call("nvnTextureBuilderSetStorage", {texture_builder, shader_pool, 0x3000}) ||
-        !call("nvnTextureInitialize", {extra, texture_builder}) ||
+    if (!call("nvnTextureBuilderSetDefaults", {extra_builder}) ||
+        !call("nvnTextureBuilderSetDevice", {extra_builder, kDevice}) ||
+        !call("nvnTextureBuilderSetSize2D", {extra_builder, 48, 32}) ||
+        !call("nvnTextureBuilderSetFormat", {extra_builder, 0x25}) ||
+        !call("nvnTextureBuilderSetStorage", {extra_builder, shader_pool, 0x3000}) ||
+        !call("nvnTextureInitialize", {extra, extra_builder}) ||
         !Write(&memory, data + 0xa8, &extra, sizeof(extra)) ||
         !write_stage(fragment, dual_header, dual_code) ||
         !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
