@@ -148,3 +148,7 @@
 3055 Y
 3060 -
 3065 -
+# Move east as the boss materializes in the corner.
+3066 - 32767 0 0 0
+3097 -
+3102 -
