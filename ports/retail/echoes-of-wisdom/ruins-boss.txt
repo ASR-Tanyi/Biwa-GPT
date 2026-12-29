@@ -195,3 +195,7 @@
 3520 - 0 32767 0 0
 3541 -
 3558 -
+# Face the energy ball from the west side.
+3559 - 32767 0 0 0
+3563 ZL
+3575 ZL
