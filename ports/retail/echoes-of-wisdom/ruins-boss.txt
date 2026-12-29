@@ -109,3 +109,5 @@
 3210 Y
 3215 -
 3233 -
+# Stay near the barrier through the next teleport.
+3302 -
