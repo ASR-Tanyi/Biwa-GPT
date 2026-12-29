@@ -235,3 +235,7 @@
 4516 -
 4533 -
 4550 -
+# Meet the first projectile in front of the east wall.
+4565 Y
+4570 -
+4590 -
