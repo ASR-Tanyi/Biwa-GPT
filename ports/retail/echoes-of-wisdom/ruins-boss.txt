@@ -169,3 +169,7 @@
 3186 - 0 -32767 0 0
 3225 -
 3230 -
+# Stay south of the spear until it passes.
+3231 - 0 -32767 0 0
+3267 -
+3270 -
