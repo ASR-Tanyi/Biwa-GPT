@@ -111,3 +111,7 @@
 3233 -
 # Stay near the barrier through the next teleport.
 3302 -
+# Cross the path of the thrust before it starts.
+3303 - 32767 0 0 0
+3329 -
+3334 -
