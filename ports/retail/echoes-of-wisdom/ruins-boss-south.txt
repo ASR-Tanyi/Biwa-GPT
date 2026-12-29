@@ -168,3 +168,9 @@
 6033 Y
 6038 -
 6050 -
+# Let the defeat cutscene play to the opening of the rift.
+6250 A
+6255 -
+6580 A
+6585 -
+6890 -
