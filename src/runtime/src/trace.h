@@ -37,6 +37,7 @@ class GuestTrace {
     [[nodiscard]] bool recording() const { return output_ != nullptr; }
     std::mutex& DebugMutex() { return diagnostics_mutex_; }
 
+    std::string WaitSites(const BiwaCpu& cpu) const;
     void EnterModule(const BiwaCpu& cpu);
     void Svc(const BiwaCpu& cpu, std::uint16_t number, const std::array<std::uint64_t, 6>& arguments,
              std::optional<BiwaNsoResult> result);

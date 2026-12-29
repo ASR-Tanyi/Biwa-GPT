@@ -2474,6 +2474,30 @@
         },
         {
           "module": "main",
+          "offset": "0x188fa04",
+          "expected": ["0x943e935b"],
+          "replacement": ["0x943e989f"]
+        },
+        {
+          "module": "main",
+          "offset": "0x188fa74",
+          "expected": ["0x943e933f"],
+          "replacement": ["0x943e9883"]
+        },
+        {
+          "module": "main",
+          "offset": "0x188ff50",
+          "expected": ["0x943e9208"],
+          "replacement": ["0x943e974c"]
+        },
+        {
+          "module": "main",
+          "offset": "0x188ff88",
+          "expected": ["0x943e91fa"],
+          "replacement": ["0x943e973e"]
+        },
+        {
+          "module": "main",
           "offset": "0x360ad8",
           "expected": ["0x926ba900"],
           "replacement": ["0xd2a60000"]

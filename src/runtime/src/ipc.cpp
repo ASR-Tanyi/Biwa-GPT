@@ -51,7 +51,7 @@ struct ControllerApplet {
     // PushInData snapshots each input before the caller closes its IStorage.
     std::array<std::vector<std::byte>, 3> inputs{};
     unsigned count = 0;
-    std::shared_ptr<bool> signal = std::make_shared<bool>(false);
+    std::shared_ptr<ManualResetEvent> signal = std::make_shared<ManualResetEvent>();
     bool started = false;
     std::shared_ptr<AppletStorage> output{};
 };
@@ -771,6 +771,8 @@ bool Ipc::HasHandle(std::uint32_t handle, IpcService service) const {
     });
 }
 
+std::string_view IpcEvent::Name() const { return ServiceName(kind); }
+
 std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
     const std::lock_guard lock(mutex_);
     for (const auto service : {IpcService::kAppletMessageEvent, IpcService::kAppletLaunchableEvent,
@@ -789,7 +791,8 @@ std::optional<IpcEvent> Ipc::WaitEvent(std::uint32_t handle) const {
         return IpcEvent{IpcService::kAudioOutEvent, {}, {}, session->object->out_event};
     }
     if (handle && session != sessions_.end() && session->object && session->object->event_signal) {
-        return IpcEvent{IpcService::kManualResetEvent, {}, session->object->event_signal};
+        const auto& signal = session->object->event_signal;
+        return IpcEvent{IpcService::kManualResetEvent, {}, signal, {}, signal->generation};
     }
     return std::nullopt;
 }
@@ -804,7 +807,11 @@ std::chrono::steady_clock::time_point Ipc::EventDeadline(const IpcEvent& event) 
     if (const auto audio = event.renderer.lock()) {
         return audio->EventDeadline();
     }
-    const bool ready = (event.event_signal && *event.event_signal) || event.kind == IpcService::kAppletLaunchableEvent ||
+    if (event.event_signal) {
+        return event.event_signal->signalled || event.event_signal->generation != event.generation
+                   ? Clock::time_point::min() : Clock::time_point::max();
+    }
+    const bool ready = event.kind == IpcService::kAppletLaunchableEvent ||
                        (event.kind == IpcService::kAppletMessageEvent && initial_focus_pending_);
     return ready ? Clock::time_point::min() : Clock::time_point::max();
 }
@@ -816,7 +823,7 @@ std::uint32_t Ipc::ClearEvent(std::uint32_t handle, bool reset) {
         return kResultInvalidHandle;
     }
     if (auto& signal = session->object->event_signal) {
-        return std::exchange(*signal, false) || !reset ? 0 : kInvalidState;
+        return std::exchange(signal->signalled, false) || !reset ? 0 : kInvalidState;
     }
     if (session->object->service == IpcService::kAppletLaunchableEvent) {
         return 0;
@@ -1624,7 +1631,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchControllerApplet(
             const auto bytes = std::as_bytes(std::span(result));
             applet.output = std::make_shared<AppletStorage>(bytes);
             applet.started = true;
-            *applet.signal = true;
+            applet.signal->Signal();
             if (call) {
                 call->event_schedule_changed = true;
             }
@@ -2078,7 +2085,7 @@ bool Ipc::PublishNpad(GuestMemory& memory) {
     // samples and repeated style configuration must leave cleared events alone.
     for (const auto changed : {npad_published_style_, style}) {
         if (!changed) continue;
-        if (auto signal = npad_style_events_[changed == kNpadHandheld ? 8 : 0].lock()) *signal = true;
+        if (auto signal = npad_style_events_[changed == kNpadHandheld ? 8 : 0].lock()) signal->Signal();
     }
     npad_published_style_ = style;
     return true;
@@ -2616,7 +2623,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchHid(const IpcRequest& reques
             const auto id = request.payload[0];
             auto& slot = npad_style_events_[id == kNpadHandheldId ? 8 : id == 0x10 ? 9 : id];
             auto signal = slot.lock();
-            if (!signal) signal = std::make_shared<bool>(true);  // Report the initial style once.
+            if (!signal) signal = std::make_shared<ManualResetEvent>(true);  // Report the initial style once.
             const auto event = Open(IpcService::kManualResetEvent);
             if (event.handle) {
                 slot = signal;
@@ -2851,8 +2858,12 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                 return IpcReply{.result = kTargetNotDomain};
             }
             return DispatchApplet(*object, request, memory, call);
-        case IpcService::kHid:
-            return DispatchHid(request, memory);
+        case IpcService::kHid: {
+            const auto previous = npad_published_style_;
+            auto reply = DispatchHid(request, memory);
+            if (call && previous != npad_published_style_) call->event_schedule_changed = true;
+            return reply;
+        }
         case IpcService::kPlatformFonts:
             return DispatchFonts(request, memory);
         case IpcService::kAudioOutManager:

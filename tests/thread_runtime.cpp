@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <iterator>
 #include <mutex>
 #include <ostream>
+#include <sstream>
 #include <streambuf>
 #include <string_view>
 #include <thread>
@@ -212,6 +214,28 @@ bool CloseWhileLoading(const std::filesystem::path& input, bool fastmem) {
     return report && report->result == BIWA_NSO_WINDOW_CLOSED;
 }
 
+BiwaNsoResult TimedPark(BiwaCpu* cpu, BiwaNsoContext* context) {
+    cpu->x[0] = UINT64_C(1600000000);
+    if (biwa_nso_svc(cpu, context, 0x0b) != BIWA_NSO_OK) return BIWA_NSO_HOST_CALLBACK_FAILED;
+    return biwa_nso_svc(cpu, context, biwa::runtime::kSvcExitProcess);
+}
+
+bool WatchWhileParked(const std::filesystem::path& input, bool fastmem) {
+    const BiwaNsoBlock blocks[] = {{0, TimedPark}};
+    auto program = biwa_nso_program;
+    program.blocks = blocks;
+    program.block_count = std::size(blocks);
+    std::atomic_size_t frames{17};
+    std::ostringstream report;
+    const auto boot = biwa::runtime::BootNso(input, program, {
+        .run_main_initializers = false,
+        .identity = {.thread_handle = static_cast<std::uint32_t>(kMainHandle)},
+        .fastmem = fastmem, .diagnostic_output = &report, .frame_counter = &frames, .progress_timeout = 1s,
+    });
+    return boot && boot->result == BIWA_NSO_SUPERVISOR_CALL && boot->svc == biwa::runtime::kSvcExitProcess &&
+           report.view().contains("Progress timeout frame=17") && report.view().contains("thread 0x40 sleep");
+}
+
 bool Run(const std::filesystem::path& input, bool fastmem) {
     BlockingOutput blocked;
     std::ostream output(&blocked);
@@ -240,6 +264,10 @@ int main(int argc, char** argv) {
     const bool fastmem = std::string_view(argv[2]) == "fastmem";
     if (!CloseWhileLoading(argv[1], fastmem)) {
         std::cerr << "Closing while the guest is parked must wake it before another present\n";
+        return 1;
+    }
+    if (!WatchWhileParked(argv[1], fastmem)) {
+        std::cerr << "A progress timeout must identify the sleeper and leave the guest running\n";
         return 1;
     }
     if (!Run(argv[1], fastmem)) {

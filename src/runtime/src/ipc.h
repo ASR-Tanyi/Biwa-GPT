@@ -63,11 +63,25 @@ enum class IpcService {
     kMultimedia, kAudioOutManager, kAudioOut, kAudioOutEvent,
 };
 
+// Protected by the IPC mutex. A reset can race the scheduler refresh after
+// SendSyncRequest. Preserve delivery to guests registered before that signal.
+struct ManualResetEvent {
+    bool signalled = false;
+    std::uint64_t generation = 0;
+
+    void Signal() {
+        signalled = true;
+        ++generation;
+    }
+};
+
 struct IpcEvent {
+    [[nodiscard]] std::string_view Name() const;
     IpcService kind;
     std::weak_ptr<HeadlessAudioRenderer> renderer;
-    std::shared_ptr<bool> event_signal{};
+    std::shared_ptr<ManualResetEvent> event_signal{};
     std::weak_ptr<AudioOut> out{};
+    std::uint64_t generation = 0;
 };
 
 // The decoded request identity and service result. No guest payload bytes are retained.
@@ -128,7 +142,7 @@ class Ipc {
         std::weak_ptr<AudioOut> out_event;
         std::shared_ptr<HeadlessAudioRenderer> renderer;
         std::weak_ptr<HeadlessAudioRenderer> renderer_event;
-        std::shared_ptr<bool> event_signal{};
+        std::shared_ptr<ManualResetEvent> event_signal{};
         std::map<std::uint32_t, std::uint32_t> decoder_rates{};
         std::uint64_t transfer_address = 0;
         std::uint64_t transfer_size = 0;
@@ -222,7 +236,7 @@ class Ipc {
     bool npad_full_key_detached_ = false;
     std::uint32_t npad_published_style_ = 0;
     // Player 1-8, handheld and the system controller, in shared memory order.
-    std::array<std::weak_ptr<bool>, 10> npad_style_events_{};
+    std::array<std::weak_ptr<ManualResetEvent>, 10> npad_style_events_{};
     NpadLifo npad_lifo_;
     std::uint64_t npad_sample_number_ = 0;
     std::uint32_t npad_hold_type_ = 0;
