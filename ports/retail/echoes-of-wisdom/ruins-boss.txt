@@ -89,3 +89,7 @@
 3027 Y
 3032 -
 3042 -
+# Move away from the lower corner.
+3043 - 32767 0 0 0
+3067 -
+3070 -
