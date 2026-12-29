@@ -190,3 +190,5 @@
 3358 -
 # Let the scripted camera take over once the HUD disappears.
 3490 -
+# Watch the second phase from the center of the room.
+3519 -
