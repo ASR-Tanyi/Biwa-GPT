@@ -45,163 +45,18 @@
 2314 -
 2370 A
 2374 -
-# Keep the shield up and counter the opening rush without drawing a bomb.
-2430 ZL
-2440 ZL+Y
-2445 ZL
-2452 ZL+Y
-2457 ZL
-2464 ZL+Y
-2469 ZL
-2476 ZL+Y
-2481 ZL
-2488 ZL+Y
-2493 ZL
-2500 ZL+Y
-2505 ZL
-2512 ZL+Y
-2517 ZL
-2524 ZL+Y
-2529 ZL
-2536 ZL+Y
-2541 ZL
-2548 ZL+Y
-2553 ZL
-2560 ZL+Y
-2565 ZL
-2572 ZL+Y
-2577 ZL
-2584 ZL+Y
-2589 ZL
-2596 ZL+Y
-2601 ZL
-2608 ZL+Y
-2613 ZL
-2620 ZL+Y
-2625 ZL
-2632 ZL+Y
-2637 ZL
-2644 ZL+Y
-2649 ZL
-2656 ZL+Y
-2661 ZL
-2668 ZL+Y
-2673 ZL
-2680 ZL+Y
-2685 ZL
-2700 -
-# Retarget and shoot across the room.
-2704 ZL
-2707 ZL+X
-2712 ZL
-2719 ZL+X
-2724 ZL
-2731 ZL+X
-2736 ZL
-2743 ZL+X
-2748 ZL
-2755 ZL+X
-2760 ZL
-2767 ZL+X
-2772 ZL
-2779 ZL+X
-2784 ZL
-2791 ZL+X
-2796 ZL
-2803 ZL+X
-2808 ZL
-2815 ZL+X
-2820 ZL
-2827 ZL+X
-2832 ZL
-2839 ZL+X
-2844 ZL
-2851 ZL+X
-2856 ZL
-2863 ZL+X
-2868 ZL
-2875 ZL+X
-2880 ZL
-2887 ZL+X
-2892 ZL
-2900 -
-# Return to the floor and watch for the next teleport.
-2901 - 0 -32767 0 0
-2925 -
-2930 -
-# Dodge the charge across the top of the room.
-2931 - 0 -32767 0 0
-2959 -
-2964 -
-# Follow the lunge and strike from behind.
-2965 - -23170 23170 0 0
-2995 Y -23170 23170 0 0
-3000 - -23170 23170 0 0
-3007 Y -23170 23170 0 0
-3012 - -23170 23170 0 0
-3019 Y -23170 23170 0 0
-3024 - -23170 23170 0 0
-3031 Y -23170 23170 0 0
-3036 -
-3043 Y
-3048 -
-3055 Y
-3060 -
-3065 -
-# Move east as the boss materializes in the corner.
-3066 - 32767 0 0 0
-3097 -
-3102 -
-# Step back in from the east and cut toward the wall.
-3115 - -32767 0 0 0
-3127 Y -32767 0 0 0
-3132 - -32767 0 0 0
-3139 Y -32767 0 0 0
-3144 - -32767 0 0 0
-3151 Y -32767 0 0 0
-3156 -
-3163 Y
-3168 -
-3175 Y
-3180 -
-3185 -
-# Clear the top edge of the room on the next teleport.
-3186 - 0 -32767 0 0
-3225 -
-3230 -
-# Stay south of the spear until it passes.
-3231 - 0 -32767 0 0
-3267 -
-3270 -
-# Angle north toward the exposed side and stay in sword range.
-3271 - -10800 30900 0 0
-3288 Y -10800 30900 0 0
-3293 -
-3300 Y
-3305 -
-3312 Y
-3317 -
-3324 Y
-3329 -
-3336 Y
-3341 -
-3348 Y
-3353 -
-3358 -
-# Let the scripted camera take over once the HUD disappears.
-3490 -
-# Watch the second phase from the center of the room.
-3519 -
-3520 - 0 32767 0 0
-3541 -
-3558 -
-# Face the energy ball from the west side.
-3559 - 32767 0 0 0
-3563 ZL
-3575 ZL
-3579 ZL+Y
-3584 ZL
-3598 ZL
-3599 ZL+Y
-3604 ZL
-3620 ZL
+# Move east to avoid the first charge, then step in behind it.
+2484 - 32767 0 0 0
+2517 -
+2524 - -32767 0 0 0
+2540 Y -32767 0 0 0
+2545 - -32767 0 0 0
+2552 Y -32767 0 0 0
+2557 -
+2564 Y
+2569 -
+2576 Y
+2581 -
+2588 Y
+2593 -
+2600 -
