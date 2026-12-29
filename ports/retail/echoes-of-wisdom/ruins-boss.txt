@@ -165,3 +165,7 @@
 3175 Y
 3180 -
 3185 -
+# Clear the top edge of the room on the next teleport.
+3186 - 0 -32767 0 0
+3225 -
+3230 -
