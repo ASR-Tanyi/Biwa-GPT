@@ -125,3 +125,7 @@
 2887 ZL+X
 2892 ZL
 2900 -
+# Return to the floor and watch for the next teleport.
+2901 - 0 -32767 0 0
+2925 -
+2930 -
