@@ -182,3 +182,8 @@
 3868 -
 3893 -
 3950 -
+# Return the eastern orb, then turn toward the southern one.
+3965 Y
+3970 -
+3980 - -15300 -28900 0 0
+3984 -
