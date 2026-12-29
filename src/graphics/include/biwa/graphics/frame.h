@@ -210,7 +210,7 @@ struct FrameDraw {
     std::uint32_t base_instance = 0;
     std::uint32_t instance_count = 1;
     FrameRasterState raster{};
-    FrameColorState color{};
+    FrameColorState color{}, second_color{};
     FrameClearColor blend_constants{};
     unsigned alpha_test = 8;
     float alpha_ref = 0;
@@ -240,6 +240,13 @@ struct FrameDepthClear {
     std::optional<FrameRect> scissor;
 };
 
+struct FrameColorTarget {
+    std::uint64_t texture;
+    FrameColorFormat format;
+    FrameColorFormat view_format;
+    bool operator==(const FrameColorTarget&) const = default;
+};
+
 struct FramePass {
     std::optional<std::uint64_t> texture;  // Absent for a depth-only pass. Zero is a valid target ID.
     FrameExtent extent;
@@ -249,6 +256,7 @@ struct FramePass {
     std::size_t first_draw = 0;
     std::size_t draw_count = 0;
     std::optional<FrameDepthTarget> depth;
+    std::optional<FrameColorTarget> second;  // Same extent as attachment zero.
 };
 
 struct FrameCopyRegion {

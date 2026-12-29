@@ -86,7 +86,7 @@ constexpr std::uint64_t kPoolPage = 4096;
 constexpr std::uint32_t kCommandMemoryAlignment = 4;
 constexpr std::uint32_t kControlMemoryAlignment = 8;
 constexpr std::size_t kUnimplementedSlots = 4096;
-constexpr std::size_t kShaderCacheBytes = 16 * 1024 * 1024;
+constexpr std::size_t kShaderCacheBytes = 32 * 1024 * 1024;
 using CounterData = std::array<std::uint64_t, 2>;
 constexpr std::uint32_t kCounterAlignment = 16;
 constexpr std::uint32_t kUniformBufferAlignment = 256;
@@ -2748,7 +2748,7 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
     constexpr auto name = "nvnCommandBufferSetRenderTargets";
     auto* state = ActiveCommands(cpu.x[0]);
     const auto count = W(cpu, 1);
-    if (!state || count > 1 || (cpu.x[5] && !cpu.x[4])) {
+    if (!state || count > 2 || (cpu.x[5] && !cpu.x[4])) {
         return Stop(name, std::format("unsupported attachments: {} color slots, depth texture {:#x}, depth view {:#x}",
                                       count, cpu.x[4], cpu.x[5]));
     }
@@ -2758,15 +2758,17 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
                (view.target == TextureView::kInheritTarget || view.target == kTexture2D);
     };
 
-    std::shared_ptr<Texture> color, depth;
-    FrameColorFormat color_format = FrameColorFormat::kRgba8;
-    if (count != 0) {
+    std::shared_ptr<Texture> depth;
+    std::array<std::shared_ptr<Texture>, 2> colors;
+    std::array<FrameColorFormat, 2> formats{FrameColorFormat::kRgba8, FrameColorFormat::kRgba8};
+    for (unsigned slot = 0; slot < count; ++slot) {
         std::uint64_t texture, view_address = 0;
-        if (!ReadGuest(context, cpu.x[2], texture)) {
-            return MemoryFault(context, cpu.x[2]);
+        const auto offset = slot * sizeof(std::uint64_t);
+        if (!ReadGuest(context, cpu.x[2] + offset, texture)) {
+            return MemoryFault(context, cpu.x[2] + offset);
         }
-        if (cpu.x[3] && !ReadGuest(context, cpu.x[3], view_address)) {
-            return MemoryFault(context, cpu.x[3]);
+        if (cpu.x[3] && !ReadGuest(context, cpu.x[3] + offset, view_address)) {
+            return MemoryFault(context, cpu.x[3] + offset);
         }
         if (texture) {
             auto view = TextureView::Defaults();
@@ -2779,8 +2781,11 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
                 !CompatibleColorView(image->builder.format, view.format ? view.format : image->builder.format)) {
                 return Stop(name, "unknown color texture or unsupported view");
             }
-            color = std::get<std::shared_ptr<Texture>>(image->state);
-            color_format = ColorFormat(view.format ? view.format : color->format);
+            colors[slot] = std::get<std::shared_ptr<Texture>>(image->state);
+            formats[slot] = ColorFormat(view.format ? view.format : colors[slot]->format);
+            if (slot && (!colors[0] || colors[0] == colors[slot] || colors[0]->extent != colors[slot]->extent)) {
+                return Stop(name, "expected two distinct color attachments with matching extents");
+            }
         } else if (view_address) {
             return Stop(name, "color view requires a texture");
         }
@@ -2800,22 +2805,26 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
                                           view.format, view.depth_stencil_mode));
         }
         depth = std::get<std::shared_ptr<Texture>>(image->state);
-        if (color && color->extent != depth->extent) {
+        if (colors[0] && colors[0]->extent != depth->extent) {
             return Stop(name, "color and depth attachment extents differ");
         }
     }
-    state->texture = std::move(color);
+    state->texture = std::move(colors[0]);
+    state->second_texture = std::move(colors[1]);
+    state->second_format = formats[1];
     state->depth_texture = std::move(depth);
-    state->target_format = color_format;
+    state->target_format = formats[0];
     return BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::ClearColor(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto* state = ActiveCommands(cpu.x[0]);
-    if (!state || !state->texture || W(cpu, 1) != 0) {
+    const auto slot = W(cpu, 1);
+    if (!state || slot > 1 || !(slot ? state->second_texture : state->texture)) {
         return Stop("nvnCommandBufferClearColor", "invalid target, recording state, or color mask");
     }
-    return RecordColorClear(context, *state->recording, state->texture, state->target_format, cpu.x[2], W(cpu, 3),
+    return RecordColorClear(context, *state->recording, slot ? state->second_texture : state->texture,
+                            slot ? state->second_format : state->target_format, cpu.x[2], W(cpu, 3),
                             "nvnCommandBufferClearColor");
 }
 
@@ -3548,16 +3557,24 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         draw.raster.depth_bias = state->polygon_offset;
     }
     draw.blend_constants = state->blend_constants;
-    draw.color.write_mask = state->channels.rgba & kRgbaMask;
-    draw.color.blend_enable = (state->color.blend_enable & 1) != 0;
-    if (draw.color.blend_enable) {
-        const auto& blend = state->blends[0];
-        draw.color.factors = {blend.src_color, blend.dst_color, blend.src_alpha, blend.dst_alpha};
-        draw.color.equations = {blend.color_op, blend.alpha_op};
-        if (!std::ranges::all_of(draw.color.factors, IsSupportedBlendFactor) ||
-            !std::ranges::all_of(draw.color.equations, [](auto op) { return op >= 1 && op <= 5; })) {
+    for (unsigned slot = 0; slot < (state->second_texture ? 2u : 1u); ++slot) {
+        auto& color = slot ? draw.second_color : draw.color;
+        color.write_mask = (state->channels.rgba >> (slot * 4)) & kRgbaMask;
+        color.blend_enable = (state->color.blend_enable & (1u << slot)) != 0;
+        if (!color.blend_enable) continue;
+        const auto& blend = state->blends[slot];
+        color.factors = {blend.src_color, blend.dst_color, blend.src_alpha, blend.dst_alpha};
+        color.equations = {blend.color_op, blend.alpha_op};
+        if (!std::ranges::all_of(color.factors, IsSupportedBlendFactor) ||
+            !std::ranges::all_of(color.equations, [](auto op) { return op >= 1 && op <= 5; })) {
             return Stop(name, "unsupported blend factor or equation");
         }
+    }
+    // An unwritten Vulkan fragment output is undefined. Preserve slot one
+    // when a single-output program runs with both attachments still bound.
+    if (state->second_texture && (!recording.shaders[1] || recording.shaders[1]->code_size <= 0x48 ||
+        recording.shaders[1]->image[0x48] != std::byte{0xff})) {
+        draw.second_color = {.write_mask = 0};
     }
     if (recording.shaders[0] || recording.shaders[1]) {
         if (!recording.shaders[0] || !recording.shaders[1]) {
@@ -3634,7 +3651,8 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     recording.commands.emplace_back(DrawRange{
         recording.attrib_bind,
-        state->texture, state->depth_texture, state->target_format, vertices, indices, std::move(draw), recording.shaders,
+        state->texture, state->depth_texture, state->second_texture, state->second_format,
+        state->target_format, vertices, indices, std::move(draw), recording.shaders,
         {recording.uniforms[0], recording.uniforms[1]}, std::move(sampled),
     });
     return BIWA_NSO_OK;
@@ -4314,13 +4332,19 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 if (draw.texture) {
                     edit(*draw.texture, draw.format).reset();
                 }
+                std::optional<FrameColorTarget> second;
+                if (draw.second_texture) {
+                    auto& texture = *draw.second_texture;
+                    edit(texture, draw.second_format).reset();
+                    second = FrameColorTarget{texture.id, ColorFormat(texture.format), draw.second_format};
+                }
                 // A barrier between draws with the same attachments can stay
                 // inside one pass when there is no earlier storage access to
                 // order. Vertex and uniform updates are per-draw snapshots.
                 // Feedback copies still split rendering at their exact draw.
                 const auto compatible = [&](const FramePass& previous) {
                     return previous.texture == color && previous.view_format == draw.format &&
-                           (!previous.draw_count || previous.depth == depth);
+                           (!previous.draw_count || (previous.depth == depth && previous.second == second));
                 };
                 if (work.size() >= 2 && storage_bound.empty() && std::holds_alternative<FrameBarrier>(work.back())) {
                     const auto* prior = std::get_if<FramePass>(&work[work.size() - 2]);
@@ -4340,6 +4364,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     }
                 }
                 pass->depth = depth;
+                pass->second = second;
                 if (indices) {
                     const auto& index = *indices;
                     const auto offset = vertices.size();

@@ -373,6 +373,8 @@ class NvnFrame {
         AttribBind attrib_bind;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
+        std::shared_ptr<Texture> second_texture;
+        FrameColorFormat second_format = FrameColorFormat::kRgba8;
         FrameColorFormat format;
         VertexRanges vertices;
         std::optional<IndexRange> indices;
@@ -512,6 +514,8 @@ class NvnFrame {
         std::uint64_t copy_image_stride = 0;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
+        std::shared_ptr<Texture> second_texture;
+        FrameColorFormat second_format = FrameColorFormat::kRgba8;
         std::uint64_t texture_pool = 0;
         std::uint64_t sampler_pool = 0;
         FrameColorFormat target_format = FrameColorFormat::kRgba8;

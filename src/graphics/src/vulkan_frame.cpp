@@ -348,19 +348,22 @@ struct PreparedDraw {
         ImageAllocation* image = nullptr;
         VkPipelineStageFlags stages = 0;
     };
-    Snapshot color, depth;
+    Snapshot color, second, depth;
     VkPipelineStageFlags depth_sampling = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSet textures = VK_NULL_HANDLE;
 };
 
+using ColorFormats = std::array<VkFormat, 2>;
+using ColorImages = std::array<ImageAllocation*, 2>;
+
 struct DrawPipeline {
     VkPipeline handle;
     VertexLayout layout;
     std::uint16_t enabled_attrib_mask;
-    FrameColorState color;
-    VkFormat format;
+    FrameColorState color, second_color;
+    ColorFormats formats;
     VkFormat depth_format;
     bool programmable;
     bool zero_to_one_depth;
@@ -430,21 +433,22 @@ struct VulkanFrame::Impl {
     void RecordDispatch(const FrameDispatch& command, const PreparedDispatch& prepared);
     Status UploadUniforms(std::span<const FrameCommand> work, std::span<const FrameDraw> draws);
     struct DrawBatch;
-    Result<std::vector<PreparedDraw>> PrepareDraws(std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format,
-        DrawBatch& batch, ImageAllocation* target, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written,
+    Result<std::vector<PreparedDraw>> PrepareDraws(std::span<const FrameDraw> draws, ColorFormats formats, VkFormat depth_format,
+        DrawBatch& batch, ColorImages targets, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written,
         const ComputeBatch& compute, std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
     Result<const DrawTextureLayout*> DrawLayout(const FrameDraw& draw);
     Result<VkDescriptorSet> PrepareSampled(const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch,
-        ImageAllocation* target, ImageAllocation* depth, bool clear, bool prior_draw, bool read_depth, PreparedDraw& prepared,
+        ColorImages targets, ImageAllocation* depth, bool clear, bool prior_draw, bool read_depth, PreparedDraw& prepared,
         const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
         std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses);
     Status UploadSampled(ImageAllocation& image, const FrameSampledTexture& binding, bool base_written,
                          const std::set<std::pair<std::uint32_t, std::uint32_t>>* slices_written);
     Result<VkImageView> View(ImageAllocation& image, ImageViewKey key);
-    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format,
+    Result<VkPipeline> CreateDrawPipeline(const FrameDraw& draw, ColorFormats formats, VkFormat depth_format,
                                           VkPipelineLayout layout);
     Result<VkShaderModule> Shader(std::span<const std::uint32_t> words);
-    void RecordDraws(const FrameAttachment& target, const VkRenderingAttachmentInfo* depth,
+    void RecordDraws(const FrameAttachment& target, const FrameAttachment& second,
+                     const VkRenderingAttachmentInfo* depth,
                      const std::optional<FrameClearColor>& clear,
                      std::span<const FrameDraw> draws, std::span<const PreparedDraw> draw_pipelines,
                      std::size_t first_draw, bool undefined) const;
@@ -534,6 +538,7 @@ struct VulkanFrame::Impl {
     VkBool32 clip_distance_supported = VK_FALSE;
     VkBool32 bias_clamp_supported = VK_FALSE;
     bool fragment_subgroup_supported = false, compute_subgroup_supported = false;
+    VkBool32 independent_blend_supported = VK_FALSE;
     VkBool32 fragment_atomics_supported = VK_FALSE;
     VkBool32 storage_formats_supported = VK_FALSE;
     VkBool32 bc_supported = VK_FALSE;
@@ -856,6 +861,7 @@ Status VulkanFrame::Impl::ChooseDevice() {
             astc_ldr_supported = features.features.textureCompressionASTC_LDR;
             anisotropy_supported = features.features.samplerAnisotropy;
             bias_clamp_supported = features.features.depthBiasClamp;
+            independent_blend_supported = features.features.independentBlend;
             fragment_atomics_supported = features.features.fragmentStoresAndAtomics;
             storage_formats_supported = features.features.shaderStorageImageExtendedFormats;
             break;
@@ -880,6 +886,7 @@ Status VulkanFrame::Impl::CreateDevice() {
     info.pQueueCreateInfos = &family;
     VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
     VkPhysicalDeviceFeatures features{};
+    features.independentBlend = independent_blend_supported;
     features.fragmentStoresAndAtomics = fragment_atomics_supported;
     features.shaderStorageImageExtendedFormats = storage_formats_supported;
     features.shaderClipDistance = clip_distance_supported;
@@ -2317,7 +2324,7 @@ Status VulkanFrame::Impl::UploadSampled(ImageAllocation& image, const FrameSampl
 }
 
 Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
-    const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch, ImageAllocation* target,
+    const FrameDraw& draw, const DrawTextureLayout& layout, DrawBatch& batch, ColorImages targets,
     ImageAllocation* depth, bool clear, bool prior_draw, bool read_depth, PreparedDraw& prepared,
     const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
     std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
@@ -2379,7 +2386,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 return std::unexpected(allocation.error());
             }
             auto& image = *allocation->image;
-            const bool feedback = &image == target || &image == depth;
+            const bool feedback = &image == targets[0] || &image == targets[1] || &image == depth;
             if (feedback && (cube || arrayed || bound.layer || bound.first_level || bound.level_count != 1)) {
                 return Fail(Errc::kUnsupported, "attachment feedback requires a 2D view of layer and level zero");
             }
@@ -2412,7 +2419,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 auto source = bound;
                 for (unsigned layer = 0; layer < bound.layer_count; ++layer) {
                     source.layer = bound.layer + layer;
-                    BIWA_RETURN_IF_ERROR(UploadSampled(image, source, written.contains(&image) || (feedback && (clear || prior_draw)),
+                    BIWA_RETURN_IF_ERROR(UploadSampled(image, source,
+                        written.contains(&image) || (&image == targets[0] && clear) || (feedback && prior_draw),
                         prior != compute.written_slices.end() ? &prior->second : nullptr));
                 }
             }
@@ -2427,7 +2435,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 const auto [it, inserted] = batch.snapshots.try_emplace(&image);
                 sampled = &it->second;
                 if (inserted) BIWA_RETURN_IF_ERROR(CreateTargetImage(*sampled, bound.extent, base));
-                auto& snapshot = bound.depth ? prepared.depth : prepared.color;
+                auto& snapshot = bound.depth ? prepared.depth : &image == targets[1] ? prepared.second : prepared.color;
                 snapshot.image = sampled;
                 snapshot.stages |= stages;
             } else if (in_place) {
@@ -2497,8 +2505,8 @@ static bool MayWriteDepthStencil(const FrameRasterState& raster) {
 }
 
 Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
-    std::span<const FrameDraw> draws, VkFormat format, VkFormat depth_format, DrawBatch& batch,
-    ImageAllocation* target, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
+    std::span<const FrameDraw> draws, ColorFormats formats, VkFormat depth_format, DrawBatch& batch,
+    ColorImages targets, ImageAllocation* depth, bool clear, const std::set<ImageAllocation*>& written, const ComputeBatch& compute,
     std::map<ImageAllocation*, VkPipelineStageFlags>& sample_uses) {
     std::vector<PreparedDraw> prepared;
     if (draws.empty()) {
@@ -2529,7 +2537,7 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         if (*resources) {
             const bool read_depth = depth && !MayWriteDepthStencil(draw.raster) &&
                 (!prepared.empty() || depth->initialized || written.contains(depth));
-            const auto set = PrepareSampled(draw, **resources, batch, target, depth, clear, !prepared.empty(), read_depth,
+            const auto set = PrepareSampled(draw, **resources, batch, targets, depth, clear, !prepared.empty(), read_depth,
                                             result, written, compute, sample_uses);
             if (!set) {
                 return std::unexpected(set.error());
@@ -2539,7 +2547,8 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         const bool programmable = draw.shaders[0] != nullptr;
         const auto it = std::ranges::find_if(pipelines, [&](const DrawPipeline& pipeline) {
             return pipeline.enabled_attrib_mask == draw.layout.EnabledAttribMask() &&
-                   pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.format == format &&
+                   pipeline.layout == draw.layout && pipeline.color == draw.color && pipeline.formats == formats &&
+                   pipeline.second_color == draw.second_color &&
                    pipeline.depth_format == depth_format && pipeline.programmable == programmable && pipeline.depth_clamp == draw.raster.depth_clamp &&
                    pipeline.sample_enabled == draw.raster.sample_enabled &&
                    (!programmable ||
@@ -2553,12 +2562,12 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
         }
         // Reserve the slot before creating the Vulkan object so allocation failure cannot leak it.
         pipelines.emplace_back();
-        const auto pipeline = CreateDrawPipeline(draw, format, depth_format, result.layout);
+        const auto pipeline = CreateDrawPipeline(draw, formats, depth_format, result.layout);
         if (!pipeline) {
             pipelines.pop_back();
             return std::unexpected(pipeline.error());
         }
-        pipelines.back() = {*pipeline, draw.layout, draw.layout.EnabledAttribMask(), draw.color, format,
+        pipelines.back() = {*pipeline, draw.layout, draw.layout.EnabledAttribMask(), draw.color, draw.second_color, formats,
                             depth_format, programmable, draw.zero_to_one_depth,
                             draw.raster.depth_clamp, draw.raster.sample_enabled,
                             {draw.shaders[0], draw.shaders[1]}};
@@ -2568,15 +2577,18 @@ Result<std::vector<PreparedDraw>> VulkanFrame::Impl::PrepareDraws(
     return prepared;
 }
 
-Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, VkFormat format, VkFormat depth_format,
+Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, ColorFormats formats, VkFormat depth_format,
                                                          VkPipelineLayout layout) {
+    if (formats[1] != VK_FORMAT_UNDEFINED && draw.color != draw.second_color && !independent_blend_supported) {
+        return Fail(Errc::kUnsupported, "different blend states on two color attachments require independentBlend");
+    }
     const bool programmable = draw.shaders[0] != nullptr;
     const auto vert = Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[0]->spirv) : kPositionColorVertex);
     if (!vert) {
         return std::unexpected(vert.error());
     }
     // The built-in fragment shader only writes color. Guest shaders may discard.
-    const bool has_fragment = programmable || format != VK_FORMAT_UNDEFINED;
+    const bool has_fragment = programmable || formats[0] != VK_FORMAT_UNDEFINED;
     const auto frag = has_fragment
         ? Shader(programmable ? std::span<const std::uint32_t>(draw.shaders[1]->spirv) : kPositionColorFragment)
         : Result<VkShaderModule>{VK_NULL_HANDLE};
@@ -2639,21 +2651,25 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     const VkSampleMask sample_mask = draw.raster.sample_enabled ? 1 : 0;
     samples.pSampleMask = &sample_mask;
 
-    VkPipelineColorBlendAttachmentState attachment{};
-    attachment.colorWriteMask = draw.color.write_mask;
-    attachment.blendEnable = draw.color.blend_enable;
-    if (draw.color.blend_enable) {
-        attachment.srcColorBlendFactor = BlendFactor(draw.color.factors[0]);
-        attachment.dstColorBlendFactor = BlendFactor(draw.color.factors[1]);
-        attachment.srcAlphaBlendFactor = BlendFactor(draw.color.factors[2]);
-        attachment.dstAlphaBlendFactor = BlendFactor(draw.color.factors[3]);
-        attachment.colorBlendOp = static_cast<VkBlendOp>(draw.color.equations[0] - 1);
-        attachment.alphaBlendOp = static_cast<VkBlendOp>(draw.color.equations[1] - 1);
-    }
+    const auto attachment = [](const FrameColorState& color) {
+        VkPipelineColorBlendAttachmentState state{};
+        state.colorWriteMask = color.write_mask;
+        state.blendEnable = color.blend_enable;
+        if (color.blend_enable) {
+            state.srcColorBlendFactor = BlendFactor(color.factors[0]);
+            state.dstColorBlendFactor = BlendFactor(color.factors[1]);
+            state.srcAlphaBlendFactor = BlendFactor(color.factors[2]);
+            state.dstAlphaBlendFactor = BlendFactor(color.factors[3]);
+            state.colorBlendOp = static_cast<VkBlendOp>(color.equations[0] - 1);
+            state.alphaBlendOp = static_cast<VkBlendOp>(color.equations[1] - 1);
+        }
+        return state;
+    };
+    const std::array attachments{attachment(draw.color), attachment(draw.second_color)};
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = format == VK_FORMAT_UNDEFINED ? 0 : 1;
-    blend.pAttachments = blend.attachmentCount ? &attachment : nullptr;
+    blend.attachmentCount = formats[1] != VK_FORMAT_UNDEFINED ? 2 : formats[0] != VK_FORMAT_UNDEFINED ? 1 : 0;
+    blend.pAttachments = attachments.data();
     VkPipelineDepthStencilStateCreateInfo depth_stencil{};
     depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth_stencil.front.compareMask = depth_stencil.back.compareMask = UINT32_MAX;
@@ -2673,7 +2689,7 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     VkPipelineRenderingCreateInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = blend.attachmentCount;
-    rendering.pColorAttachmentFormats = blend.attachmentCount ? &format : nullptr;
+    rendering.pColorAttachmentFormats = formats.data();
     rendering.depthAttachmentFormat = depth_format;
     rendering.stencilAttachmentFormat = depth_format;
 
@@ -2701,11 +2717,13 @@ Result<VkPipeline> VulkanFrame::Impl::CreateDrawPipeline(const FrameDraw& draw, 
     return pipeline;
 }
 
-void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRenderingAttachmentInfo* depth,
+void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const FrameAttachment& second,
+                     const VkRenderingAttachmentInfo* depth,
                                     const std::optional<FrameClearColor>& clear,
                                     std::span<const FrameDraw> draws, std::span<const PreparedDraw> draw_pipelines,
                                     std::size_t first_draw, bool undefined) const {
-    VkRenderingAttachmentInfo attachment{};
+    std::array<VkRenderingAttachmentInfo, 2> attachments{};
+    auto& attachment = attachments[0];
     attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     attachment.imageView = target.view;
     attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2715,12 +2733,18 @@ void VulkanFrame::Impl::RecordDraws(const FrameAttachment& target, const VkRende
     if (clear) {
         std::ranges::copy(*clear, attachment.clearValue.color.float32);
     }
+    if (second.view) {
+        // Slot one clears are recorded separately, so preserve prior writes.
+        attachments[1] = attachment;
+        attachments[1].imageView = second.view;
+        attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    }
     VkRenderingInfo render{};
     render.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     render.renderArea.extent = target.extent;
     render.layerCount = 1;
-    render.colorAttachmentCount = target.view ? 1 : 0;
-    render.pColorAttachments = target.view ? &attachment : nullptr;
+    render.colorAttachmentCount = second.view ? 2 : target.view ? 1 : 0;
+    render.pColorAttachments = attachments.data();
     render.pDepthAttachment = depth;
     render.pStencilAttachment = depth;
     ++render_stats.passes;
@@ -3326,11 +3350,13 @@ Status VulkanFrame::Impl::ValidateDraws(FrameExtent extent, bool has_depth, std:
                 }
             }
         }
-        if (draw.color.write_mask > 15 ||
-            (draw.color.blend_enable &&
-             (!std::ranges::all_of(draw.color.factors, IsSupportedBlendFactor) ||
-              !std::ranges::all_of(draw.color.equations, [](auto op) { return op >= 1 && op <= 5; })))) {
-            return Fail(Errc::kInvalidArgument, "invalid Vulkan blend state");
+        for (const auto& color : {draw.color, draw.second_color}) {
+            if (color.write_mask > 15 ||
+                (color.blend_enable &&
+                 (!std::ranges::all_of(color.factors, IsSupportedBlendFactor) ||
+                  !std::ranges::all_of(color.equations, [](auto op) { return op >= 1 && op <= 5; })))) {
+                return Fail(Errc::kInvalidArgument, "invalid Vulkan blend state");
+            }
         }
         if (draw.indices) {
             const auto& indices = *draw.indices;
@@ -3631,7 +3657,7 @@ void VulkanFrame::Impl::RecordShaderBlit(const PreparedBlit& prepared, const Fra
 Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::span<const std::byte> vertices,
                                      std::span<const FrameDraw> draws, std::vector<FrameBufferData>* writes) {
     struct PreparedPass {
-        FrameAttachment target;
+        FrameAttachment target, second;
         std::optional<FrameAttachment> depth;
         std::vector<PreparedDraw> pipelines;
         bool preserve_contents;
@@ -3758,9 +3784,28 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             }
             target = *color;
         }
+        FrameAttachment second{};
+        ColorFormats formats{view_format, VK_FORMAT_UNDEFINED};
+        if (pass.second) {
+            const auto& slot = *pass.second;
+            if (!pass.texture || !pass.draw_count || slot.texture == pass.texture ||
+                (pass.depth && pass.depth->texture == slot.texture)) {
+                return Fail(Errc::kInvalidArgument, "invalid second Vulkan color attachment");
+            }
+            formats[1] = ColorFormat(slot.view_format);
+            const auto base = ColorFormat(slot.format);
+            if (base == VK_FORMAT_UNDEFINED || (base != formats[1] &&
+                (std::ranges::find(kColorFormats, base) == kColorFormats.end() ||
+                 std::ranges::find(kColorFormats, formats[1]) == kColorFormats.end()))) {
+                return Fail(Errc::kUnsupported, "incompatible second Vulkan color attachment format");
+            }
+            auto color = TargetImage(slot.texture, pass.extent, base, formats[1], true);
+            if (!color) return std::unexpected(color.error());
+            second = *color;
+        }
         std::map<ImageAllocation*, VkPipelineStageFlags> sample_uses;
-        auto draw_pipelines = PrepareDraws(pass_draws, view_format, depth ? kDepthFormat : VK_FORMAT_UNDEFINED,
-                                          graphics, target.image, depth ? depth->image : nullptr, pass.clear.has_value(),
+        auto draw_pipelines = PrepareDraws(pass_draws, formats, depth ? kDepthFormat : VK_FORMAT_UNDEFINED,
+                                          graphics, {target.image, second.image}, depth ? depth->image : nullptr, pass.clear.has_value(),
                                           written, compute, sample_uses);
         if (!draw_pipelines) {
             return std::unexpected(draw_pipelines.error());
@@ -3770,7 +3815,8 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         if (target.image) {
             written.insert(target.image);
         }
-        prepared.emplace_back(PreparedPass{target, depth, std::move(*draw_pipelines), preserve_contents,
+        if (second.image) written.insert(second.image);
+        prepared.emplace_back(PreparedPass{target, second, depth, std::move(*draw_pipelines), preserve_contents,
                                             std::move(sample_uses)});
     }
     if (prepared.empty()) {
@@ -3837,13 +3883,13 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             bool depth_writes = false;
             const auto render_until = [&](std::size_t end) {
                 if (depth_sampling) ++render_stats.depth_reads;
-                if (pass.target.image) {
-                    UseImage(*pass.target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                for (auto* image : {pass.target.image, pass.second.image}) {
+                    if (image) UseImage(*image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
                 }
                 const auto depth = pass.depth ? std::optional(UseDepth(*pass.depth, depth_sampling)) : std::nullopt;
-                RecordDraws(pass.target, depth ? &*depth : nullptr, clear, pass_draws.subspan(first, end - first),
+                RecordDraws(pass.target, pass.second, depth ? &*depth : nullptr, clear, pass_draws.subspan(first, end - first),
                             pipelines.subspan(first, end - first), desc.first_draw + first, discard);
                 clear.reset();
                 discard = false;
@@ -3870,11 +3916,12 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 // depth reader. Split only at a layout conflict or a feedback copy.
                 const bool writes = MayWriteDepthStencil(pass_draws[index].raster);
                 const bool conflict = (depth_writes && draw.depth_sampling) || (depth_sampling && writes);
-                const bool snapshot = draw.color.image || draw.depth.image;
+                const bool snapshot = draw.color.image || draw.second.image || draw.depth.image;
                 if (conflict || (snapshot && (index != first || clear))) render_until(index);
                 depth_sampling |= draw.depth_sampling;
                 depth_writes |= writes;
                 if (draw.color.image) copy_attachment(*pass.target.image, draw.color, VK_IMAGE_ASPECT_COLOR_BIT);
+                if (draw.second.image) copy_attachment(*pass.second.image, draw.second, VK_IMAGE_ASPECT_COLOR_BIT);
                 if (draw.depth.image) copy_attachment(*pass.depth->image, draw.depth, VK_IMAGE_ASPECT_DEPTH_BIT);
             }
             render_until(pipelines.size());
