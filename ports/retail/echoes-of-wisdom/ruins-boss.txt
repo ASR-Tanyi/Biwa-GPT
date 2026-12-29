@@ -188,3 +188,5 @@
 3348 Y
 3353 -
 3358 -
+# Let the scripted camera take over once the HUD disappears.
+3490 -
