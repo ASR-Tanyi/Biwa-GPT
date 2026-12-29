@@ -803,6 +803,29 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         return Failure("The applet message event must start signaled and clear after the launch focus message");
     }
 
+    auto get_reports = kGetSet;
+    get_reports[8] = 0x70657270;
+    get_reports[9] = 0x753a6f;
+    if (!send(manager, get_reports) || !moved()) return Failure("SM must open prepo:u");
+    const auto reports = reply[3];
+    if (!send(reports, kConvertToDomain) || !response(0, 7)) return Failure("Play reports need a domain");
+    const auto room = cpu->sp - 0x100;
+    const auto data = room + 16;
+    std::array<std::uint32_t, 28> report{
+        0x110006, 0x80000012, 1, 0, 0,
+        static_cast<std::uint32_t>((4u << 16) | ((room >> 32) & 15) << 12 | (room >> 36) << 6),
+        static_cast<std::uint32_t>(room), 8, static_cast<std::uint32_t>(data),
+        static_cast<std::uint32_t>(((data >> 32) & 15) << 28 | (data >> 36) << 2), 0, 0,
+        0x280001, reply[8], 0, 0, kSfci, 1, 10105, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    if (!send(reports, report) || !domain_response(0)) return Failure("Play reports must complete locally");
+    report[7] = 0;
+    if (!rejected(reports, report, 0x1c01)) return Failure("An empty play report must fail");
+    report[7] = 8;
+    report[8] = report[9] = 0;
+    if (!rejected(reports, report, 0xd401) || !with_handle(kCloseHandle, reports, 0)) {
+        return Failure("An unreadable play report must fail even when discarded");
+    }
+
     auto get_media = kGetSet;
     get_media[8] = 0x753a6d6d;
     if (!send(manager, get_media) || !moved()) return Failure("SM must open mm:u");

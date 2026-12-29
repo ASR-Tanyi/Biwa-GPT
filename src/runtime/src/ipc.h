@@ -60,7 +60,7 @@ enum class IpcService {
     kViManagerRoot, kViManagerApplication, kViSystemRoot, kViSystemApplication, kViManagerDisplay, kViSystemDisplay,
     kDisplayVsyncEvent, kPlatformFonts, kFontSharedMemory, kAudioRendererManager,
     kAudioRenderer, kAudioRendererEvent, kTransferMemory, kAudioDevice, kSaveFilesystem, kSaveFile, kSaveDirectory,
-    kMultimedia, kAudioOutManager, kAudioOut, kAudioOutEvent,
+    kMultimedia, kAudioOutManager, kAudioOut, kAudioOutEvent, kPlayReport,
 };
 
 // Protected by the IPC mutex. A reset can race the scheduler refresh after
