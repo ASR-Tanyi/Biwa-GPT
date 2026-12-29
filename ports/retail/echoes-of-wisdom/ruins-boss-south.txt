@@ -1,0 +1,4 @@
+# Alternate tail after present 4007 in ruins-boss.txt for the southern caster.
+4014 Y
+4019 -
+4030 -

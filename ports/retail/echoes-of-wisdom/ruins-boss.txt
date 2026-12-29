@@ -188,3 +188,9 @@
 3980 - -15300 -28900 0 0
 3984 -
 4007 -
+# Eastern caster. For a southern caster use ruins-boss-south.txt from here.
+4008 - 32767 0 0 0
+4012 -
+4014 Y
+4018 -
+4030 -
