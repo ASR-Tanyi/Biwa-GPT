@@ -116,3 +116,7 @@
 3329 -
 3334 -
 3382 -
+# Aim north from the barrier and wait for the next cast.
+3383 - 0 32767 0 0
+3386 -
+3427 -
