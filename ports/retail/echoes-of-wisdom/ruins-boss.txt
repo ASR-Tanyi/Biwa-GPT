@@ -93,3 +93,10 @@
 3043 - 32767 0 0 0
 3067 -
 3070 -
+# Face northeast, then fire before the projectile reaches us.
+3071 - 23600 22600 0 0
+3076 X
+3081 -
+3094 X
+3099 -
+3114 -
