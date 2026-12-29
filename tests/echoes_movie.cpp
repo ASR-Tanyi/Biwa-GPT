@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <span>
 
@@ -38,10 +39,47 @@ bool Release(std::span<const BiwaCodePatch> patches, std::uint32_t& owned, unsig
     return false;
 }
 
+// A producer can fill the last slot while the consumer processes a buffer.
+// The buffer lives on a separate work list. The message only means "check
+// the list again". Run the installed call sites against a bounded fake queue.
+bool CheckRefill(std::span<const BiwaCodePatch> patches, std::uint64_t site, unsigned reminder) {
+    constexpr std::uint64_t base = 0x5000006000;
+    constexpr auto capacity = 128u;
+    const auto call = std::ranges::find(patches, site, &BiwaCodePatch::offset);
+    if (call == patches.end()) return false;
+    for (auto queued : {0u, capacity - 1, capacity}) {
+        std::deque<unsigned> queue(queued, reminder);
+        BiwaCpu cpu{};
+        cpu.pc = base + site;
+        cpu.x[0] = 0x1000;
+        cpu.x[1] = reminder;
+        if (biwa::a64::Step(cpu, call->replacement) != biwa::a64::StepResult::kOk ||
+            cpu.x[30] != base + site + 4 || cpu.x[0] != 0x1000 || cpu.x[1] != reminder) return false;
+        if (cpu.pc == base + 0x2834770 && queue.size() == capacity) return false;  // Would block the consumer.
+        if (cpu.pc != base + 0x2835c80) return false;  // nn::os::TrySendMessageQueue
+        if (queue.size() < capacity) queue.push_back(reminder);
+        if (queue.empty()) return false;
+        queue.pop_front();
+        // A waiting producer can now deliver the distinct stop message.
+        queue.push_back(reminder + 1);
+        if (queue.size() > capacity || queue.back() != reminder + 1) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
+    const auto main = biwa::lift::ReadPortRevision(argv[1], "eow-9f221e1a", "main");
+    if (!CheckRefill(main.patches, 0x188fa04, 3) || !CheckRefill(main.patches, 0x188fa74, 1) ||
+        !CheckRefill(main.patches, 0x188ff50, 3) || !CheckRefill(main.patches, 0x188ff88, 1)) {
+        std::cerr << "Movie consumer blocked requeuing work\n";
+        return 1;
+    }
+    for (const auto& patch : main.patches) {
+        if (patch.offset == 0x1890d90 || patch.offset == 0x1890dc0) return 1;  // Never drop a stop message.
+    }
     const auto port = biwa::lift::ReadPortRevision(argv[1], "eow-9f221e1a", "subsdk1");
     std::uint32_t owned = 0;
     unsigned releases = 0;
