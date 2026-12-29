@@ -72,3 +72,6 @@
 2839 Y
 2844 -
 2871 -
+# Close on the caster before another windup.
+2872 - -31900 7300 0 0
+2905 -
