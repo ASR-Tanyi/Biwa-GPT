@@ -17,6 +17,8 @@
 
 namespace biwa::runtime {
 
+class GuestTrace;
+
 class GuestThreads {
    public:
     GuestThreads(GuestMemory& memory, BiwaCpu& main, const BootOptions& options, BiwaNsoControl& control, const Ipc& ipc);
@@ -31,10 +33,10 @@ class GuestThreads {
     BiwaCpu* Schedule(BiwaCpu& cpu, bool returned);
     BiwaNsoResult Call(BiwaCpu& cpu, std::uint16_t svc);
     void RefreshEventWaits();
-    void WatchProgress(std::stop_token stop);
-    std::string DescribeWaits();
+    void WatchProgress(std::stop_token stop, GuestTrace& trace);
 
    private:
+    std::string DescribeWaits(const GuestTrace& trace);
     using Clock = std::chrono::steady_clock;
     static constexpr std::size_t kMaxWaitHandles = 64;
     enum class State { kCreated, kRunnable, kSleeping, kJoin, kMutex, kCondition, kExited };

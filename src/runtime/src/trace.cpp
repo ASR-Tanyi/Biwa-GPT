@@ -174,6 +174,12 @@ std::vector<GuestTrace::Location> GuestTrace::Backtrace(const BiwaCpu& cpu, cons
     return frames;
 }
 
+std::string GuestTrace::WaitSites(const BiwaCpu& cpu) const {
+    std::string result;
+    for (const auto& site : Backtrace(cpu, Locate(cpu.pc))) result += " " + site.Format();
+    return result;
+}
+
 std::uint32_t GuestTrace::ThreadHandle(const BiwaCpu& cpu) const {
     std::uint32_t handle = 0;
     if (cpu.tpidrro_el0 <= UINT64_MAX - kGuestTlrHandleOffset) {

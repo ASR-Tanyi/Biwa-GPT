@@ -1199,7 +1199,13 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
     std::jthread watchdog;
     if (!options.cooperative_threads && options.frame_counter && options.diagnostic_output &&
         options.progress_timeout.count() > 0) {
-        watchdog = std::jthread([&](std::stop_token stop) { execution.threads.WatchProgress(stop); });
+        watchdog = std::jthread([&](std::stop_token stop) {
+            try {
+                execution.threads.WatchProgress(stop, execution.trace);
+            } catch (const std::exception&) {
+                // Optional diagnostics must not abort the guest on a failed stream or allocation.
+            }
+        });
     }
     constexpr auto return_pc = UINT64_MAX - 3;
     execution.threads.SetRunner([&](BiwaCpu& cpu) {
@@ -1234,7 +1240,7 @@ Result<BootReport> BootNso(const std::filesystem::path& path, const BiwaNsoProgr
         const std::lock_guard lock(execution.state_mutex);
         execution.threads.Stop();
     }
-    watchdog.request_stop();
+    watchdog = {};
     execution.threads.JoinWorkers();
     if (!execution.ipc.FinishAudio(report.audio)) return Fail(Errc::kIo, "Could not finish audio dump");
     if (execution.worker_error) {

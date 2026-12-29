@@ -15,6 +15,7 @@
 #include "biwa/a64/a64_sem.h"
 #include "horizon_result.h"
 #include "ipc.h"
+#include "trace.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -309,8 +310,9 @@ GuestThreads::Clock::time_point GuestThreads::ReadyAt(const WaitTarget& target) 
     return threads_[target.thread].state == State::kExited ? Clock::time_point::min() : Clock::time_point::max();
 }
 
-std::string GuestThreads::DescribeWaits() {
+std::string GuestThreads::DescribeWaits(const GuestTrace& trace) {
     const std::lock_guard lock(mutex_);
+    if (biwa_nso_stopped(&control_)) return {};
     std::string text;
     for (const auto& t : threads_) {
         if (t.state == State::kCreated || t.state == State::kExited) continue;
@@ -336,12 +338,12 @@ std::string GuestThreads::DescribeWaits() {
             text += std::format(" remaining_ms={}", std::chrono::duration_cast<std::chrono::milliseconds>(
                 t.deadline - Clock::now()).count());
         }
-        text += std::format(" lr={:#x}\n", t.cpu->x[30]);
+        text += trace.WaitSites(*t.cpu) + "\n";
     }
     return text;
 }
 
-void GuestThreads::WatchProgress(std::stop_token stop) {
+void GuestThreads::WatchProgress(std::stop_token stop, GuestTrace& trace) {
     std::mutex timer;
     std::condition_variable_any tick;
     std::unique_lock lock(timer);
@@ -360,7 +362,9 @@ void GuestThreads::WatchProgress(std::stop_token stop) {
         } else if (now >= next) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - since);
             const auto report = std::format("Progress timeout frame={} seconds={}\n{}", frame, elapsed.count(),
-                                            DescribeWaits());
+                                            DescribeWaits(trace));
+            // Never perform stream I/O under the scheduler lock.
+            const std::lock_guard output(trace.DebugMutex());
             *options_.diagnostic_output << report << std::flush;
             next = now + options_.progress_timeout;
         }
