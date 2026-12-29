@@ -3015,6 +3015,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     cpu = {};
     cpu.x[0] = kCommand;
     cpu.x[1] = 1;
+    cpu.x[2] = 1;
+    cpu.x[3] = 0xff;
     constexpr float depth_value = 0.5f;
     std::memcpy(cpu.v[0], &depth_value, sizeof(depth_value));
     if (!clear || clear(&cpu, &context) != BIWA_NSO_OK || !call("nvnCommandBufferEndRecording", {kCommand})) {
@@ -3065,6 +3067,25 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         nvn.render_stats().depth_copies != after_depth.depth_copies + 1 ||
         nvn.render_stats().depth_reads != after_depth.depth_reads + 1) {
         std::cerr << "A depth writer should not force copies for subsequent readers\n";
+        return false;
+    }
+    // The same D24S8 image can instead supply unsigned stencil values.
+    // Convert the low byte to float so a depth sample would read zero.
+    auto stencil_code = biwa::test::kSampledFragment.code;
+    stencil_code[5] = 0x5cb8000000070200;  // I2F.U8 R0, R0
+    stencil_code[6] = 0x0103f8000007f003;  // MOV32I R3, 1.0
+    stencil_code[7] = 0xe30000000007000f;
+    if (!call("nvnTextureViewSetDefaults", {view}) ||
+        !call("nvnTextureViewSetDepthStencilMode", {view, 1}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, shadow, view}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, stencil_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 0, 0, 255} ||
+        nvn.render_stats().depth_copies != after_depth.depth_copies + 2 ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, shadow, 0}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data})) {
+        std::cerr << "Stencil sampling or writable attachment feedback mismatch\n";
         return false;
     }
     mixed_depth = false;

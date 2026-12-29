@@ -194,6 +194,7 @@ struct FrameSampledTexture {
     std::uint32_t layer_count = 1;
     std::uint8_t compare_func = 0;  // NVN compare function, zero disables comparison.
     bool depth = false;
+    bool stencil = false;  // Select the unsigned stencil aspect of a depth/stencil texture.
 };
 
 struct FrameBufferData {

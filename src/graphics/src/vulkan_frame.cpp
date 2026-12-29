@@ -347,6 +347,7 @@ struct PreparedDraw {
     struct Snapshot {
         ImageAllocation* image = nullptr;
         VkPipelineStageFlags stages = 0;
+        VkImageAspectFlags aspects = 0;
     };
     Snapshot color, second, depth;
     VkPipelineStageFlags depth_sampling = 0;
@@ -2367,7 +2368,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             const bool arrayed = draw.shaders[stage]->sampled_2d_array[slot];
             const bool shadow = draw.shaders[stage]->depth_compare_2d_array[slot];
             const bool cube = draw.shaders[stage]->cubes[slot];
-            if (shadow != bool(bound.compare_func) || bound.compare_func > 8 || (shadow && !bound.depth) ||
+            if ((bound.stencil && (!bound.depth || shadow)) || shadow != bool(bound.compare_func) || bound.compare_func > 8 || (shadow && !bound.depth) ||
                 ((cube || arrayed) && bound.depth) || !bound.layer_count ||
                 (!arrayed && bound.layer_count != (cube ? 6u : 1u))) {
                 return Fail(Errc::kUnsupported, "unsupported texture layer count or comparison mode");
@@ -2402,7 +2403,7 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             VkFormatProperties features{};
             vk.GetPhysicalDeviceFormatProperties(choice.device, format, &features);
             const auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                (!shadow && (bound.mag_filter || bound.min_filter % 2 || bound.min_filter >= 4 || bound.anisotropy > 1.f)
+                (!shadow && !bound.stencil && (bound.mag_filter || bound.min_filter % 2 || bound.min_filter >= 4 || bound.anisotropy > 1.f)
                      ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
             if ((features.optimalTilingFeatures & required) != static_cast<VkFormatFeatureFlags>(required)) {
                 return Failf(Errc::kUnsupported, "graphics texture slot {} has unsupported format/filter combination "
@@ -2428,6 +2429,8 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                               (shadow || arrayed) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
             const auto stages = stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             auto* sampled = &image;
+            const auto aspect = bound.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT :
+                                bound.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
             const bool in_place = read_depth && &image == depth;
             if (feedback && !in_place) {
                 // All descriptors for this draw see the same pre-draw contents.
@@ -2438,12 +2441,13 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 auto& snapshot = bound.depth ? prepared.depth : &image == targets[1] ? prepared.second : prepared.color;
                 snapshot.image = sampled;
                 snapshot.stages |= stages;
+                snapshot.aspects |= aspect;
             } else if (in_place) {
                 prepared.depth_sampling |= stages;
             } else {
                 sample_uses[sampled] |= stages;
             }
-            const auto view = View(*sampled, {format, bound.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+            const auto view = View(*sampled, {format, aspect,
                 bound.first_level, bound.level_count, bound.layer, bound.layer_count, type, bound.swizzle, true});
             if (!view) {
                 return std::unexpected(view.error());
@@ -2453,9 +2457,11 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
                 sampler.compareEnable = VK_TRUE;
                 sampler.compareOp = static_cast<VkCompareOp>(bound.compare_func - 1);
             }
-            sampler.magFilter = bound.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-            sampler.minFilter = bound.min_filter % 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-            sampler.mipmapMode = bound.min_filter >= 4 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            // Stencil samples are integers. NVN fetches ignore the filter,
+            // but Vulkan still validates the sampler paired with the view.
+            sampler.magFilter = !bound.stencil && bound.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            sampler.minFilter = !bound.stencil && bound.min_filter % 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+            sampler.mipmapMode = !bound.stencil && bound.min_filter >= 4 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
             sampler.addressModeU = wrap[bound.wrap[0]];
             sampler.addressModeV = wrap[bound.wrap[1]];
             sampler.addressModeW = wrap[bound.wrap[2]];
@@ -2471,7 +2477,12 @@ Result<VkDescriptorSet> VulkanFrame::Impl::PrepareSampled(
             sampler.mipLodBias = std::clamp(bound.bias, -limits.maxSamplerLodBias, limits.maxSamplerLodBias);
             sampler.minLod = std::max(0.f, bound.min_lod);
             sampler.maxLod = bound.min_filter >= 2 ? std::max(sampler.minLod, bound.max_lod) : sampler.minLod;
-            if (bound.anisotropy > 1.f) {
+            if (bound.stencil) {
+                sampler.borderColor = sampler.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE ? VK_BORDER_COLOR_INT_OPAQUE_WHITE :
+                    sampler.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ? VK_BORDER_COLOR_INT_OPAQUE_BLACK :
+                    VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+            }
+            if (!bound.stencil && bound.anisotropy > 1.f) {
                 if (!anisotropy_supported) {
                     return Fail(Errc::kUnsupported, "Vulkan device lacks graphics sampler anisotropy");
                 }
@@ -3897,17 +3908,23 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 depth_sampling = 0;
                 depth_writes = false;
             };
-            const auto copy_attachment = [&](ImageAllocation& source, PreparedDraw::Snapshot use, VkImageAspectFlags aspect) {
-                if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) ++render_stats.depth_copies;
+            const auto copy_attachment = [&](ImageAllocation& source, PreparedDraw::Snapshot use) {
+                if (use.aspects & kDepthAspect) ++render_stats.depth_copies;
                 else ++render_stats.color_copies;
                 auto& snapshot = *use.image;
                 UseImage(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_READ_BIT);
                 UseImage(snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_WRITE_BIT);
-                const VkImageSubresourceLayers layer{aspect, 0, 0, 1};
-                const VkImageCopy region{layer, {}, layer, {}, {source.extent.width, source.extent.height, 1}};
-                vk.CmdCopyImage(commands, source.image, source.layout, snapshot.image, snapshot.layout, 1, &region);
+                // Depth and stencil views can share one snapshot in a draw.
+                std::array<VkImageCopy, 2> regions{};
+                std::uint32_t count = 0;
+                for (const auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+                    if (!(use.aspects & aspect)) continue;
+                    const VkImageSubresourceLayers layer{aspect, 0, 0, 1};
+                    regions[count++] = {layer, {}, layer, {}, {source.extent.width, source.extent.height, 1}};
+                }
+                vk.CmdCopyImage(commands, source.image, source.layout, snapshot.image, snapshot.layout, count, regions.data());
                 UseImage(snapshot, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, use.stages, VK_ACCESS_SHADER_READ_BIT);
             };
             for (std::size_t index = 0; index < pipelines.size(); ++index) {
@@ -3920,9 +3937,9 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
                 if (conflict || (snapshot && (index != first || clear))) render_until(index);
                 depth_sampling |= draw.depth_sampling;
                 depth_writes |= writes;
-                if (draw.color.image) copy_attachment(*pass.target.image, draw.color, VK_IMAGE_ASPECT_COLOR_BIT);
-                if (draw.second.image) copy_attachment(*pass.second.image, draw.second, VK_IMAGE_ASPECT_COLOR_BIT);
-                if (draw.depth.image) copy_attachment(*pass.depth->image, draw.depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+                if (draw.color.image) copy_attachment(*pass.target.image, draw.color);
+                if (draw.second.image) copy_attachment(*pass.second.image, draw.second);
+                if (draw.depth.image) copy_attachment(*pass.depth->image, draw.depth);
             }
             render_until(pipelines.size());
             // Make fragment atomics visible to subsequent passes and dispatches.

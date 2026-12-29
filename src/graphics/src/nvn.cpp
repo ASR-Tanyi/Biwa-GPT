@@ -2096,7 +2096,7 @@ BiwaNsoResult NvnFrame::GetBlendEnable(BiwaCpu& cpu, BiwaNsoContext& context) {
 Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const ShaderSource& source,
     const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats, VertexClasses inputs,
     std::span<const MaxwellSelector> selectors, std::uint16_t enabled_attrib_mask, std::uint32_t vertex_output_slots,
-    bool export_color, unsigned alpha_test) {
+    bool export_color, unsigned alpha_test, std::uint32_t stencil_slots) {
     Sha256 key;
     key.Update(std::as_bytes(std::span(source.digest)));
     const std::array layout{static_cast<unsigned>(source.code_size), unsigned(source.compute.has_value()),
@@ -2110,6 +2110,9 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
         const std::array item{selector.word.slot, selector.word.offset, selector.value};
         key.Update(std::as_bytes(std::span(item)));
     }
+    // Keep ordinary shader keys stable. A selector is three words, so this
+    // extra word cannot alias a different number of selectors.
+    if (stencil_slots) key.Update(std::as_bytes(std::span(&stencil_slots, 1)));
     const auto digest = key.Finish();
     if (const auto it = shader_cache_.find(digest); it != shader_cache_.end()) {
         it->second.last_use = ++shader_use_;
@@ -2126,7 +2129,7 @@ Result<std::shared_ptr<const MaxwellShader>> NvnFrame::CachedShader(const Shader
     if (!result) {
         auto translated = source.compute ? TranslateMaxwellCompute(code, *source.compute, formats, constants)
                                          : TranslateMaxwell(code, constants, inputs, selectors,
-                                                            enabled_attrib_mask, vertex_output_slots, export_color, alpha_test);
+                                                            enabled_attrib_mask, vertex_output_slots, export_color, alpha_test, stencil_slots);
         if (!translated) return std::unexpected(std::move(translated).error());
         if (!cache_root_.empty()) renderer_->SaveShader(digest, *translated);
         result = std::move(*translated);
@@ -2892,7 +2895,8 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
          (bc1(texture.format) && bc1(format)) || (bc3(texture.format) && bc3(format)) ||
          (bc7(texture.format) && bc7(format)));
     if ((!raw_depth && !shadow && !color) || (texture.target != kTexture2D && !IsLayered(texture.target)) ||
-        !view.layers || !view.levels || view.depth_stencil_mode || sampler.reduction) {
+        !view.layers || !view.levels || (view.depth_stencil_mode && (!raw_depth || view.depth_stencil_mode != 1)) ||
+        sampler.reduction) {
         return Failf(Errc::kUnsupported, "sampled slot {} has unsupported format {:#x}, view {:#x}, target {:#x}, "
                      "{} layers, depth mode {}, compare {}, reduction {}", binding.slot, texture.format, format,
                      target, view.layers, view.depth_stencil_mode, sampler.compare_mode, sampler.reduction);
@@ -2903,7 +2907,7 @@ Result<FrameSampledTexture> NvnFrame::SampledTexture(const SampledBinding& bindi
         sampler.lod_min, sampler.lod_max, sampler.lod_bias, sampler.max_anisotropy, sampler.border,
         [this, keep = binding.texture, &context](auto level, auto layer) {
             return SampledTexels(*keep, context, level, layer);
-        }, view.layers, static_cast<std::uint8_t>(shadow ? sampler.compare_func : 0), depth};
+        }, view.layers, static_cast<std::uint8_t>(shadow ? sampler.compare_func : 0), depth, view.depth_stencil_mode == 1};
 }
 
 Result<std::vector<std::byte>> NvnFrame::SampledTexels(const Texture& texture, BiwaNsoContext& context,
@@ -4430,11 +4434,14 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 fragment_selection[count++] = {word, unsigned(value > 0)};
                             }
                         }
-                        auto shader = CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
+                        const auto translate = [&](std::uint32_t stencil_slots) {
+                            return CachedShader(*draw.shaders[i], {}, i == 0 ? submitted.layout.Classes() : VertexClasses{},
                                                    i == 0 ? selectors.first(selected) : std::span(fragment_selection).first(count),
                                                    i == 0 ? submitted.layout.EnabledAttribMask() : 0,
                                                    i == 1 && submitted.shaders[0] ? submitted.shaders[0]->varying_slots : UINT32_MAX,
-                                                   i != 1 || color.has_value(), i == 1 ? submitted.alpha_test : 8);
+                                                   i != 1 || color.has_value(), i == 1 ? submitted.alpha_test : 8, stencil_slots);
+                        };
+                        auto shader = translate(0);
                         if (!shader) {
                             // Fingerprint the code without control data or pool-dependent padding.
                             const auto& source = *draw.shaders[i];
@@ -4522,6 +4529,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                 return MemoryFault(context, range.address);
                             }
                         }
+                        std::uint32_t stencil_slots = 0;
                         for (unsigned slot = 0; slot < kMaxwellSampledSlots; ++slot) {
                             if (!(*shader)->GraphicsTextures()[slot]) {
                                 continue;
@@ -4608,7 +4616,17 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                                     return BIWA_NSO_HOST_CALLBACK_FAILED;
                                 }
                             }
+                            if (sampled->stencil) stencil_slots |= 1u << slot;
                             submitted.sampled[i].push_back(std::move(*sampled));
+                        }
+                        // Texture handles may be inherited. Specialize only slots
+                        // the program actually reads, after resolving their views.
+                        if (stencil_slots) {
+                            shader = translate(stencil_slots);
+                            if (!shader) {
+                                failure_ = std::move(shader.error()).WithContext("stencil texture specialization");
+                                return BIWA_NSO_HOST_CALLBACK_FAILED;
+                            }
                         }
                         if (const auto mask = (*shader)->defaulted_attrib_mask) {
                             ++defaulted_draws_;

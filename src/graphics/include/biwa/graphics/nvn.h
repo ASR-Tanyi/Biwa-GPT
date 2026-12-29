@@ -646,7 +646,8 @@ class NvnFrame {
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {},
         std::span<const MaxwellSelector> selectors = {}, std::uint16_t enabled_attrib_mask = 0,
-        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true, unsigned alpha_test = 8);
+        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true, unsigned alpha_test = 8,
+        std::uint32_t stencil_slots = 0);
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>

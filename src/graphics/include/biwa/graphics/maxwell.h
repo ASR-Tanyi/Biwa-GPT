@@ -146,7 +146,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image,
                                        std::span<const MaxwellSelector> selectors = {},
                                        std::optional<std::uint16_t> enabled_attrib_mask = {},
                                        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true,
-                                       unsigned alpha_test = 8);
+                                       unsigned alpha_test = 8, std::uint32_t stencil_slots = 0);
 
 // Compute programs contain scheduled instructions without a graphics program header.
 Result<MaxwellShader> TranslateMaxwellCompute(std::span<const std::byte> code, MaxwellComputeLayout layout,
