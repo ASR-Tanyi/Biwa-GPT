@@ -8,7 +8,9 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <semaphore>
 #include <span>
+#include <thread>
 #include <sstream>
 #include <string_view>
 
@@ -130,6 +132,24 @@ bool CheckFontOverrides(const std::filesystem::path& directory) {
     }
     const auto invalid = ReadSharedFontOverrides(directory);
     return !invalid && invalid.error().code() == biwa::Errc::kCorrupt;
+}
+
+struct StyleWait {
+    std::binary_semaphore started{0};
+    std::binary_semaphore notified{0};
+};
+
+BiwaNsoResult WaitForStyle(BiwaCpu* cpu, BiwaNsoContext* context) {
+    auto& wait = *static_cast<StyleWait*>(context->port_data);
+    cpu->x[1] = cpu->x[0];
+    cpu->x[2] = 1;
+    cpu->x[3] = UINT64_MAX;
+    wait.started.release();
+    if (biwa_nso_svc(cpu, context, 0x18) != BIWA_NSO_OK || cpu->x[0] || cpu->x[1]) {
+        return Failure("HID style event wait failed");
+    }
+    wait.notified.release();
+    return biwa_nso_svc(cpu, context, 0x0a);
 }
 
 BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
@@ -1116,9 +1136,24 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!poll_style(handheld_event, false) || !poll_style(player_event, false)) {
         return Failure("Button and stick samples must not signal a controller style change");
     }
+    // Park a second guest on the cleared event. No polling SVC or join may
+    // refresh the scheduler between the style change and the notification.
+    auto& wait = *static_cast<StyleWait*>(context->port_data);
+    cpu->x[1] = context->base + 0x40;
+    cpu->x[2] = cpu->sp - 32;
+    cpu->x[3] = cpu->sp - 0x4000;
+    cpu->x[4] = 44;
+    cpu->x[5] = UINT64_MAX - 1;
+    if (!context->write(context->state, cpu->x[2], &handheld_event, sizeof(handheld_event)) ||
+        !invoke(8, 0) || !with_handle(9, cpu->x[1], 0) || !wait.started.try_acquire_for(std::chrono::seconds(3))) {
+        return Failure("Failed to start HID waiter");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     set_npad_styles[12] = 1;
-    if (!send(hid, set_npad_styles) || !response(0) ||
-        !poll_style(handheld_event, true) || !poll_style(player_event, true) ||
+    if (!send(hid, set_npad_styles) || !response(0) || !wait.notified.try_acquire_for(std::chrono::seconds(3))) {
+        return Failure("Changing controller style must wake a guest already waiting on the old style");
+    }
+    if (!poll_style(handheld_event, true) || !poll_style(player_event, true) ||
         !with_handle(0x17, handheld_event, 0) || !with_handle(0x17, player_event, 0) ||
         !check_word(handheld, 0) || !check_word(handheld + 0x378 + 0x18, 0) ||
         !check_word(player_one, 1) || !check_word(player_one + 0x28 + 0x48, 1)) {
@@ -1751,15 +1786,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     const BiwaNsoBlock entry{0, ExerciseIpc};
+    const BiwaNsoBlock blocks[]{entry, {0x40, WaitForStyle}};
     auto program = biwa_nso_program;
-    program.blocks = &entry;
-    program.block_count = 1;
+    program.blocks = blocks;
+    program.block_count = std::size(blocks);
     biwa::runtime::BootOptions options{
         .run_main_initializers = false, .identity = {.thread_handle = 0x10000}, .settings_language_code = "de-DE",
     };
     // Run twice to cover independent process state even when the first run leaves open handles.
     std::ostringstream trace;
     for (int run = 0; run < 2; ++run) {
+        StyleWait wait;
+        options.port_data = &wait;
         options.trace_output = run == 0 ? &trace : nullptr;
         options.fastmem = run == 1;
         // Exercise real timer shutdown with the same IPC script under TSan.
@@ -1778,6 +1816,8 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    options.port_data = nullptr;
+    program.block_count = 1;
     options.fastmem = false;
     if (!CheckIpcTrace(trace.str())) {
         std::cerr << "The IPC trace must identify missing services and domain commands\n";
