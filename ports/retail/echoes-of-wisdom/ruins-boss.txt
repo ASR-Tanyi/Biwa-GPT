@@ -209,3 +209,5 @@
 4143 -
 4150 Y
 4155 -
+# Boss defeat sequence.
+4200 -
