@@ -3760,8 +3760,13 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
         }
         const auto& pass = std::get<FramePass>(command);
         if (pass.first_draw > draws.size() || pass.draw_count > draws.size() - pass.first_draw ||
-            (!pass.clear && !pass.draw_count) || (!pass.texture && (!pass.depth || pass.clear))) {
+            (!pass.clear && !pass.draw_count) || (!pass.texture && pass.clear)) {
             return Fail(Errc::kInvalidArgument, "invalid Vulkan render pass draw range");
+        }
+        if (!pass.texture && !pass.depth &&
+            (!pass.extent.width || !pass.extent.height || pass.extent.width > limits.maxFramebufferWidth ||
+             pass.extent.height > limits.maxFramebufferHeight || !(limits.framebufferNoAttachmentsSampleCounts & VK_SAMPLE_COUNT_1_BIT))) {
+            return Fail(Errc::kUnsupported, "invalid zero-RT render area or unsupported single-sample rasterization");
         }
         const auto format = pass.texture ? ColorFormat(pass.format) : VK_FORMAT_UNDEFINED;
         const auto view_format = pass.texture ? ColorFormat(pass.view_format) : VK_FORMAT_UNDEFINED;
@@ -3943,7 +3948,8 @@ Status VulkanFrame::Impl::DrawCommands(std::span<const FrameCommand> work, std::
             }
             render_until(pipelines.size());
             // Make fragment atomics visible to subsequent passes and dispatches.
-            if (!compute.dirty_ranges.empty() && std::ranges::any_of(pass_draws, [](const FrameDraw& draw) {
+            if (!compute.dirty_ranges.empty() && std::ranges::any_of(pass_draws, [&](const FrameDraw& draw) {
+                    if (!desc.texture && !desc.depth) return draw.WritesStorage();
                     return std::ranges::any_of(draw.shaders, [](const auto& s) { return s && s->graphics_storage.any(); });
                 })) {
                 const VkMemoryBarrier storage{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,

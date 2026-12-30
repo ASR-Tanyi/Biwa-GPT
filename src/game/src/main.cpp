@@ -310,6 +310,9 @@ int Launch(const std::filesystem::path& data, const LaunchOptions& launch) {
 }  // namespace biwa::game
 
 int main(int argc, char** argv) {
+    // Keep progress and stops visible even when redirected to a hardware-run log.
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
     try {
         biwa::game::LaunchOptions options;
         bool offscreen = false;

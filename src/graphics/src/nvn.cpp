@@ -2812,32 +2812,31 @@ BiwaNsoResult NvnFrame::SetRenderTargets(BiwaCpu& cpu, BiwaNsoContext& context) 
             return Stop(name, "color and depth attachment extents differ");
         }
     }
-    state->texture = std::move(colors[0]);
-    state->second_texture = std::move(colors[1]);
-    state->second_format = formats[1];
-    state->depth_texture = std::move(depth);
-    state->target_format = formats[0];
+    state->recording->targets = {true, std::move(colors[0]), std::move(depth), std::move(colors[1]),
+                                 formats[1], formats[0]};
     return BIWA_NSO_OK;
 }
 
 BiwaNsoResult NvnFrame::ClearColor(BiwaCpu& cpu, BiwaNsoContext& context) {
     auto* state = ActiveCommands(cpu.x[0]);
     const auto slot = W(cpu, 1);
-    if (!state || slot > 1 || !(slot ? state->second_texture : state->texture)) {
-        return Stop("nvnCommandBufferClearColor", "invalid target, recording state, or color mask");
-    }
-    return RecordColorClear(context, *state->recording, slot ? state->second_texture : state->texture,
-                            slot ? state->second_format : state->target_format, cpu.x[2], W(cpu, 3),
-                            "nvnCommandBufferClearColor");
+    constexpr auto name = "nvnCommandBufferClearColor";
+    if (!state || slot > 1) return Stop(name, "invalid recording state or color slot");
+    const auto& targets = state->recording->targets;
+    const auto& texture = slot ? targets.second_texture : targets.texture;
+    if (!texture) return Stop(name, "missing color target");
+    return RecordColorClear(context, *state->recording, texture, slot ? targets.second_format : targets.format,
+                            cpu.x[2], W(cpu, 3), name);
 }
 
 BiwaNsoResult NvnFrame::ClearDepthStencil(BiwaCpu& cpu, BiwaNsoContext&) {
     constexpr auto name = "nvnCommandBufferClearDepthStencil";
     auto* state = ActiveCommands(cpu.x[0]);
-    if (!state || !state->depth_texture) {
+    if (!state || !state->recording->targets.depth_texture) {
         return Stop(name, "expected a depth-stencil attachment during recording");
     }
-    FrameDepthClear clear{{state->depth_texture->id, state->depth_texture->extent}};
+    const auto& depth_texture = state->recording->targets.depth_texture;
+    FrameDepthClear clear{{depth_texture->id, depth_texture->extent}};
     if (W(cpu, 1) & 0xff) {
         float depth;
         std::memcpy(&depth, cpu.v[0], sizeof(depth));
@@ -2853,8 +2852,8 @@ BiwaNsoResult NvnFrame::ClearDepthStencil(BiwaCpu& cpu, BiwaNsoContext&) {
         return Stop(name, "partial stencil write masks are unsupported for clears");
     }
     if (clear.depth || clear.stencil) {
-        clear.scissor = state->scissor;
-        state->recording->commands.emplace_back(ClearDepthTarget{state->depth_texture, clear});
+        clear.scissor = state->recording->scissor;
+        state->recording->commands.emplace_back(ClearDepthTarget{depth_texture, clear});
     }
     return BIWA_NSO_OK;
 }
@@ -3395,7 +3394,7 @@ BiwaNsoResult NvnFrame::SetViewport(BiwaCpu& cpu, BiwaNsoContext& context) {
         viewport.width < 0.f || viewport.height < 0.f) {
         return Stop(name, "invalid viewport");
     }
-    state->viewport = viewport;
+    state->recording->viewport = viewport;
     return BIWA_NSO_OK;
 }
 
@@ -3419,7 +3418,7 @@ BiwaNsoResult NvnFrame::SetScissor(BiwaCpu& cpu, BiwaNsoContext& context) {
     if (scissor.width > INT32_MAX || scissor.height > INT32_MAX) {
         return Stop(name, "invalid scissor extent");
     }
-    state->scissor = scissor;
+    state->recording->scissor = scissor;
     return BIWA_NSO_OK;
 }
 
@@ -3517,13 +3516,13 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     constexpr unsigned instance_arg = indexed ? 6 : 4;
     const auto base_instance = instanced ? W(cpu, instance_arg) : 0;
     const auto instance_count = instanced ? W(cpu, instance_arg + 1) : 1;
-    if (!state || (!state->texture && !state->depth_texture) ||
+    if (!state ||
         primitive < kTriangles || primitive > kTriangleFan ||
         first > INT32_MAX || count > INT32_MAX || (primitive == kTriangles && count % 3 != 0) ||
         base_instance > INT32_MAX || instance_count > INT32_MAX) {
         return Stop(name, std::format("invalid draw (color {}, depth {}, vertex buffer {}, primitive {:#x}, "
                                       "first {}, count {}, base instance {}, instances {})",
-                                      state && state->texture, state && state->depth_texture,
+                                      state && state->recording->targets.texture, state && state->recording->targets.depth_texture,
                                       state && state->recording->vertices[0].buffer,
                                       primitive, first, count, base_instance, instance_count));
     }
@@ -3546,22 +3545,20 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         multisample.raster_samples > 1 || (multisample.enables & ~1u)) {
         return Stop(name, "unsupported polygon, color, or multisample state");
     }
-    // A color-only pass has no depth or stencil values to test or update.
-    // Keep the bound state intact for a subsequent SetRenderTargets.
-    const bool has_depth = state->depth_texture != nullptr;
-    draw.raster = {.viewport = state->viewport, .scissor = state->scissor, .depth_range = state->depth_range,
+    // Attachment-dependent tests are resolved after CallCommands inheritance.
+    draw.raster = {.viewport = recording.viewport, .scissor = recording.scissor, .depth_range = state->depth_range,
                    .cull_face = polygon.cull_face,
                    .counter_clockwise = polygon.front_face == 1, .primitive = static_cast<std::uint8_t>(primitive),
                    .depth_clamp = state->depth_clamp, .rasterizer_discard = state->rasterizer_discard,
-                   .sample_enabled = state->sample_enabled, .depth_test = has_depth && depth_stencil.depth_test,
-                   .depth_write = has_depth && depth_stencil.depth_write, .depth_compare = depth_stencil.depth_func,
-                   .stencil_test = has_depth && depth_stencil.stencil_test,
+                   .sample_enabled = state->sample_enabled, .depth_test = depth_stencil.depth_test,
+                   .depth_write = depth_stencil.depth_write, .depth_compare = depth_stencil.depth_func,
+                   .stencil_test = depth_stencil.stencil_test,
                    .stencil = depth_stencil.stencil, .stencil_values = state->stencil_values};
     if (polygon.offset_enables & 4u) {  // Fill mode.
         draw.raster.depth_bias = state->polygon_offset;
     }
     draw.blend_constants = state->blend_constants;
-    for (unsigned slot = 0; slot < (state->second_texture ? 2u : 1u); ++slot) {
+    for (unsigned slot = 0; slot < (recording.targets.second_texture || !recording.targets.written ? 2u : 1u); ++slot) {
         auto& color = slot ? draw.second_color : draw.color;
         color.write_mask = (state->channels.rgba >> (slot * 4)) & kRgbaMask;
         color.blend_enable = (state->color.blend_enable & (1u << slot)) != 0;
@@ -3576,8 +3573,8 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
     }
     // An unwritten Vulkan fragment output is undefined. Preserve slot one
     // when a single-output program runs with both attachments still bound.
-    if (state->second_texture && (!recording.shaders[1] || recording.shaders[1]->code_size <= 0x48 ||
-        recording.shaders[1]->image[0x48] != std::byte{0xff})) {
+    if (!recording.shaders[1] || recording.shaders[1]->code_size <= 0x48 ||
+        recording.shaders[1]->image[0x48] != std::byte{0xff}) {
         draw.second_color = {.write_mask = 0};
     }
     if (recording.shaders[0] || recording.shaders[1]) {
@@ -3654,9 +3651,7 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
         }
     }
     recording.commands.emplace_back(DrawRange{
-        recording.attrib_bind,
-        state->texture, state->depth_texture, state->second_texture, state->second_format,
-        state->target_format, vertices, indices, std::move(draw), recording.shaders,
+        recording.attrib_bind, recording.targets, vertices, indices, std::move(draw), recording.shaders,
         {recording.uniforms[0], recording.uniforms[1]}, std::move(sampled),
     });
     return BIWA_NSO_OK;
@@ -3736,6 +3731,9 @@ BiwaNsoResult NvnFrame::ReadHandles(BiwaNsoContext& context, std::uint64_t devic
 }
 
 void NvnFrame::Recording::ApplyBindings(const Recording& source) {
+    if (source.targets.written) targets = source.targets;
+    if (source.viewport) viewport = source.viewport;
+    if (source.scissor) scissor = source.scissor;
     for (unsigned i = 0; i < vertices.size(); ++i) {
         if (source.vertex_writes[i]) {
             vertices[i] = source.vertices[i];
@@ -3793,6 +3791,13 @@ BiwaNsoResult NvnFrame::CallCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
         const auto& parent = state->recording->uniforms;
         for (auto& command : std::span(captured).subspan(first)) {
             if (auto* draw = std::get_if<DrawRange>(&command)) {
+                if (!draw->targets.written && state->recording->targets.written) {
+                    draw->targets = state->recording->targets;
+                    draw->inherited_targets = true;
+                }
+                auto& raster = draw->draw.raster;
+                if (!raster.viewport) raster.viewport = state->recording->viewport;
+                if (!raster.scissor) raster.scissor = state->recording->scissor;
                 for (std::size_t i = 0; i < draw->uniforms.size(); ++i) InheritUniforms(draw->uniforms[i], parent[i]);
             } else if (auto* dispatch = std::get_if<DispatchRange>(&command)) {
                 InheritUniforms(dispatch->uniforms, parent[kNvnComputeStage]);
@@ -3839,6 +3844,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
             return Overlaps(address, bytes, range.address, range.size);
         });
     };
+    std::string target_notes;
     const auto submit = [&]() -> BiwaNsoResult {
         std::vector<FrameBufferData> writes;
         if (!work.empty()) {
@@ -3847,6 +3853,10 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 failure_ = std::move(submitted).error();
                 return BIWA_NSO_HOST_CALLBACK_FAILED;
             }
+        }
+        if (!target_notes.empty()) {
+            *stats_output_ << target_notes << std::flush;
+            target_notes.clear();
         }
         for (const auto& update : updates) {
             if (!biwa_checked_write(&context, update.address, update.data.data(), update.data.size())) {
@@ -3909,6 +3919,9 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
     std::ranges::copy(bindings.graphics_textures, texture_handles.begin());
     auto storage = bindings.storage;
     auto inherited = bindings.uniforms;
+    RenderTargets batch_targets;
+    std::optional<FrameViewport> batch_viewport;
+    std::optional<FrameRect> batch_scissor;
     auto texture_address = bindings.texture_pool;
     auto sampler_address = bindings.sampler_pool;
     for (const auto* list : batch) {
@@ -4330,24 +4343,53 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         return done;
                     }
                 }
-                const auto depth = draw.depth_texture
-                    ? std::optional(FrameDepthTarget{draw.depth_texture->id, draw.depth_texture->extent}) : std::nullopt;
-                const auto color = draw.texture ? std::optional(draw.texture->id) : std::nullopt;
-                if (draw.texture) {
-                    edit(*draw.texture, draw.format).reset();
+                const auto& targets = draw.targets.written ? draw.targets : batch_targets;
+                auto& raster = submitted.raster;
+                if (!raster.viewport) raster.viewport = batch_viewport;
+                if (!raster.scissor) raster.scissor = batch_scissor;
+                if (!targets.depth_texture) {
+                    raster.depth_test = raster.depth_write = raster.stencil_test = false;
+                }
+                const bool attachmentless = !targets.texture && !targets.depth_texture;
+                FrameExtent extent{};
+                if (attachmentless) {
+                    // Anchor at (0,0) so offsets and fragment coordinates survive.
+                    // Prefer the viewport to the common unbounded INT_MAX scissor.
+                    if (!raster.viewport && !raster.scissor) {
+                        return Stop("nvnQueueSubmitCommands", "zero-RT draw has no viewport or scissor");
+                    }
+                    const auto edge = [](double origin, double size) {
+                        return static_cast<std::uint32_t>(std::clamp(std::ceil(origin + size), 1., double(INT32_MAX)));
+                    };
+                    if (raster.viewport) {
+                        const auto& v = *raster.viewport;
+                        extent = {edge(v.x, v.width), edge(v.y, v.height)};
+                    } else {
+                        const auto& r = *raster.scissor;
+                        extent = {edge(r.x, r.width), edge(r.y, r.height)};
+                    }
+                } else if (targets.depth_texture) {
+                    extent = targets.depth_texture->extent;
+                }
+                const auto depth = targets.depth_texture
+                    ? std::optional(FrameDepthTarget{targets.depth_texture->id, targets.depth_texture->extent}) : std::nullopt;
+                const auto color = targets.texture ? std::optional(targets.texture->id) : std::nullopt;
+                if (targets.texture) {
+                    edit(*targets.texture, targets.format).reset();
                 }
                 std::optional<FrameColorTarget> second;
-                if (draw.second_texture) {
-                    auto& texture = *draw.second_texture;
-                    edit(texture, draw.second_format).reset();
-                    second = FrameColorTarget{texture.id, ColorFormat(texture.format), draw.second_format};
+                if (targets.second_texture) {
+                    auto& texture = *targets.second_texture;
+                    edit(texture, targets.second_format).reset();
+                    second = FrameColorTarget{texture.id, ColorFormat(texture.format), targets.second_format};
                 }
                 // A barrier between draws with the same attachments can stay
                 // inside one pass when there is no earlier storage access to
                 // order. Vertex and uniform updates are per-draw snapshots.
                 // Feedback copies still split rendering at their exact draw.
+                // Isolate attachmentless draws for their own area and storage barrier.
                 const auto compatible = [&](const FramePass& previous) {
-                    return previous.texture == color && previous.view_format == draw.format &&
+                    return !attachmentless && previous.texture == color && previous.view_format == targets.format &&
                            (!previous.draw_count || (previous.depth == depth && previous.second == second));
                 };
                 if (work.size() >= 2 && storage_bound.empty() && std::holds_alternative<FrameBarrier>(work.back())) {
@@ -4359,12 +4401,12 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
                 auto* pass = last_pass();
                 if (!pass || !compatible(*pass)) {
-                    if (draw.texture) {
-                        pass = &start_pass(*draw.texture, draw.format, std::nullopt);
+                    if (targets.texture) {
+                        pass = &start_pass(*targets.texture, targets.format, std::nullopt);
                     } else {
                         pass = &std::get<FramePass>(work.emplace_back(FramePass{
-                            .texture = std::nullopt, .extent = depth->extent, .format = draw.format,
-                            .view_format = draw.format, .first_draw = draws.size(), .depth = depth}));
+                            .texture = std::nullopt, .extent = extent, .format = targets.format,
+                            .view_format = targets.format, .first_draw = draws.size(), .depth = depth}));
                     }
                 }
                 pass->depth = depth;
@@ -4672,10 +4714,35 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         folded_varyings_ += fragment.folded_inputs.count();
                     }
                 }
+                if (stats_output_ && attachmentless) {
+                    const auto& vs = draw.shaders[0];
+                    const auto& fs = draw.shaders[1];
+                    const bool writes = submitted.WritesStorage();
+                    if (zero_target_notes_.emplace(vs ? vs->digest : Sha256Digest{}, fs ? fs->digest : Sha256Digest{},
+                                                   targets.written, writes).second) {
+                        const auto tag = [](const auto& source) {
+                            if (!source) return std::string("builtin");
+                            const auto hash = Sha256Of(std::span(source->image).first(source->code_size));
+                            std::string result;
+                            for (auto byte : std::span(hash).first<8>()) result += std::format("{:02x}", byte);
+                            return result;
+                        };
+                        target_notes += std::format("Stats zero-RT binding={} vs={} fs={} instances={} area={}x{} storage_barrier={}\n",
+                            targets.written ? "explicit" : "unset", tag(vs), tag(fs), submitted.instance_count,
+                            extent.width, extent.height, writes ? "yes" : "no");
+                    }
+                } else if (stats_output_ && draw.inherited_targets && !noted_target_inheritance_) {
+                    noted_target_inheritance_ = true;
+                    target_notes += std::format("Stats CallCommands inherited targets colors={} depth={} instances={}\n",
+                        targets.second_texture ? 2 : targets.texture ? 1 : 0, depth.has_value(), submitted.instance_count);
+                }
                 draws.push_back(std::move(submitted));
                 ++pass->draw_count;
             }
         }
+        if (list->targets.written) batch_targets = list->targets;
+        if (list->viewport) batch_viewport = list->viewport;
+        if (list->scissor) batch_scissor = list->scissor;
         list->ApplyUniforms(inherited);
     }
     const auto done = submit();
@@ -4789,7 +4856,7 @@ void NvnFrame::WriteStats(bool summary) const {
                                   stats.pipelines - base.pipelines, stats.pipeline_ms - base.pipeline_ms,
                                   stats.depth_reads - base.depth_reads, stats.depth_copies - base.depth_copies,
                                   stats.color_copies - base.color_copies, stats.reused_reads - base.reused_reads,
-                                  stats.merged_barriers - base.merged_barriers);
+                                  stats.merged_barriers - base.merged_barriers) << std::flush;
 }
 
 BiwaNsoResult NvnFrame::Stop(std::string_view operation, std::string_view reason) {

@@ -3552,8 +3552,9 @@ Status Translator::StoreGraphicsOutput() {
         const auto depth = ReadRegister(color_words_ + 1);
         if (!depth) return Fail(Errc::kCorrupt, "undefined Maxwell fragment depth");
         Emit(body_, Op::kStore, {fragment_depth_, Bitcast(float_, depth)});
-        if (!color_words_) return {};
     }
+    // Storage-only fragments have no color registers to validate or export.
+    if (stage_ == ShaderStage::kFragment && !color_words_) return {};
     if (second_color_) {
         Words components{vec4_, NewId()};
         for (unsigned i = 4; i < 8; ++i) {
@@ -3925,7 +3926,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
     if (*stage == ShaderStage::kFragment) {
         const auto colors = Read<std::uint32_t>(image, 0x48);
         const auto depth = Read<std::uint32_t>(image, 0x4c);
-        if ((colors != 0xf && colors != 0xff && !(colors == 0 && depth == 2 && alpha_test == 8)) ||
+        if ((colors != 0xf && colors != 0xff && !(colors == 0 && (depth == 2 || !export_color) && alpha_test == 8)) ||
             (depth != 0 && depth != 2)) {
             return Fail(Errc::kUnsupported, "unsupported Maxwell fragment output mask");
         }
