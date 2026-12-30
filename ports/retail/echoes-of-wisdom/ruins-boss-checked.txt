@@ -1,0 +1,295 @@
+# Boss staircase autosave in the first row. Run on a copy with all five slots.
+155 A
+161 -
+200 A
+206 -
+243 A
+249 -
+275 Up
+280 -
+300 A
+306 -
+# Climb the stairs and wait for the dialogue.
+# Extra time for the checked loader to finish before the stair climb.
+1531 - 0 32767 0 0
+1840 -
+# Advance the dialogue with short presses of A.
+2281 A
+2285 -
+2311 A
+2315 -
+2341 A
+2345 -
+2371 A
+2375 -
+2401 A
+2405 -
+2431 A
+2435 -
+2461 A
+2465 -
+2491 A
+2495 -
+2521 A
+2525 -
+2551 A
+2555 -
+2581 A
+2585 -
+# Continue after the hood comes off.
+2700 A
+2704 -
+2760 A
+2764 -
+2820 A
+2824 -
+# Move east to avoid the first charge, then step in behind it.
+2934 - 32767 0 0 0
+2967 -
+2974 - -32767 0 0 0
+2990 Y -32767 0 0 0
+2995 - -32767 0 0 0
+3002 Y -32767 0 0 0
+3007 -
+3014 Y
+3019 -
+3026 Y
+3031 -
+3038 Y
+3043 -
+# Let the attack phase change, then leave the barrier behind.
+3205 - 0 32767 0 0
+3240 -
+# Turn west and meet the energy ball with a single swing.
+3259 - -31900 7350 0 0
+3262 -
+3289 Y
+3294 -
+# Close on the caster before another windup.
+3322 - -31900 7300 0 0
+3355 -
+# Approach from the southeast and chain sword attacks.
+3406 - -27700 17500 0 0
+3429 Y -27700 17500 0 0
+3434 - -27700 17500 0 0
+3441 Y -27700 17500 0 0
+3446 -
+3453 Y
+3458 -
+3465 Y
+3470 -
+3477 Y
+3482 -
+# Move away from the lower corner.
+3493 - 32767 0 0 0
+3517 -
+# Face northeast, then fire before the projectile reaches us.
+3521 - 23600 22600 0 0
+3526 X
+3531 -
+3544 X
+3549 -
+# Settle after firing before swinging at the orb.
+3608 Y
+3614 -
+3660 Y
+3665 -
+# Stay near the barrier through the next teleport.
+# Cross the path of the thrust before it starts.
+3753 - 32767 0 0 0
+3779 -
+# Aim north from the barrier and wait for the next cast.
+3833 - 0 32767 0 0
+3836 -
+3916 Y
+3920 -
+3951 Y
+3955 -
+3977 Y
+3981 -
+# Cover the longer diagonal return, then advance north.
+4005 Y
+4010 -
+4017 - -5300 32300 0 0
+4038 Y -5300 32300 0 0
+4043 -
+4050 Y
+4055 -
+4062 Y
+4067 -
+4074 Y
+4079 -
+4086 Y
+4091 -
+# Step in closer, then continue west if the caster was farther left.
+4100 - -10500 31000 0 0
+4108 Y -10500 31000 0 0
+4112 - -10500 31000 0 0
+4120 Y -10500 31000 0 0
+4124 -
+4132 Y
+4136 -
+4144 Y
+4148 -
+4152 - -32000 6200 0 0
+4167 Y -32000 6200 0 0
+4171 - -32000 6200 0 0
+4179 Y -32000 6200 0 0
+4184 -
+4191 Y
+4196 -
+4203 Y
+4208 -
+4215 - 32767 0 0 0
+4253 -
+# Step back behind the lunge and attack.
+4254 - -32767 0 0 0
+4269 Y -32767 0 0 0
+4274 -
+4281 Y
+4286 -
+4293 Y
+4298 -
+4305 Y
+4310 -
+4313 - 32767 0 0 0
+4318 -
+# Turn to face the projectile from the south.
+4415 Y
+4420 -
+4430 - -15300 -28900 0 0
+4434 -
+4464 Y
+4469 -
+4481 Y -15300 -28900 0 0
+4486 -
+4529 Y
+4534 -
+4565 - -32767 0 0 0
+4590 -
+# Dodge east along the stairs.
+4606 - 32767 0 0 0
+4641 -
+4651 - -32767 0 0 0
+4668 Y -32767 0 0 0
+4673 - -32767 0 0 0
+4680 Y -32767 0 0 0
+4685 -
+4692 Y
+4697 -
+4704 Y
+4709 -
+4721 - -29900 -13200 0 0
+4726 -
+4810 Y
+4815 -
+4852 Y
+4857 -
+4896 Y
+4901 -
+4926 - -32767 0 0 0
+4951 -
+4984 - 32767 0 0 0
+5016 -
+5025 - -32767 0 0 0
+5041 Y -30000 13000 0 0
+5046 -
+5053 Y
+5058 -
+5065 Y
+5070 -
+5102 - -13500 -29800 0 0
+5107 -
+5186 Y
+5191 -
+5233 Y
+5238 -
+5274 Y
+5279 -
+5310 - -32767 0 0 0
+5343 -
+5361 - 32767 0 0 0
+5391 -
+5400 - -32767 0 0 0
+5414 Y -32767 0 0 0
+5419 - -32767 0 0 0
+5426 Y -32767 0 0 0
+5431 -
+5438 Y
+5443 -
+5450 Y
+5455 -
+5501 - -29800 -13600 0 0
+5506 -
+5570 Y
+5575 -
+5612 Y
+5617 -
+5649 Y
+5654 -
+# Move down the stairs as the final projectile lands.
+5675 - -27800 -17300 0 0
+5728 Y -27800 -17300 0 0
+5733 - -27800 -17300 0 0
+5740 Y -27800 -17300 0 0
+5745 -
+5752 Y
+5757 -
+5764 Y
+5769 -
+5776 Y
+5781 -
+# Wait for the next phase.
+5983 - -30000 -13000 0 0
+5994 -
+5995 - 24000 -22200 0 0
+6000 -
+6071 Y
+6076 -
+6115 Y
+6120 -
+6152 Y
+6157 -
+# Close on the lower barrier and keep the sword facing southeast.
+6183 - 24400 -21800 0 0
+6228 Y 24400 -21800 0 0
+6233 - 24400 -21800 0 0
+6240 Y 24400 -21800 0 0
+6245 -
+6252 Y
+6257 -
+6264 Y
+6269 -
+6276 Y
+6281 -
+6288 Y
+6293 -
+6300 Y
+6305 -
+6312 Y
+6317 -
+6324 Y
+6329 -
+6341 Y
+6346 -
+6353 Y
+6358 -
+6365 Y
+6370 -
+6383 - 32767 0 0 0
+6415 -
+6425 - -31900 -7300 0 0
+6447 Y -31900 -7300 0 0
+6452 - -31900 -7300 0 0
+6459 Y -31900 -7300 0 0
+6464 - -31900 -7300 0 0
+6471 Y -31900 -7300 0 0
+6476 -
+6483 Y
+6488 -
+# Let the defeat cutscene play to the opening of the rift.
+6700 A
+6705 -
+7030 A
+7035 -
+7340 -
