@@ -1678,6 +1678,19 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(
         return DispatchControllerApplet(object, request, call);
     }
     if (service == IpcService::kAppletSelf) {
+        // Preserve the guest setting across self-controller sessions. The
+        // host's screen saver and power policy are independent.
+        if (request.command == 62) {  // SetIdleTimeDetectionExtension
+            if (request.payload_bytes != sizeof(std::uint32_t) || request.payload[0] > 2) {
+                return std::unexpected(kInvalidArgument);
+            }
+            idle_time_extension_ = request.payload[0];
+            return IpcReply{};
+        }
+        if (request.command == 63) {  // GetIdleTimeDetectionExtension
+            if (request.payload_bytes) return std::unexpected(kInvalidArgument);
+            return IpcReply{.payload = {idle_time_extension_}, .payload_words = 1};
+        }
         // The headless application stays in focus and accepts its requested notifications.
         const bool notification = request.command == 11 || request.command == 12 || request.command == 14 ||
                                   request.command == 16;

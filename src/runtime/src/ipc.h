@@ -244,6 +244,7 @@ class Ipc {
     std::set<std::uint64_t> font_mappings_;
     bool initial_focus_pending_ = true;
     bool preselected_user_pending_ = true;
+    std::uint32_t idle_time_extension_ = 0;
     bool display_open_ = false;
     std::chrono::steady_clock::time_point vsync_deadline_{};
     std::array<Layer, 2> layers_{};

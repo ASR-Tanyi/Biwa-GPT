@@ -629,6 +629,28 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(applet, notify) || !domain_response(0)) {
         return Failure("Domain input can carry one byte of Boolean data and word alignment padding");
     }
+    auto get_idle = kDomainGetLanguage;
+    get_idle[5] = applet_self;
+    get_idle[10] = 63;
+    auto set_idle = notify;
+    set_idle[4] = 0x00140001;
+    set_idle[10] = 62;
+    const auto idle_is = [&](std::uint32_t mode) {
+        return send(applet, get_idle) && domain_response(0, 11) && reply[12] == mode;
+    };
+    if (!idle_is(0)) return Failure("Idle time extension must default to disabled");
+    for (const auto mode : {1u, 2u, 0u}) {
+        set_idle[12] = mode;
+        if (!send(applet, set_idle) || !domain_response(0) || !idle_is(mode)) {
+            return Failure("Idle time extension must round-trip through the self controller");
+        }
+    }
+    set_idle[12] = 3;
+    auto short_idle = notify;
+    short_idle[10] = 62;
+    if (!rejected(applet, set_idle, 0x1c01) || !rejected(applet, short_idle, 0x1c01) || !idle_is(0)) {
+        return Failure("Invalid idle time extension requests must leave the setting unchanged");
+    }
     auto applet_event = kDomainGetLanguage;
     const auto read_event = [&](std::uint32_t object, std::uint32_t command) {
         applet_event[5] = object;
