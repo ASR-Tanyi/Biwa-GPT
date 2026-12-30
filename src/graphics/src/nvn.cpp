@@ -3550,9 +3550,9 @@ BiwaNsoResult NvnFrame::RecordDraw(BiwaCpu& cpu, BiwaNsoContext&) {
                    .cull_face = polygon.cull_face,
                    .counter_clockwise = polygon.front_face == 1, .primitive = static_cast<std::uint8_t>(primitive),
                    .depth_clamp = state->depth_clamp, .rasterizer_discard = state->rasterizer_discard,
-                   .sample_enabled = state->sample_enabled, .depth_test = depth_stencil.depth_test,
-                   .depth_write = depth_stencil.depth_write, .depth_compare = depth_stencil.depth_func,
-                   .stencil_test = depth_stencil.stencil_test,
+                   .sample_enabled = state->sample_enabled, .depth_test = depth_stencil.depth_test != 0,
+                   .depth_write = depth_stencil.depth_write != 0, .depth_compare = depth_stencil.depth_func,
+                   .stencil_test = depth_stencil.stencil_test != 0,
                    .stencil = depth_stencil.stencil, .stencil_values = state->stencil_values};
     if (polygon.offset_enables & 4u) {  // Fill mode.
         draw.raster.depth_bias = state->polygon_offset;
@@ -4720,7 +4720,7 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     const bool writes = submitted.WritesStorage();
                     if (zero_target_notes_.emplace(vs ? vs->digest : Sha256Digest{}, fs ? fs->digest : Sha256Digest{},
                                                    targets.written, writes).second) {
-                        const auto tag = [](const auto& source) {
+                        const auto tag = [](const std::shared_ptr<const ShaderSource>& source) {
                             if (!source) return std::string("builtin");
                             const auto hash = Sha256Of(std::span(source->image).first(source->code_size));
                             std::string result;

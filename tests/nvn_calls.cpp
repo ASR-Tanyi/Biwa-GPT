@@ -2935,7 +2935,6 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     fragment_mask = false;
-    inherit_targets = zero_rt = false;
     // ((0xffffffff + 1) >> 16) + 2 = 0x10002. LEA.HI adds 8 >> 1, SHR yields 0x4001.
     constexpr auto integer_code = std::to_array<std::uint64_t>({
         0, 0x010000000087f004, 0x010ffffffff7f005, 0x010000000017f006,
@@ -2952,6 +2951,10 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shifted integer sum mismatch\n";
         return false;
     }
+    // The vertex shader still reads storage. No shader writes it this time.
+    if (!run(257, false, true) || !stats.str().contains("instances=2 area=14x11 storage_barrier=no") ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) return false;
+    inherit_targets = zero_rt = false;
     // ISCADD uses the five-bit shift and a signed 20-bit addend. (2 << 6) +/- 16 yields 144 and 112.
     constexpr auto scaled_immediate = std::to_array<std::uint64_t>({
         0, 0x010000000027f004, 0x3818030001070405, 0x3918037fff070406,
