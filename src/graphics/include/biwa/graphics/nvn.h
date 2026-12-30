@@ -779,7 +779,8 @@ class NvnFrame {
     void RecordPresent();
     void WriteStats(bool summary) const;
     std::ostream* stats_output_ = nullptr;
-    std::set<std::tuple<Sha256Digest, Sha256Digest, bool, bool>> zero_target_notes_;
+    enum class ZeroTargetAction { kReadOnly, kStorageWrite, kNoOp, kMissingArea };
+    std::set<std::tuple<Sha256Digest, Sha256Digest, bool, ZeroTargetAction>> zero_target_notes_;
     bool noted_target_inheritance_ = false;
     std::chrono::steady_clock::time_point last_present_{};
     std::vector<float> intervals_ms_;

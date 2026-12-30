@@ -4351,20 +4351,18 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                     raster.depth_test = raster.depth_write = raster.stencil_test = false;
                 }
                 const bool attachmentless = !targets.texture && !targets.depth_texture;
-                FrameExtent extent{};
+                FrameExtent extent{0, 0};
                 if (attachmentless) {
                     // Anchor at (0,0) so offsets and fragment coordinates survive.
                     // Prefer the viewport to the common unbounded INT_MAX scissor.
-                    if (!raster.viewport && !raster.scissor) {
-                        return Stop("nvnQueueSubmitCommands", "zero-RT draw has no viewport or scissor");
-                    }
                     const auto edge = [](double origin, double size) {
                         return static_cast<std::uint32_t>(std::clamp(std::ceil(origin + size), 1., double(INT32_MAX)));
                     };
                     if (raster.viewport) {
                         const auto& v = *raster.viewport;
                         extent = {edge(v.x, v.width), edge(v.y, v.height)};
-                    } else {
+                    } else if (raster.scissor && raster.scissor->width != INT32_MAX &&
+                               raster.scissor->height != INT32_MAX) {
                         const auto& r = *raster.scissor;
                         extent = {edge(r.x, r.width), edge(r.y, r.height)};
                     }
@@ -4411,6 +4409,8 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                 }
                 pass->depth = depth;
                 pass->second = second;
+                const auto vertex_start = vertices.size();
+                const auto storage_start = storage_bound.size();
                 if (indices) {
                     const auto& index = *indices;
                     const auto offset = vertices.size();
@@ -4714,12 +4714,19 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                         folded_varyings_ += fragment.folded_inputs.count();
                     }
                 }
-                if (stats_output_ && attachmentless) {
+                if (attachmentless) {
+                    // Only translated graphics SSBO writes (including atomics) can
+                    // escape this pass. Storage images are compute-only, timestamps
+                    // are separate commands and active queries/XFB are unsupported.
+                    const bool writes = submitted.WritesStorage();
+                    const bool missing_area = !extent.width || !extent.height;
+                    const auto action = missing_area
+                        ? (writes ? ZeroTargetAction::kMissingArea : ZeroTargetAction::kNoOp)
+                        : (writes ? ZeroTargetAction::kStorageWrite : ZeroTargetAction::kReadOnly);
                     const auto& vs = draw.shaders[0];
                     const auto& fs = draw.shaders[1];
-                    const bool writes = submitted.WritesStorage();
-                    if (zero_target_notes_.emplace(vs ? vs->digest : Sha256Digest{}, fs ? fs->digest : Sha256Digest{},
-                                                   targets.written, writes).second) {
+                    if (stats_output_ && zero_target_notes_.emplace(vs ? vs->digest : Sha256Digest{},
+                            fs ? fs->digest : Sha256Digest{}, targets.written, action).second) {
                         const auto tag = [](const std::shared_ptr<const ShaderSource>& source) {
                             if (!source) return std::string("builtin");
                             const auto hash = Sha256Of(std::span(source->image).first(source->code_size));
@@ -4727,9 +4734,22 @@ BiwaNsoResult NvnFrame::SubmitCommands(BiwaCpu& cpu, BiwaNsoContext& context) {
                             for (auto byte : std::span(hash).first<8>()) result += std::format("{:02x}", byte);
                             return result;
                         };
-                        target_notes += std::format("Stats zero-RT binding={} vs={} fs={} instances={} area={}x{} storage_barrier={}\n",
+                        const auto note = std::format("Stats zero-RT binding={} vs={} fs={} instances={} area={}x{} "
+                                                      "storage_barrier={} action={}\n",
                             targets.written ? "explicit" : "unset", tag(vs), tag(fs), submitted.instance_count,
-                            extent.width, extent.height, writes ? "yes" : "no");
+                            extent.width, extent.height, action == ZeroTargetAction::kStorageWrite ? "yes" : "no",
+                            missing_area ? (writes ? "stop" : "no-op") : "draw");
+                        if (missing_area) *stats_output_ << note << std::flush;
+                        else target_notes += note;
+                    }
+                    if (missing_area) {
+                        if (writes) return Stop("nvnQueueSubmitCommands", "zero-RT storage write has no bounded raster area");
+                        // The isolated pass has no observable outputs. Discard only
+                        // this draw's staging, leaving prior bindings and work intact.
+                        work.pop_back();
+                        vertices.resize(vertex_start);
+                        storage_bound.resize(storage_start);
+                        continue;
                     }
                 } else if (stats_output_ && draw.inherited_targets && !noted_target_inheritance_) {
                     noted_target_inheritance_ = true;
