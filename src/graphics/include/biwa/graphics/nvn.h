@@ -13,6 +13,7 @@
 #include <tuple>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -369,19 +370,25 @@ class NvnFrame {
         std::uint64_t serial = 0;
         unsigned count = 0;
     };
-    struct DrawRange {
-        AttribBind attrib_bind;
+    struct RenderTargets {
+        // An explicit empty set must override the caller's attachments.
+        bool written = false;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
         std::shared_ptr<Texture> second_texture;
         FrameColorFormat second_format = FrameColorFormat::kRgba8;
-        FrameColorFormat format;
+        FrameColorFormat format = FrameColorFormat::kRgba8;
+    };
+    struct DrawRange {
+        AttribBind attrib_bind;
+        RenderTargets targets;
         VertexRanges vertices;
         std::optional<IndexRange> indices;
         FrameDraw draw;
         ProgramStages shaders;
         std::array<StageUniforms, kComputeStage> uniforms{};
         std::array<std::vector<SampledBinding>, 2> sampled{};
+        bool inherited_targets = false;
     };
 
     struct UniformUpdate {
@@ -439,6 +446,9 @@ class NvnFrame {
     struct Recording {
         std::uint64_t device;
         std::vector<Command> commands;
+        RenderTargets targets;
+        std::optional<FrameViewport> viewport;
+        std::optional<FrameRect> scissor;
         // A called recording can set bindings without issuing a draw. Preserve
         // the final writes, distinguishing unbound slots from untouched ones.
         VertexRanges vertices{};
@@ -512,13 +522,8 @@ class NvnFrame {
         std::optional<Recording> recording;
         std::uint64_t copy_row_stride = 0;
         std::uint64_t copy_image_stride = 0;
-        std::shared_ptr<Texture> texture;
-        std::shared_ptr<Texture> depth_texture;
-        std::shared_ptr<Texture> second_texture;
-        FrameColorFormat second_format = FrameColorFormat::kRgba8;
         std::uint64_t texture_pool = 0;
         std::uint64_t sampler_pool = 0;
-        FrameColorFormat target_format = FrameColorFormat::kRgba8;
         ChannelMaskState channels = ChannelMaskState::Defaults();
         ColorState color = ColorState::Defaults();
         PolygonState polygon = PolygonState::Defaults();
@@ -532,8 +537,6 @@ class NvnFrame {
         DepthStencilState depth_stencil = DepthStencilState::Defaults();
         std::array<FrameStencilValues, 2> stencil_values{};
         MultisampleState multisample = MultisampleState::Defaults();
-        std::optional<FrameViewport> viewport;
-        std::optional<FrameRect> scissor;
         std::array<float, 2> depth_range{0.f, 1.f};
         std::array<std::uint32_t, kMaxwellImageSlots> compute_images{};
         using TextureHandles = std::array<std::optional<std::uint32_t>, kMaxwellSampledSlots>;
@@ -776,6 +779,9 @@ class NvnFrame {
     void RecordPresent();
     void WriteStats(bool summary) const;
     std::ostream* stats_output_ = nullptr;
+    enum class ZeroTargetAction { kReadOnly, kStorageWrite, kNoOp, kMissingArea };
+    std::set<std::tuple<Sha256Digest, Sha256Digest, bool, ZeroTargetAction>> zero_target_notes_;
+    bool noted_target_inheritance_ = false;
     std::chrono::steady_clock::time_point last_present_{};
     std::vector<float> intervals_ms_;
     std::size_t interval_start_ = 0;

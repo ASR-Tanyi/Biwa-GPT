@@ -221,6 +221,16 @@ struct FrameDraw {
     std::array<std::vector<std::byte>, 2 * kGraphicsIndexedBanks> indexed_uniforms{};
     std::array<std::vector<FrameSampledTexture>, 2> sampled{};
     std::array<std::array<FrameBufferData, kMaxwellStorageSlots>, 2> storage{};
+
+    bool WritesStorage() const {
+        for (const auto& shader : shaders) {
+            if (!shader || shader->graphics_storage.none()) continue;
+            for (unsigned slot = 0; slot < kMaxwellStorageSlots; ++slot) {
+                if (shader->graphics_storage[slot] && shader->buffers[slot].write) return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct FramePixels {
@@ -249,7 +259,7 @@ struct FrameColorTarget {
 };
 
 struct FramePass {
-    std::optional<std::uint64_t> texture;  // Absent for a depth-only pass. Zero is a valid target ID.
+    std::optional<std::uint64_t> texture;  // Absent for depth-only and attachmentless passes. Zero is a valid target ID.
     FrameExtent extent;
     FrameColorFormat format;
     FrameColorFormat view_format;

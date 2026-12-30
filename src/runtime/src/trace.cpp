@@ -213,7 +213,7 @@ void GuestTrace::Record(const BiwaCpu& cpu, std::uint64_t pc, Json event, std::s
             message += std::format("  #{} {}\n", i, frames[i].Format());
         }
         const std::lock_guard lock(diagnostics_mutex_);
-        *diagnostics_ << message;
+        *diagnostics_ << message << std::flush;
     }
 }
 

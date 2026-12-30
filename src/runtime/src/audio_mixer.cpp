@@ -93,7 +93,8 @@ class AudioDevice {
     std::deque<PcmBlock> queue_;
     std::jthread worker_{[this](std::stop_token stop) {
         if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-            std::fputs("Audio: COM unavailable, continuing silently\n", stderr);
+            std::fputs("Audio: WASAPI COM unavailable, continuing silently\n", stderr);
+            std::fflush(stderr);
             return;
         }
         IMMDeviceEnumerator* enumerator = nullptr;
@@ -118,6 +119,8 @@ class AudioDevice {
             SUCCEEDED(render->ReleaseBuffer(std::min(capacity, 960u), AUDCLNT_BUFFERFLAGS_SILENT)) &&
             SUCCEEDED(client->Start())) {
             stats_.started = true;
+            std::fprintf(stderr, "Audio: WASAPI started 48000 Hz stereo buffer_frames=%u\n", capacity);
+            std::fflush(stderr);
             EndpointMonitor monitor;
             bool connected = true;
             while (connected && !stop.stop_requested()) {
@@ -147,7 +150,10 @@ class AudioDevice {
             }
             client->Stop();
         }
-        if (!stop.stop_requested()) std::fputs("Audio: WASAPI unavailable, continuing silently\n", stderr);
+        if (!stop.stop_requested()) {
+            std::fputs("Audio: WASAPI unavailable, continuing silently\n", stderr);
+            std::fflush(stderr);
+        }
         if (render) render->Release();
         if (client) client->Release();
         if (endpoint) endpoint->Release();

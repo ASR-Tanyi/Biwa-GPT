@@ -2033,10 +2033,12 @@ bool TestHdrBlit() {
     return expect(linear, true) && expect(nearest, false);
 }
 
-bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn) {
+bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuestThunk lookup, NvnFrame& nvn,
+                         std::ostringstream& stats) {
     if (!nvn.pixels()) {
         return true;
     }
+    nvn.EnableStats(stats);
     constexpr auto texture_builder = kMemory + 0x200;
     constexpr auto pool_builder = kMemory + 0x1c0;
     constexpr auto buffer_builder = kMemory + 0x600;
@@ -2159,6 +2161,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     unsigned attrib_count = 8;
     constexpr auto inputs = kMemory + 0xa00, bindings = kMemory + 0xa40, ranges = kMemory + 0xa80;
     bool storage_read = false, fragment_mask = false;
+    bool inherit_targets = false, unbind_targets = false, omit_viewport = false;
     bool indexed_banks = false;
     constexpr auto shadow_program = kMemory + 0xec00;
     bool shadow_first = false;
@@ -2195,19 +2198,22 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         // Exercise both a complete secondary draw and a setup-only secondary.
         // In the latter case the fragment stage and render target belong to the caller.
         const auto draw_command = clear_gpu ? kCommand : secondary;
+        const auto target_command = inherit_targets ? (clear_gpu ? secondary : kCommand) : draw_command;
         if (!call("nvnCommandBufferBeginRecording", {kCommand}) ||
             (clear_gpu && !call("nvnCommandBufferClearTexture", {kCommand, gpu, 0, data + 0x80, data + 0x60, 15})) ||
             (!reuse_queue && !call("nvnCommandBufferSetTexturePool", {kCommand, descriptors})) ||
             (!reuse_queue && !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers})) ||
             (clear_gpu && !call("nvnCommandBufferBindProgram", {kCommand, program, 2})) ||
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
-            !call("nvnCommandBufferSetRenderTargets", {draw_command, dual_target ? 2u : 1u, data + 0xa0, 0, active_depth, 0}) ||
+            !call("nvnCommandBufferSetRenderTargets", {target_command, dual_target ? 2u : 1u, data + 0xa0, 0, active_depth, 0}) ||
             (dual_target && (
                 !call("nvnCommandBufferClearColor", {draw_command, 1, data + 0x60, 15}) ||
                 !call("nvnChannelMaskStateSetDefaults", {data + 0xe0}) ||
                 !call("nvnChannelMaskStateSetChannelMask", {data + 0xe0, 1, 0, 0, 1, 0}) ||
                 !call("nvnCommandBufferBindChannelMaskState", {draw_command, data + 0xe0}))) ||
-            !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
+            !call("nvnCommandBufferClearColor", {target_command, 0, data + 0xb0, 15}) ||
+            (unbind_targets && !omit_viewport && !call("nvnCommandBufferSetViewport", {kCommand, 2, 3, 12, 8})) ||
+            (unbind_targets && !call("nvnCommandBufferSetRenderTargets", {secondary, 0})) ||
             !bind_alpha(draw_command) ||
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
             !call("nvnCommandBufferBindVertexAttribState", {secondary, sparse ? attrib_count : 1u, sparse ? inputs : attrib}) ||
@@ -2239,7 +2245,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         if ((inherit && clear_gpu && !call("nvnCommandBufferBindTexture", {kCommand, 1, 0, 0x100000ff})) ||
             !Write(&memory, data + 0xc0, &texture_handle, sizeof(texture_handle)) ||
             (!reuse_queue && !call("nvnCommandBufferBindTextures", {bind_command, 1, 0, 1, data + 0xc0})) ||
-            (!clear_gpu && !call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3})) ||
+            (!clear_gpu && !(unbind_targets ? call("nvnCommandBufferDrawArraysInstanced", {secondary, 5, 0, 3, 0, 2})
+                                              : call("nvnCommandBufferDrawArrays", {secondary, 4, 0, 3}))) ||
             !call("nvnCommandBufferEndRecording", {secondary})) {
             return false;
         }
@@ -2905,11 +2912,29 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment SSBO mask or aliasing mismatch\n";
         return false;
     }
-    // Reverse direction: the caller supplies the fragment storage for a secondary draw.
+    // An untouched target inherits in either direction across CallCommands.
+    inherit_targets = true;
+    for (bool setup_only : {true, false}) {
+        if (!run(257, setup_only, true) || !nvn.pixels() ||
+            nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 0, 255}) return false;
+    }
+    // Explicitly unbind the caller's target. The fragment atomic must still
+    // run, including for a program with no color or depth export registers.
+    unbind_targets = true;
+    auto storage_header = biwa::test::kSampledFragment.header;
+    storage_header[18] = 0;
+    if (!write_stage(fragment, storage_header, mask_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data})) return false;
     mask[2] = 0x4000;
     if (!Write(&memory, storage_address, mask.data(), sizeof(mask)) || !run(257, false, true) ||
-        !Read(&memory, storage_address, mask.data(), sizeof(mask)) || mask != expected) return false;
-    fragment_mask = false;
+        !Read(&memory, storage_address, mask.data(), sizeof(mask)) || mask != expected ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255} ||
+        !stats.str().contains("zero-RT binding=explicit vs=") ||
+        !stats.str().contains("instances=2 area=14x11 storage_barrier=yes")) {
+        std::cerr << "Zero-target draw lost the fragment atomic or changed the caller's target\n";
+        return false;
+    }
+    fragment_mask = unbind_targets = false;
     // ((0xffffffff + 1) >> 16) + 2 = 0x10002. LEA.HI adds 8 >> 1, SHR yields 0x4001.
     constexpr auto integer_code = std::to_array<std::uint64_t>({
         0, 0x010000000087f004, 0x010ffffffff7f005, 0x010000000017f006,
@@ -2926,6 +2951,14 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::cerr << "Fragment shifted integer sum mismatch\n";
         return false;
     }
+    // The vertex shader still reads storage. No shader writes it this time.
+    unbind_targets = true;
+    if (!run(257, false, true) || !stats.str().contains("instances=2 area=14x11 storage_barrier=no") ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) return false;
+    omit_viewport = true;
+    if (!run(257, false, true) || !stats.str().contains("storage_barrier=no action=no-op") ||
+        !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{32, 0, 0, 255}) return false;
+    inherit_targets = unbind_targets = omit_viewport = false;
     // ISCADD uses the five-bit shift and a signed 20-bit addend. (2 << 6) +/- 16 yields 144 and 112.
     constexpr auto scaled_immediate = std::to_array<std::uint64_t>({
         0, 0x010000000027f004, 0x3818030001070405, 0x3918037fff070406,
@@ -3591,8 +3624,9 @@ int main(int argc, char** argv) {
         std::cerr << "Failed submission should leave the texture unsubmitted\n";
         return 1;
     }
+    std::ostringstream stats;
     return TestMultipleResources(memory, context, lookup, nvn) &&
-           TestSampledGraphics(memory, context, lookup, nvn) &&
+           TestSampledGraphics(memory, context, lookup, nvn, stats) &&
            TestCompute(memory, context, lookup, nvn) &&
            TestPresentation() && TestDisplayBlit() && TestComputeVolumeAndStorage() && TestComputeDepth() && TestHdrBlit() && (argc < 2 || (TestFrameDump(argv[1]) && TestCache(argv[1]))) &&
            TestUnimplementedCalls(memory, context, lookup, nvn) ? 0 : 1;
