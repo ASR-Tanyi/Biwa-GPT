@@ -2185,6 +2185,7 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         std::memcpy(cpu.v[0], &reference, sizeof(reference));
         return invoke && invoke(&cpu, &context) == BIWA_NSO_OK;
     };
+    bool dual_target = false;
     bool expect_cube_mismatch = false;
     enum class SelectorBinding { kLocal, kCaller, kInherit, kClear };
     auto selector_binding = SelectorBinding::kLocal;
@@ -2200,7 +2201,12 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
             (!reuse_queue && !call("nvnCommandBufferSetSamplerPool", {kCommand, samplers})) ||
             (clear_gpu && !call("nvnCommandBufferBindProgram", {kCommand, program, 2})) ||
             !call("nvnCommandBufferBeginRecording", {secondary}) ||
-            !call("nvnCommandBufferSetRenderTargets", {draw_command, 1, data + 0xa0, 0, active_depth, 0}) ||
+            !call("nvnCommandBufferSetRenderTargets", {draw_command, dual_target ? 2u : 1u, data + 0xa0, 0, active_depth, 0}) ||
+            (dual_target && (
+                !call("nvnCommandBufferClearColor", {draw_command, 1, data + 0x60, 15}) ||
+                !call("nvnChannelMaskStateSetDefaults", {data + 0xe0}) ||
+                !call("nvnChannelMaskStateSetChannelMask", {data + 0xe0, 1, 0, 0, 1, 0}) ||
+                !call("nvnCommandBufferBindChannelMaskState", {draw_command, data + 0xe0}))) ||
             !call("nvnCommandBufferClearColor", {draw_command, 0, data + 0xb0, 15}) ||
             !bind_alpha(draw_command) ||
             !call("nvnCommandBufferBindProgram", {secondary, program, clear_gpu ? 1u : 3u}) ||
@@ -2335,6 +2341,40 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         return false;
     }
     repeat_draw = false;
+    // A red primary and a blue secondary. The secondary mask preserves
+    // green and alpha from its clear. Sample it in the next single-target pass.
+    constexpr auto extra = kMemory + 0xe900, extra_builder = kMemory + 0xea00;
+    auto dual_header = biwa::test::kSampledFragment.header;
+    dual_header[18] = 0xff;
+    constexpr auto dual_code = std::to_array<std::uint64_t>({
+        0, 0x0103f8000007f000, 0x010000000007f001, 0x010000000007f002,
+        0, 0x0103f8000007f003, 0x010000000007f004, 0x010000000007f005,
+        0, 0x0103f8000007f006, 0x010000000007f007, 0xe30000000007000f,
+    });
+    dual_target = true;
+    if (!call("nvnTextureBuilderSetDefaults", {extra_builder}) ||
+        !call("nvnTextureBuilderSetDevice", {extra_builder, kDevice}) ||
+        !call("nvnTextureBuilderSetSize2D", {extra_builder, 48, 32}) ||
+        !call("nvnTextureBuilderSetFormat", {extra_builder, 0x25}) ||
+        !call("nvnTextureBuilderSetStorage", {extra_builder, shader_pool, 0x3000}) ||
+        !call("nvnTextureInitialize", {extra, extra_builder}) ||
+        !Write(&memory, data + 0xa8, &extra, sizeof(extra)) ||
+        !write_stage(fragment, dual_header, dual_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 0, 0, 255}) {
+        std::cerr << "Dual color draw did not write the primary target\n";
+        return false;
+    }
+    dual_target = false;
+    if (!call("nvnTexturePoolRegisterTexture", {descriptors, 257, extra, 0}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(257, false) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{0, 255, 255, 255} ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 257, gpu, 0}) ||
+        !call("nvnTextureFinalize", {extra})) {
+        std::cerr << "Secondary color output did not preserve masked clear components\n";
+        return false;
+    }
     // In the 8x8 mip only the lower right BC1 block is blue. A signed
     // offset of (+4, -1) moves (.25, .75) into that block.
     constexpr auto offset_code = std::to_array<std::uint64_t>({
@@ -2975,6 +3015,8 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
     cpu = {};
     cpu.x[0] = kCommand;
     cpu.x[1] = 1;
+    cpu.x[2] = 1;
+    cpu.x[3] = 0xff;
     constexpr float depth_value = 0.5f;
     std::memcpy(cpu.v[0], &depth_value, sizeof(depth_value));
     if (!clear || clear(&cpu, &context) != BIWA_NSO_OK || !call("nvnCommandBufferEndRecording", {kCommand})) {
@@ -3025,6 +3067,25 @@ bool TestSampledGraphics(GuestMemory& memory, BiwaNsoContext& context, BiwaGuest
         nvn.render_stats().depth_copies != after_depth.depth_copies + 1 ||
         nvn.render_stats().depth_reads != after_depth.depth_reads + 1) {
         std::cerr << "A depth writer should not force copies for subsequent readers\n";
+        return false;
+    }
+    // The same D24S8 image can instead supply unsigned stencil values.
+    // Convert the low byte to float so a depth sample would read zero.
+    auto stencil_code = biwa::test::kSampledFragment.code;
+    stencil_code[5] = 0x5cb8000000070200;  // I2F.U8 R0, R0
+    stencil_code[6] = 0x0103f8000007f003;  // MOV32I R3, 1.0
+    stencil_code[7] = 0xe30000000007000f;
+    if (!call("nvnTextureViewSetDefaults", {view}) ||
+        !call("nvnTextureViewSetDepthStencilMode", {view, 1}) ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, shadow, view}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, stencil_code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data}) ||
+        !run(256, true) || !nvn.pixels() || nvn.pixels()->center != biwa::graphics::Rgba8{255, 0, 0, 255} ||
+        nvn.render_stats().depth_copies != after_depth.depth_copies + 2 ||
+        !call("nvnTexturePoolRegisterTexture", {descriptors, 256, shadow, 0}) ||
+        !write_stage(fragment, biwa::test::kSampledFragment.header, biwa::test::kSampledFragment.code) ||
+        !Write(&memory, data, stages.data(), sizeof(stages)) || !call("nvnProgramSetShaders", {program, 2, data})) {
+        std::cerr << "Stencil sampling or writable attachment feedback mismatch\n";
         return false;
     }
     mixed_depth = false;

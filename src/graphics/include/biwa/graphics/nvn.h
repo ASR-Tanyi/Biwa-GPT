@@ -373,6 +373,8 @@ class NvnFrame {
         AttribBind attrib_bind;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
+        std::shared_ptr<Texture> second_texture;
+        FrameColorFormat second_format = FrameColorFormat::kRgba8;
         FrameColorFormat format;
         VertexRanges vertices;
         std::optional<IndexRange> indices;
@@ -512,6 +514,8 @@ class NvnFrame {
         std::uint64_t copy_image_stride = 0;
         std::shared_ptr<Texture> texture;
         std::shared_ptr<Texture> depth_texture;
+        std::shared_ptr<Texture> second_texture;
+        FrameColorFormat second_format = FrameColorFormat::kRgba8;
         std::uint64_t texture_pool = 0;
         std::uint64_t sampler_pool = 0;
         FrameColorFormat target_format = FrameColorFormat::kRgba8;
@@ -642,7 +646,8 @@ class NvnFrame {
     Result<std::shared_ptr<const MaxwellShader>> CachedShader(const ShaderSource& source,
         const std::array<MaxwellImageFormat, kMaxwellImageSlots>& formats = {}, VertexClasses inputs = {},
         std::span<const MaxwellSelector> selectors = {}, std::uint16_t enabled_attrib_mask = 0,
-        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true, unsigned alpha_test = 8);
+        std::uint32_t vertex_output_slots = UINT32_MAX, bool export_color = true, unsigned alpha_test = 8,
+        std::uint32_t stencil_slots = 0);
     BiwaNsoResult BindProgram(BiwaCpu& cpu, BiwaNsoContext& context);
     BiwaNsoResult BindImage(BiwaCpu& cpu, BiwaNsoContext& context);
     template <bool many>

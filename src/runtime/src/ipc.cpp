@@ -277,9 +277,9 @@ std::string_view ServiceName(IpcService service) {
         "pl:u", "pl:u/KSharedMemory",
         "audren:u", "audren:u/IAudioRenderer", "audren:u/KReadableEvent", "KTransferMemory", "audren:u/IAudioDevice",
         "fsp-srv/IFileSystem", "fsp-srv/IFile", "fsp-srv/IDirectory", "mm:u",
-        "audout:u", "audout:u/IAudioOut", "audout:u/KReadableEvent",
+        "audout:u", "audout:u/IAudioOut", "audout:u/KReadableEvent", "prepo:u",
     };
-    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kAudioOutEvent) + 1);
+    static_assert(std::size(names) == static_cast<std::size_t>(IpcService::kPlayReport) + 1);
     return names[static_cast<std::size_t>(service)];
 }
 
@@ -1678,6 +1678,19 @@ std::expected<IpcReply, std::uint32_t> Ipc::DispatchApplet(
         return DispatchControllerApplet(object, request, call);
     }
     if (service == IpcService::kAppletSelf) {
+        // Preserve the guest setting across self-controller sessions. The
+        // host's screen saver and power policy are independent.
+        if (request.command == 62) {  // SetIdleTimeDetectionExtension
+            if (request.payload_bytes != sizeof(std::uint32_t) || request.payload[0] > 2) {
+                return std::unexpected(kInvalidArgument);
+            }
+            idle_time_extension_ = request.payload[0];
+            return IpcReply{};
+        }
+        if (request.command == 63) {  // GetIdleTimeDetectionExtension
+            if (request.payload_bytes) return std::unexpected(kInvalidArgument);
+            return IpcReply{.payload = {idle_time_extension_}, .payload_words = 1};
+        }
         // The headless application stays in focus and accepts its requested notifications.
         const bool notification = request.command == 11 || request.command == 12 || request.command == 14 ||
                                   request.command == 16;
@@ -2712,9 +2725,10 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
     const bool audio_update = service == IpcService::kAudioRenderer && (request.command == 4 || request.command == 10);
     const bool audio_device_volume = service == IpcService::kAudioDevice &&
                                      (request.command == kSetAudioDeviceVolume || request.command == kGetAudioDeviceVolume);
+    const bool play_report = service == IpcService::kPlayReport && request.command >= 10100 && request.command <= 10105;
     const bool save_send = service == IpcService::kSaveFilesystem || service == IpcService::kSaveFile;
     if ((!request.send_pointer_words.empty() || !request.send_alias_words.empty()) && !audio_update && !audio_out && !save_send &&
-        !audio_device_volume && !(service == IpcService::kAppletStorageAccessor && request.command == 10) &&
+        !audio_device_volume && !play_report && !(service == IpcService::kAppletStorageAccessor && request.command == 10) &&
         !(service == IpcService::kFilesystem && IsContentPathCommand(request.command)) &&
         !(service == IpcService::kHid && (request.command == kSetSupportedNpadIds ||
                                          request.command == kSendVibrationValues)) &&
@@ -2776,6 +2790,23 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
         case IpcService::kSteadyClock:
         case IpcService::kTimeZone:
             return DispatchTime(service, request);
+        case IpcService::kPlayReport: {
+            // The SDK's three SaveReport pairs pass an applet ID and, on odd
+            // commands, a user ID. CheckSendBuffers already verified both ranges.
+            // Acknowledge locally without reading, storing or transmitting telemetry.
+            if (!play_report) return IpcReply{.result = kUnknownCommand};
+            const auto bytes = request.command % 2 ? 24u : 8u;
+            if (!request.sends_pid || request.payload_bytes != bytes ||
+                request.send_pointer_words.size() != kPointerWords || request.send_alias_words.size() != kMapAliasWords) {
+                return std::unexpected(kInvalidArgument);
+            }
+            const auto room = DecodePointer(request.send_pointer_words.first<kPointerWords>());
+            const auto report = DecodeMapAlias(request.send_alias_words.first<kMapAliasWords>());
+            if (room.index || !room.size || !report.size || report.mode != kMapAliasNormal) {
+                return std::unexpected(kInvalidArgument);
+            }
+            return IpcReply{};
+        }
         case IpcService::kMultimedia: {
             // mm:u arbitrates clock requests. There is no host clock transition
             // to wait for. Each request retains its own guest rate until finalized.
@@ -3019,6 +3050,7 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
             constexpr std::uint64_t kSettingsName = 0x00746573;  // "set" and zero padding.
             constexpr auto kFilesystemName = UINT64_C(0x007672732d707366);  // "fsp-srv"
             constexpr auto kTimeName = UINT64_C(0x0000753a656d6974);  // "time:u"
+            constexpr std::uint64_t kPlayReportName = 0x753a6f70657270;  // "prepo:u"
             constexpr std::uint64_t kMultimediaName = 0x753a6d6d;  // "mm:u"
             constexpr std::uint64_t kApmName = 0x006d7061;  // "apm"
             constexpr auto kAppletName = UINT64_C(0x454f74656c707061);  // "appletOE"
@@ -3043,6 +3075,9 @@ std::expected<IpcReply, std::uint32_t> Ipc::Dispatch(SessionObject& session, con
                     break;
                 case kTimeName:
                     connection = Open(IpcService::kTime);
+                    break;
+                case kPlayReportName:
+                    connection = Open(IpcService::kPlayReport);
                     break;
                 case kMultimediaName:
                     connection = Open(IpcService::kMultimedia);

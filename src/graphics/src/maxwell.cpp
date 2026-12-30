@@ -439,7 +439,7 @@ class Translator {
                std::optional<MaxwellComputeLayout> compute = {},
                std::array<MaxwellImageFormat, kMaxwellImageSlots> formats = {},
                VertexClasses inputs = {}, std::uint16_t enabled_attrib_mask = 0, bool export_color = true,
-               unsigned alpha_test = 8);
+               unsigned alpha_test = 8, std::uint32_t stencil_slots = 0);
     Result<MaxwellShader> Run(std::span<const std::byte> code, std::span<const std::byte> header = {},
                               std::span<const MaxwellSelector> selectors = {},
                               std::uint32_t vertex_output_slots = UINT32_MAX);
@@ -578,7 +578,8 @@ class Translator {
         Id image = 0, sampled = 0, pointer = 0;
         std::array<Id, kMaxwellSampledSlots> variables{};
     };
-    SampledType color_2d_, color_array_, color_volume_;
+    SampledType color_2d_, color_array_, color_volume_, stencil_2d_;
+    std::bitset<kMaxwellSampledSlots> stencil_slots_;
     std::bitset<kMaxwellSampledSlots> volumes_;
     std::bitset<kMaxwellSampledSlots> sampled_arrays_;
     std::bitset<kMaxwellSampledSlots> cube_hints_, fetch_hints_;
@@ -612,11 +613,11 @@ class Translator {
 Translator::Translator(ShaderStage stage, std::span<const std::byte> constants,
                        std::optional<MaxwellComputeLayout> compute,
                        std::array<MaxwellImageFormat, kMaxwellImageSlots> formats, VertexClasses inputs,
-                       std::uint16_t enabled_attrib_mask, bool export_color, unsigned alpha_test)
+                       std::uint16_t enabled_attrib_mask, bool export_color, unsigned alpha_test, std::uint32_t stencil_slots)
     : stage_(stage), bank_one_(constants.first(std::min<std::size_t>(constants.size(), kMaxwellUniformBytes))),
       compute_(compute), image_formats_(formats),
       main_(NewId()), void_(NewId()), uint_(NewId()), int_(NewId()),
-      float_(NewId()), vec2_(NewId()), vec4_(NewId()), fn_(NewId()) {
+      float_(NewId()), vec2_(NewId()), vec4_(NewId()), fn_(NewId()), stencil_slots_(stencil_slots) {
     Emit(declarations_, Op::kTypeVoid, {void_});
     Emit(declarations_, Op::kTypeInt, {uint_, 32, 0});
     Emit(declarations_, Op::kTypeInt, {int_, 32, 1});
@@ -1384,12 +1385,17 @@ Status Translator::SampleShadow(std::uint64_t word) {
 }
 
 Id Translator::ColorSampler(unsigned slot, bool arrayed, bool volume) {
-    auto& type = volume ? color_volume_ : arrayed ? color_array_ : color_2d_;
+    const bool stencil = stencil_slots_[slot];
+    auto& type = volume ? color_volume_ : arrayed ? color_array_ : stencil ? stencil_2d_ : color_2d_;
+    if (stencil && !uint4_) {
+        uint4_ = NewId();
+        Emit(declarations_, Op::kTypeVector, {uint4_, uint_, 4});
+    }
     if (!type.pointer) {
         const auto image = type.image = NewId();
         type.sampled = NewId();
         type.pointer = NewId();
-        Emit(declarations_, Op::kTypeImage, {image, float_, volume ? 2u : 1u, 0, arrayed ? 1u : 0u, 0, 1, 0});
+        Emit(declarations_, Op::kTypeImage, {image, stencil ? uint_ : float_, volume ? 2u : 1u, 0, arrayed ? 1u : 0u, 0, 1, 0});
         Emit(declarations_, Op::kTypeSampledImage, {type.sampled, image});
         Emit(declarations_, Op::kTypePointer, {type.pointer, kUniformConstant, type.sampled});
     }
@@ -1419,7 +1425,9 @@ Status Translator::GatherOrLod(std::uint64_t word, bool scalar, bool query) {
     const auto x = ReadRegister(a);
     const auto y = ReadRegister(scalar ? (word >> 20) & 255 : a + 1);
     if (!x || !y) return Fail(Errc::kCorrupt, "undefined Maxwell gather or LOD coordinate");
-    const auto sampler = ColorSampler((handle - kSampledHandleBase) / 8);
+    const auto slot = (handle - kSampledHandleBase) / 8;
+    const bool integer = !query && stencil_slots_[slot];
+    const auto sampler = ColorSampler(slot);
     const auto coord = NewId(), result = NewId();
     Emit(body_, Op::kCompositeConstruct, {vec2_, coord, FloatOperand(x), FloatOperand(y)});
     if (query) {
@@ -1427,13 +1435,13 @@ Status Translator::GatherOrLod(std::uint64_t word, bool scalar, bool query) {
         Emit(body_, Op::kImageQueryLod, {vec2_, result, sampler, coord});
     } else {
         const auto component = (word >> (scalar ? 52 : 56)) & 3;
-        Emit(body_, Op::kImageGather, {vec4_, result, sampler, coord, Constant(component)});
+        Emit(body_, Op::kImageGather, {integer ? uint4_ : vec4_, result, sampler, coord, Constant(component)});
     }
     unsigned next = 0;
     for (unsigned i = 0; i < 4; ++i) {
         if (!(mask & (1u << i))) continue;
         const auto value = NewId();
-        Emit(body_, Op::kCompositeExtract, {float_, value, result, i});
+        Emit(body_, Op::kCompositeExtract, {integer ? uint_ : float_, value, result, i});
         Id bits;
         if (query) {
             // TMML.LOD returns a signed fixed point value with eight fractional bits.
@@ -1442,7 +1450,7 @@ Status Translator::GatherOrLod(std::uint64_t word, bool scalar, bool query) {
             Emit(body_, Op::kConvertFToS, {int_, fixed, scaled});
             bits = Bitcast(uint_, fixed);
         } else {
-            bits = Bitcast(uint_, value);
+            bits = integer ? value : Bitcast(uint_, value);
         }
         WriteRegister(scalar && next >= 2 ? second + next - 2 : first + next, bits);
         ++next;
@@ -1512,7 +1520,11 @@ Status Translator::Sample2D(std::uint64_t word, bool scalar) {
             if (!dynamic_offset) return Fail(Errc::kCorrupt, "undefined Maxwell TEX offset");
         }
     }
+    const bool stencil = stencil_slots_[slot];
+    if (stencil && arrayed) return Fail(Errc::kUnsupported, "arrayed stencil sampler");
     const auto sampled = ColorSampler(slot, arrayed);
+    const auto image_type = stencil ? stencil_2d_.image : color_2d_.image;
+    const auto result_type = stencil ? uint4_ : vec4_;
     auto coord = NewId();
     if (fetch) {
         if (!uint2_) {
@@ -1537,7 +1549,7 @@ Status Translator::Sample2D(std::uint64_t word, bool scalar) {
     if (dynamic_offset) {
         image_query_ = true;
         const auto image = NewId(), size = NewId(), dimensions = NewId();
-        Emit(body_, Op::kImage, {color_2d_.image, image, sampled});
+        Emit(body_, Op::kImage, {image_type, image, sampled});
         Emit(body_, Op::kImageQuerySizeLod, {int2_, size, image, Constant(0)});
         Emit(body_, Op::kConvertSToF, {vec2_, dimensions, size});
         const auto delta = [&](unsigned shift) {
@@ -1552,15 +1564,15 @@ Status Translator::Sample2D(std::uint64_t word, bool scalar) {
     }
     const auto result = NewId();
     const bool implicit = arrayed || bias || (mode == (scalar ? 1u : 0u) && stage_ == ShaderStage::kFragment);
-    Words operands{vec4_, result, sampled, coord};
+    Words operands{result_type, result, sampled, coord};
     if (bias) operands.push_back(1u); // Bias
     else if (!implicit || offset) operands.push_back((implicit ? 0u : 2u) | (offset ? 8u : 0u)); // Lod, ConstOffset
     if (!implicit || bias) operands.push_back(FloatOperand(lod));
     if (offset) operands.push_back(offset);
     if (fetch) {
         const auto image = NewId();
-        Emit(body_, Op::kImage, {color_2d_.image, image, sampled});
-        Emit(body_, Op::kImageFetch, {vec4_, result, image, coord, 2, Constant(0)});
+        Emit(body_, Op::kImage, {image_type, image, sampled});
+        Emit(body_, Op::kImageFetch, {result_type, result, image, coord, 2, Constant(0)});
     } else {
         Emit(body_, implicit ? Op::kImageSampleImplicitLod : Op::kImageSampleExplicitLod, operands);
     }
@@ -1568,8 +1580,8 @@ Status Translator::Sample2D(std::uint64_t word, bool scalar) {
     for (unsigned channel = 0; channel < 4; ++channel) {
         if (mask & (1u << channel)) {
             const auto value = NewId();
-            Emit(body_, Op::kCompositeExtract, {float_, value, result, channel});
-            WriteRegister(scalar && next >= 2 ? second + next - 2 : dst + next, Bitcast(uint_, value));
+            Emit(body_, Op::kCompositeExtract, {stencil ? uint_ : float_, value, result, channel});
+            WriteRegister(scalar && next >= 2 ? second + next - 2 : dst + next, stencil ? value : Bitcast(uint_, value));
             ++next;
         }
     }
@@ -1659,7 +1671,7 @@ Status Translator::QuerySurface(std::uint64_t word) {
         const auto sampler = cube ? CubeSampler(slot) : ColorSampler(slot);
         const auto image = NewId();
         image_query_ = true;
-        Emit(body_, Op::kImage, {cube ? cube_type_ : color_2d_.image, image, sampler});
+        Emit(body_, Op::kImage, {cube ? cube_type_ : stencil_slots_[slot] ? stencil_2d_.image : color_2d_.image, image, sampler});
         const auto levels = NewId();
         Emit(body_, Op::kImageQueryLevels, {uint_, levels, image});
         if (mask == 8) {
@@ -3903,7 +3915,8 @@ std::vector<MaxwellUniformWord> FragmentCubeSelectors(std::span<const std::byte>
 Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::span<const std::byte> constants,
                                        VertexClasses inputs, std::span<const MaxwellSelector> selectors,
                                        std::optional<std::uint16_t> enabled_attrib_mask,
-                                       std::uint32_t vertex_output_slots, bool export_color, unsigned alpha_test) {
+                                       std::uint32_t vertex_output_slots, bool export_color, unsigned alpha_test,
+                                       std::uint32_t stencil_slots) {
     if (!alpha_test || alpha_test > 8) return Fail(Errc::kInvalidArgument, "invalid alpha test");
     auto stage = ReadMaxwellStage(image);
     if (!stage) {
@@ -3919,7 +3932,7 @@ Result<MaxwellShader> TranslateMaxwell(std::span<const std::byte> image, std::sp
         export_color &= colors != 0;
     }
     const auto enabled = enabled_attrib_mask.value_or(EnabledAttribMask(inputs));
-    return Translator(*stage, constants, {}, {}, inputs, enabled, export_color, alpha_test)
+    return Translator(*stage, constants, {}, {}, inputs, enabled, export_color, alpha_test, stencil_slots)
         .Run(image.subspan(kMaxwellHeaderSize), image.first(kMaxwellHeaderSize), selectors, vertex_output_slots);
 }
 

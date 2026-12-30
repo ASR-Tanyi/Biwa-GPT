@@ -629,6 +629,28 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
     if (!send(applet, notify) || !domain_response(0)) {
         return Failure("Domain input can carry one byte of Boolean data and word alignment padding");
     }
+    auto get_idle = kDomainGetLanguage;
+    get_idle[5] = applet_self;
+    get_idle[10] = 63;
+    auto set_idle = notify;
+    set_idle[4] = 0x00140001;
+    set_idle[10] = 62;
+    const auto idle_is = [&](std::uint32_t mode) {
+        return send(applet, get_idle) && domain_response(0, 11) && reply[12] == mode;
+    };
+    if (!idle_is(0)) return Failure("Idle time extension must default to disabled");
+    for (const auto mode : {1u, 2u, 0u}) {
+        set_idle[12] = mode;
+        if (!send(applet, set_idle) || !domain_response(0) || !idle_is(mode)) {
+            return Failure("Idle time extension must round-trip through the self controller");
+        }
+    }
+    set_idle[12] = 3;
+    auto short_idle = notify;
+    short_idle[10] = 62;
+    if (!rejected(applet, set_idle, 0x1c01) || !rejected(applet, short_idle, 0x1c01) || !idle_is(0)) {
+        return Failure("Invalid idle time extension requests must leave the setting unchanged");
+    }
     auto applet_event = kDomainGetLanguage;
     const auto read_event = [&](std::uint32_t object, std::uint32_t command) {
         applet_event[5] = object;
@@ -801,6 +823,29 @@ BiwaNsoResult ExerciseIpc(BiwaCpu* cpu, BiwaNsoContext* context) {
         !send(applet, applet_event) || !domain_response(0x680) ||
         !with_handle(kCloseHandle, event, 0)) {
         return Failure("The applet message event must start signaled and clear after the launch focus message");
+    }
+
+    auto get_reports = kGetSet;
+    get_reports[8] = 0x70657270;
+    get_reports[9] = 0x753a6f;
+    if (!send(manager, get_reports) || !moved()) return Failure("SM must open prepo:u");
+    const auto reports = reply[3];
+    if (!send(reports, kConvertToDomain) || !response(0, 7)) return Failure("Play reports need a domain");
+    const auto room = cpu->sp - 0x100;
+    const auto data = room + 16;
+    std::array<std::uint32_t, 28> report{
+        0x110006, 0x80000012, 1, 0, 0,
+        static_cast<std::uint32_t>((4u << 16) | ((room >> 32) & 15) << 12 | (room >> 36) << 6),
+        static_cast<std::uint32_t>(room), 8, static_cast<std::uint32_t>(data),
+        static_cast<std::uint32_t>(((data >> 32) & 15) << 28 | (data >> 36) << 2), 0, 0,
+        0x280001, reply[8], 0, 0, kSfci, 1, 10105, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    if (!send(reports, report) || !domain_response(0)) return Failure("Play reports must complete locally");
+    report[7] = 0;
+    if (!rejected(reports, report, 0x1c01)) return Failure("An empty play report must fail");
+    report[7] = 8;
+    report[8] = report[9] = 0;
+    if (!rejected(reports, report, 0xd401) || !with_handle(kCloseHandle, reports, 0)) {
+        return Failure("An unreadable play report must fail even when discarded");
     }
 
     auto get_media = kGetSet;
